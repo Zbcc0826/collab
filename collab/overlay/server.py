@@ -1,0 +1,570 @@
+"""协作台群聊浮层本地 HTTP 服务（仅监听 127.0.0.1；提供状态查询与本机项目/中止控制）。"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from collab import mail, projects, pulse, runners, schema
+from collab.overlay import data as overlay_data
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 18790
+UI_HTML_PATH = Path(__file__).resolve().parent / "ui.html"
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+ALLOWED_ASSET_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+
+
+def resolve_port(explicit_port: int | None = None) -> int:
+    """解析端口，优先命令行参数，其次 COLLAB_OVERLAY_PORT，默认 18790。"""
+    raw: Any = explicit_port
+    if raw is None:
+        env_val = (os.environ.get("COLLAB_OVERLAY_PORT") or "").strip()
+        raw = env_val if env_val else DEFAULT_PORT
+    try:
+        port = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"端口必须是整数：{raw}") from exc
+    if not 0 <= port <= 65535:
+        raise ValueError(f"端口必须在 0 到 65535 之间：{port}")
+    return port
+
+
+def _allowed_hosts(port: int) -> set[str]:
+    allowed = {
+        f"127.0.0.1:{port}",
+        f"localhost:{port}",
+    }
+    if port == 80:
+        allowed.update({"127.0.0.1", "localhost"})
+    return allowed
+
+
+def _check_host_and_origin(host_hdr: str | None, origin_hdr: str | None, port: int) -> tuple[bool, str]:
+    allowed = _allowed_hosts(port)
+    if not host_hdr or host_hdr.strip().lower() not in allowed:
+        return False, f"非法 Host：{host_hdr}"
+    if origin_hdr:
+        parsed = urlparse(origin_hdr.strip())
+        if parsed.scheme != "http" or (parsed.netloc or "").lower() not in allowed:
+            return False, f"禁止跨域 Origin：{origin_hdr}"
+    return True, ""
+
+
+def _read_safe_asset(
+    raw_name: str,
+    assets_dir: Path | None = None,
+) -> tuple[int, str | None, bytes | str]:
+    """只读读取 collab/overlay/assets/ 下的普通非符号链接 .png/.webp 文件，禁止目录穿越。"""
+    name = unquote(raw_name)
+    if not name:
+        return 404, None, "静态资源不存在"
+    if (
+        "\x00" in name
+        or "/" in name
+        or "\\" in name
+        or name in (".", "..")
+        or Path(name).name != name
+    ):
+        return 403, None, "非法静态资源路径"
+
+    content_type = ALLOWED_ASSET_TYPES.get(Path(name).suffix.lower())
+    if content_type is None:
+        return 403, None, "仅允许访问 .png 或 .webp 图片"
+
+    base_dir = assets_dir if assets_dir is not None else ASSETS_DIR
+    if base_dir.is_symlink() or not base_dir.is_dir():
+        return 404, None, "静态资源不存在"
+
+    resolved_base = base_dir.resolve()
+    candidate = base_dir / name
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError:
+        return 404, None, "静态资源不存在"
+    except OSError:
+        return 403, None, "无法访问静态资源"
+
+    if stat.S_ISLNK(st.st_mode):
+        return 403, None, "禁止访问符号链接"
+    if not stat.S_ISREG(st.st_mode):
+        return 403, None, "仅允许访问普通文件"
+
+    resolved_target = candidate.resolve()
+    if resolved_target.parent != resolved_base:
+        return 403, None, "非法静态资源路径"
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(candidate, flags)
+    except FileNotFoundError:
+        return 404, None, "静态资源不存在"
+    except OSError:
+        return 403, None, "禁止访问该静态资源"
+
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            fst = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+                return 403, None, "仅允许访问普通文件"
+            body = fh.read()
+    except OSError:
+        return 500, None, "读取静态资源失败"
+    return 200, content_type, body
+
+
+def make_handler_class(
+    root: Path,
+    *,
+    daily_cache_path: Path | None = None,
+    assets_dir: Path | None = None,
+    quiet: bool = False,
+) -> type[BaseHTTPRequestHandler]:
+    """构造绑定指定协作工作区的只读请求处理器。"""
+
+    class OverlayHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            if not quiet:
+                print("[collab-overlay] HTTP request", file=sys.stderr, flush=True)
+
+        def _send_bytes(self, code: int, content_type: str, body: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(code, "application/json; charset=utf-8", raw)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            host, port = self.server.server_address
+            hosts = self.headers.get_all("Host") or []
+            origins = self.headers.get_all("Origin") or []
+            if len(hosts) != 1 or len(origins) != 1:
+                raise PermissionError("Host 或 Origin 与监听地址不符")
+            seen_host = hosts[0].strip()
+            seen_origin = origins[0].strip()
+            allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            if port == 80:
+                allowed.update({"127.0.0.1", "localhost"})
+            # Host 和 Origin 必须是同一个本机地址，不能一个写 127.0.0.1、另一个写 localhost。
+            if seen_host not in allowed or seen_origin != f"http://{seen_host}":
+                raise PermissionError("Host 或 Origin 与监听地址不符")
+            if self.headers.get_content_type() != "application/json":
+                raise TypeError("需要 application/json")
+            sizes = self.headers.get_all("Content-Length") or []
+            if (self.headers.get("Transfer-Encoding") is not None or len(sizes) != 1
+                    or not sizes[0].isascii() or not sizes[0].isdigit()):
+                raise ValueError("无效的请求长度")
+            size = int(sizes[0])
+            if size > 8192:
+                raise OverflowError("请求过大")
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise ValueError("请求不完整")
+            body = json.loads(raw.decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("请求必须是 JSON 对象")
+            return body
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path or "/").path
+            if path not in ("/api/cancel", "/api/projects", "/api/projects/update"):
+                self._send_json(404, {"ok": False, "error": "未知路径"})
+                return
+            try:
+                body = self._read_json_body()
+                if path == "/api/cancel":
+                    msg = runners.cancel_call(root, body.get("id"), body.get("reason", ""))
+                    self._send_json(200, {"ok": True, "id": msg["id"], "status": msg["status"]})
+                    return
+                if path == "/api/projects/update":
+                    kwargs: dict[str, Any] = {}
+                    if "name" in body:
+                        kwargs["name"] = body["name"]
+                    if "collaborators" in body:
+                        kwargs["collaborators"] = body["collaborators"]
+                    if "cwd" in body:
+                        kwargs["cwd"] = body["cwd"]
+                    if "archived" in body:
+                        kwargs["archived"] = body["archived"]
+                    project = projects.update_project(root, body.get("id") or "", **kwargs)
+                    self._send_json(200, {"ok": True, "project": project})
+                    return
+                collaborators = body.get("collaborators")
+                if collaborators is not None and not isinstance(collaborators, list):
+                    raise ValueError("协作者必须是数组")
+                project = projects.create_project(root, body.get("name"), collaborators, cwd=body.get("cwd"))
+                self._send_json(200, {"ok": True, "project": project})
+            except PermissionError as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
+            except TypeError as exc:
+                self._send_json(415, {"ok": False, "error": str(exc)})
+            except OverflowError as exc:
+                self._send_json(413, {"ok": False, "error": str(exc)})
+            except (ValueError, RecursionError, json.JSONDecodeError) as exc:
+                if path in ("/api/projects", "/api/projects/update") and isinstance(exc, ValueError):
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                else:
+                    self._send_json(400, {"ok": False, "error": "请求处理失败"})
+            except RuntimeError:
+                self._send_json(409, {"ok": False, "error": "请求处理失败"})
+            except OSError:
+                self._send_json(500, {"ok": False, "error": "请求处理失败"})
+
+        def do_GET(self) -> None:
+            port = self.server.server_address[1]
+            ok_origin, err_msg = _check_host_and_origin(
+                self.headers.get("Host"),
+                self.headers.get("Origin"),
+                port,
+            )
+            if not ok_origin:
+                self._send_json(403, {"ok": False, "error": err_msg})
+                return
+
+            parsed = urlparse(self.path or "/")
+            path = parsed.path
+            qs = parse_qs(parsed.query, keep_blank_values=False)
+            first = lambda key: (qs.get(key) or [None])[0]
+
+            try:
+                if path in ("/", "/index.html"):
+                    html = UI_HTML_PATH.read_bytes()
+                    self._send_bytes(200, "text/html; charset=utf-8", html)
+                    return
+
+                if path.startswith("/assets/"):
+                    status_code, content_type, result = _read_safe_asset(
+                        path[len("/assets/"):],
+                        assets_dir=assets_dir,
+                    )
+                    if status_code == 200 and content_type is not None and isinstance(result, bytes):
+                        self._send_bytes(200, content_type, result)
+                    else:
+                        self._send_json(status_code, {"ok": False, "error": str(result)})
+                    return
+
+                if path == "/api/projects":
+                    include_archived = (first("include_archived") or "").strip() in ("1", "true", "yes")
+                    rows = projects.list_projects(root, include_archived=include_archived)
+                    agent_rows = [
+                        {
+                            "id": agent,
+                            "name": row["display_name"],
+                            "enabled": row["enabled"],
+                            "wake_mode": row.get("wake_mode", schema.registry.DEFAULT_WAKE_MODE),
+                        }
+                        for agent, row in schema.registry.read(root).items()
+                    ]
+                    self._send_json(200, {"ok": True, "projects": rows, "agents": agent_rows})
+                    return
+
+                if path == "/api/context":
+                    load_raw = first("load") or ""
+                    load_ids = [part for part in load_raw.split(",") if part] or None
+                    limit_raw = first("limit")
+                    limit = int(limit_raw) if limit_raw else mail.DEFAULT_LIMIT
+                    payload = mail.build_context(
+                        root,
+                        first("project") or projects.DEFAULT_ID,
+                        first("agent") or "",
+                        load_ids=load_ids,
+                        limit=limit,
+                        thread_id=first("thread"),
+                        kind=first("kind"),
+                        since=first("since"),
+                        search=first("search"),
+                    )
+                    self._send_json(200, payload)
+                    return
+
+                if path == "/api/messages":
+                    payload = overlay_data.build_messages_payload(
+                        root,
+                        to=first("to"),
+                        sender=first("from"),
+                        kind=first("kind"),
+                        status=first("status"),
+                        project=first("project"),
+                        viewer=first("viewer"),
+                    )
+                    self._send_json(200, payload)
+                    return
+
+                if path == "/api/preview":
+                    msg_id = first("id") or ""
+                    slot = first("slot") or ""
+                    if not msg_id or not slot:
+                        self._send_json(400, {"ok": False, "error": "缺少 id 或 slot 参数"})
+                        return
+                    payload = overlay_data.read_safe_preview(root, msg_id, slot)
+                    self._send_json(200, payload)
+                    return
+
+                if path == "/api/quota":
+                    probe = (os.environ.get("COLLAB_CODEX_PROBE") or "1").strip() != "0"
+                    payload = overlay_data.build_quota_payload(
+                        root,
+                        daily_cache_path=daily_cache_path,
+                        probe_codex=probe,
+                    )
+                    self._send_json(200, payload)
+                    return
+
+                if path == "/api/health":
+                    self._send_json(200, {"ok": True, "workspace": str(root)})
+                    return
+
+                if path == "/api/inbox-pulse":
+                    # 严格只读（commit=False），绝不推进调度基线
+                    payload = pulse.check_pulse(
+                        root,
+                        agent=first("agent"),
+                        project=first("project"),
+                        commit=False,
+                    )
+                    payload = dict(payload, workspace=str(root))
+                    self._send_json(200, payload)
+                    return
+
+                self._send_json(404, {"ok": False, "error": "未知路径"})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": "请求处理失败"})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": "请求处理失败"})
+
+    return OverlayHandler
+
+
+class OverlayServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        root: Path,
+        port: int = DEFAULT_PORT,
+        *,
+        daily_cache_path: Path | None = None,
+        quiet: bool = False,
+    ) -> None:
+        handler_cls = make_handler_class(root, daily_cache_path=daily_cache_path, quiet=quiet)
+        super().__init__((DEFAULT_HOST, port), handler_cls)
+        self.root = root
+
+
+def serve_overlay(root: Path, port: int | None = None) -> int:
+    """前台启动只读浮层服务。端口非法或被占用时打印错误并返回非零。"""
+    resolved_port = resolve_port(port)
+    try:
+        server = OverlayServer(root, resolved_port)
+    except OSError as exc:
+        print(f"启动浮层服务失败（{DEFAULT_HOST}:{resolved_port}）：{exc}", file=sys.stderr)
+        return 1
+    actual_port = server.server_address[1]
+    print(f"collab-overlay listening on http://{DEFAULT_HOST}:{actual_port} (workspace={root})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def _pid_file(root: Path) -> Path:
+    return root / ".collab_overlay.pid"
+
+
+def _log_file(root: Path) -> Path:
+    return root / ".collab_overlay.log"
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _pid_is_collab_overlay(pid: int, root: Path | None = None) -> bool:
+    """确认 PID 仍对应指定 root 的 collab overlay serve，防止 PID 复用或跨实例误杀。"""
+    import shlex
+    import subprocess
+
+    if not _pid_alive(pid):
+        return False
+    try:
+        proc = subprocess.run(
+            ["/bin/ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    cmd = proc.stdout.strip()
+    if not ("collab" in cmd and "overlay" in cmd and "serve" in cmd):
+        return False
+    if root is not None:
+        resolved_root = root.resolve()
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            tokens = []
+        if "--root" in tokens:
+            for idx, tok in enumerate(tokens):
+                if tok == "--root" and idx + 1 < len(tokens):
+                    return Path(tokens[idx + 1]).expanduser().resolve() == resolved_root
+            return False
+        if "--root" in cmd:
+            return f"--root {resolved_root} " in f"{cmd} "
+    return True
+
+
+def start_overlay_daemon(root: Path, port: int | None = None) -> int:
+    """以后台独立会话启动协作台浮层服务（按 root + port 隔离，不跨实例误杀）。"""
+    import subprocess
+    import time
+
+    resolved_root = root.resolve()
+    resolved_port = resolve_port(port)
+    pid_path = _pid_file(resolved_root)
+    if pid_path.is_file():
+        stop_overlay_daemon(resolved_root)
+    time.sleep(0.2)
+
+    log_path = _log_file(resolved_root)
+    env = os.environ.copy()
+    env["COLLAB_ROOT"] = str(resolved_root)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    with open(log_path, "a", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "collab",
+                "overlay",
+                "serve",
+                "--root",
+                str(resolved_root),
+                "--port",
+                str(resolved_port),
+            ],
+            cwd=str(resolved_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+        )
+    time.sleep(0.6)
+    if proc.poll() is not None:
+        print(f"启动浮层服务失败（端口 {resolved_port} 可能已被占用），可改用 --port 指定端口；详情：{log_path}", file=sys.stderr)
+        return 1
+    pid_path.write_text(
+        json.dumps(
+            {"pid": proc.pid, "port": resolved_port, "host": DEFAULT_HOST, "root": str(resolved_root)},
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    app_path = resolved_root / "macos" / "build" / "CollabOverlay.app"
+    desktop_note = ""
+    no_app = (os.environ.get("COLLAB_OVERLAY_NO_APP") or "").strip().lower() in ("1", "true", "yes")
+    if not no_app and app_path.is_dir():
+        open_cmd = [
+            "/usr/bin/open",
+            "-n",
+            str(app_path),
+            "--env",
+            f"COLLAB_ROOT={resolved_root}",
+            "--env",
+            f"COLLAB_OVERLAY_PORT={resolved_port}",
+        ]
+        for env_key in ("COLLAB_BUNDLE_ID", "COLLAB_LAUNCH_LABEL"):
+            env_val = (os.environ.get(env_key) or "").strip()
+            if env_val:
+                open_cmd.extend(["--env", f"{env_key}={env_val}"])
+        try:
+            subprocess.Popen(
+                open_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            desktop_note = f", desktop_app={app_path}"
+        except OSError:
+            pass
+    print(f"collab-overlay started (pid={proc.pid}, url=http://{DEFAULT_HOST}:{resolved_port}{desktop_note})")
+    return 0
+
+
+def stop_overlay_daemon(root: Path) -> int:
+    """停止本实例后台运行的协作台浮层服务。"""
+    import signal
+
+    resolved_root = root.resolve()
+    pid_path = _pid_file(resolved_root)
+    if not pid_path.is_file():
+        print("collab-overlay 未在运行。")
+        return 0
+    try:
+        info = json.loads(pid_path.read_text(encoding="utf-8"))
+        pid = int(info.get("pid") or 0)
+    except (OSError, ValueError, json.JSONDecodeError):
+        pid = 0
+    if pid > 0 and _pid_is_collab_overlay(pid, resolved_root):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError as exc:
+            print(f"停止失败：{exc}", file=sys.stderr)
+            return 1
+        print(f"collab-overlay stopped (pid={pid})")
+    else:
+        print("collab-overlay 进程已不存在或已换号，已清理 PID 文件。")
+    pid_path.unlink(missing_ok=True)
+    return 0
+
+
+def status_overlay_daemon(root: Path) -> int:
+    """查看后台浮层服务运行状态。"""
+    resolved_root = root.resolve()
+    pid_path = _pid_file(resolved_root)
+    if not pid_path.is_file():
+        print("collab-overlay 未运行。")
+        return 0
+    try:
+        info = json.loads(pid_path.read_text(encoding="utf-8"))
+        pid = int(info.get("pid") or 0)
+        port = info.get("port", DEFAULT_PORT)
+    except (OSError, ValueError, json.JSONDecodeError):
+        print("PID 文件损坏。")
+        return 1
+    if pid > 0 and _pid_is_collab_overlay(pid, resolved_root):
+        print(f"collab-overlay running (pid={pid}, url=http://{DEFAULT_HOST}:{port})")
+        return 0
+    print("collab-overlay 未运行（残留 PID 文件）。")
+    return 0

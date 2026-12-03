@@ -1,0 +1,686 @@
+"""任务 2 单测：群聊式浮层聚合、安全预览、无凭据模型额度、inbox 自适应退避与 HTTP 路由。"""
+
+from __future__ import annotations
+
+import contextlib
+import http.client
+import io
+import json
+import os
+import socket
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from collab import availability, cli, pulse, runners, schema
+from collab.overlay import data as overlay_data
+from collab.overlay import server as overlay_server
+
+
+class OverlayAndPulseCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
+        self.root = Path(self._tmp.name)
+        self.task = self.root / "task.md"
+        self.task.write_text("测试任务正文\n", encoding="utf-8")
+        self.output = self.root / "out.txt"
+        self._old_env = {
+            k: os.environ.get(k)
+            for k in (
+                "COLLAB_ROOT",
+                "COLLAB_OVERLAY_PORT",
+                "COLLAB_DAILY_TOKENS_CACHE",
+                "COLLAB_AGY_LIVE_QUOTA_DISABLE",
+                "COLLAB_CODEX_SESSIONS_DIR",
+                "COLLAB_CODEX_PROBE",
+            )
+        }
+        os.environ["COLLAB_ROOT"] = str(self.root)
+        os.environ.pop("COLLAB_OVERLAY_PORT", None)
+        os.environ.pop("COLLAB_DAILY_TOKENS_CACHE", None)
+        os.environ["COLLAB_AGY_LIVE_QUOTA_DISABLE"] = "1"
+        os.environ["COLLAB_CODEX_PROBE"] = "0"
+        os.environ["COLLAB_CODEX_SESSIONS_DIR"] = str(self.root / "_empty_codex_sessions")
+        availability.invalidate_agy_live_cache()
+
+    def tearDown(self) -> None:
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+    def _post_call(self, **overrides: object) -> dict:
+        raw = {
+            "v": 1,
+            "kind": "call",
+            "from": "gemini",
+            "to": "codex",
+            "subject": "默认调用",
+            "call": {
+                "cli": "codex",
+                "input_path": str(self.task),
+                "output_path": str(self.output),
+                "cwd": str(self.root),
+            },
+        }
+        raw.update(overrides)
+        return schema.post_message(self.root, raw)
+
+
+class OverlayDataTests(OverlayAndPulseCase):
+    def test_cross_timezone_sort_dangling_target_unknown_state_and_rerun_cleanup(self) -> None:
+        c1 = self._post_call(subject="较晚UTC+8")
+        p1, m1 = schema.find_message(self.root, c1["id"])
+        m1["created_at"] = "2026-12-01T10:00:00+08:00"  # 02:00Z
+        m1["status"] = "weird_state"
+        schema.write_message(p1, m1)
+
+        c2 = self._post_call(subject="较早UTC+0")
+        p2, m2 = schema.find_message(self.root, c2["id"])
+        m2["created_at"] = "2026-12-01T01:30:00+00:00"  # 01:30Z -> 应排在 c1 之前
+        m2["status"] = "running"
+        schema.write_message(p2, m2)
+
+        # 悬空引用 review
+        dangling_path = self.root / "inbox" / "codex" / "20261201T100500-gemini-review-deadbeef.json"
+        schema.write_message(
+            dangling_path,
+            {
+                "v": 1,
+                "id": "20261201T100500-gemini-review-deadbeef",
+                "kind": "review",
+                "from": "gemini",
+                "to": "codex",
+                "created_at": "2026-12-01T10:05:00+08:00",
+                "subject": "悬空评价",
+                "body": "",
+                "relates_to": "missing-call-id",
+                "tags": [],
+                "review": {
+                    "target_id": "missing-call-id",
+                    "verdict": "revise",
+                    "comment": "<script>alert(1)</script>需补充",
+                },
+            },
+        )
+
+        payload = overlay_data.build_messages_payload(self.root)
+        ids = [m["id"] for m in payload["messages"]]
+        self.assertEqual(ids, [c2["id"], c1["id"], "20261201T100500-gemini-review-deadbeef"])
+        by_id = {m["id"]: m for m in payload["messages"]}
+        self.assertEqual(by_id[c1["id"]]["state"], "unknown")
+        self.assertEqual(by_id[c1["id"]]["state_label"], "状态未知")
+        self.assertEqual(by_id[c2["id"]]["state"], "running")
+        self.assertIsNone(by_id[c2["id"]]["started_at"])
+        self.assertFalse(by_id["20261201T100500-gemini-review-deadbeef"]["target_available"])
+        self.assertEqual(by_id["20261201T100500-gemini-review-deadbeef"]["mention"], "@codex")
+
+        # 重跑时清理旧 exit_code / finished_at / stderr_tail 并写入 started_at
+        c3 = self._post_call(
+            subject="重跑清理",
+            call={
+                "cli": "api",
+                "model": "demo-model",
+                "input_path": str(self.task),
+                "output_path": str(self.output),
+                "cwd": str(self.root),
+                "overwrite": True,
+            },
+        )
+        p3, m3 = schema.find_message(self.root, c3["id"])
+        m3["status"] = "error"
+        m3["exit_code"] = 99
+        m3["stderr_tail"] = "old error"
+        schema.write_message(p3, m3)
+
+        done = runners.run_saved(self.root, c3["id"], force=True, api_complete=lambda _m, _p, _t: "ok")
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["exit_code"], 0)
+        self.assertTrue(done.get("started_at"))
+        self.assertEqual(done.get("stderr_tail"), "")
+
+    def test_safe_preview_blocks_escape_symlink_and_binary(self) -> None:
+        c = self._post_call()
+        # 正常预览
+        ok = overlay_data.read_safe_preview(self.root, c["id"], "input")
+        self.assertTrue(ok["available"])
+        self.assertIn("测试任务正文", ok["text"])
+
+        # 产出尚未生成
+        missing = overlay_data.read_safe_preview(self.root, c["id"], "output")
+        self.assertFalse(missing["available"])
+
+        # 符号链接被拒
+        sym = self.root / "link.txt"
+        sym.symlink_to(self.task)
+        p, m = schema.find_message(self.root, c["id"])
+        m["call"]["output_path"] = str(sym)
+        schema.write_message(p, m)
+        sym_res = overlay_data.read_safe_preview(self.root, c["id"], "output")
+        self.assertFalse(sym_res["available"])
+        self.assertIn("符号链接", sym_res["reason"])
+
+        # 二进制文件被拒
+        bin_file = self.root / "bin.dat"
+        bin_file.write_bytes(b"\x00\x01\x02binary")
+        m["call"]["output_path"] = str(bin_file)
+        schema.write_message(p, m)
+        bin_res = overlay_data.read_safe_preview(self.root, c["id"], "output")
+        self.assertFalse(bin_res["available"])
+
+        # 超大文本截断
+        big = self.root / "big.txt"
+        big.write_text("X" * (overlay_data.PREVIEW_MAX_BYTES + 200), encoding="utf-8")
+        m["call"]["output_path"] = str(big)
+        schema.write_message(p, m)
+        big_res = overlay_data.read_safe_preview(self.root, c["id"], "output")
+        self.assertTrue(big_res["available"])
+        self.assertTrue(big_res["truncated"])
+
+    def test_quota_degrades_gracefully_and_distinguishes_unknown_vs_zero(self) -> None:
+        # 1. 缺失缓存 -> today_tokens 为 None（非 0）
+        missing_cache = self.root / "nonexistent_cache.json"
+        q_missing = overlay_data.build_quota_payload(self.root, daily_cache_path=missing_cache)
+        agy_ch = next(c for c in q_missing["channels"] if c["id"] == "agy")
+        codex_ch = next(c for c in q_missing["channels"] if c["id"] == "codex")
+        self.assertFalse(agy_ch["cache_available"])
+        self.assertIsNone(agy_ch["today_tokens"])
+        self.assertIsNone(codex_ch["known_tokens"])
+
+        # 2. 损坏缓存
+        bad_cache = self.root / "bad_cache.json"
+        bad_cache.write_text("{broken", encoding="utf-8")
+        q_bad = overlay_data.build_quota_payload(self.root, daily_cache_path=bad_cache)
+        self.assertFalse(next(c for c in q_bad["channels"] if c["id"] == "agy")["cache_available"])
+
+        # 3. 合法缓存（今日实测为 0 与缺失区分开）+ Codex 含 tokens used
+        c = self._post_call()
+        p, m = schema.find_message(self.root, c["id"])
+        m["status"] = "done"
+        m["stderr_tail"] = "tokens used\n12,345\n"
+        schema.write_message(p, m)
+
+        good_cache = self.root / "good_cache.json"
+        good_cache.write_text(json.dumps({"version": 1, "savedAt": 1796100000000, "entries": {}}), encoding="utf-8")
+        q_ok = overlay_data.build_quota_payload(self.root, daily_cache_path=good_cache)
+        agy_ok = next(c for c in q_ok["channels"] if c["id"] == "agy")
+        codex_ok = next(c for c in q_ok["channels"] if c["id"] == "codex")
+        self.assertTrue(agy_ok["cache_available"])
+        self.assertEqual(agy_ok["today_tokens"], 0)
+        self.assertEqual(codex_ok["known_tokens"], 12345)
+        self.assertEqual(codex_ok["tokens_known_calls"], 1)
+
+
+class PulseTests(OverlayAndPulseCase):
+    def test_backoff_exact_thresholds(self) -> None:
+        cases = [
+            (0, 300),
+            (15 * 60 - 1, 300),
+            (15 * 60, 900),
+            (45 * 60 - 1, 900),
+            (45 * 60, 1800),
+            (2 * 3600 - 1, 1800),
+            (2 * 3600, 3600),
+            (4 * 3600 - 1, 3600),
+            (4 * 3600, 7200),
+            (8 * 3600 - 1, 7200),
+            (8 * 3600, 14400),
+            (24 * 3600, 14400),
+        ]
+        for idle, expected in cases:
+            self.assertEqual(pulse.recommend_interval_sec(idle), expected, f"idle={idle}")
+
+    def test_pulse_readonly_does_not_consume_change_and_tracks_diff_and_clock_rollback(self) -> None:
+        t = [1_700_000_000.0]
+        now = lambda: t[0]
+
+        # 首次空箱建立基线
+        r0 = pulse.check_pulse(self.root, commit=True, now_fn=now)
+        self.assertTrue(r0["ok"])
+        self.assertTrue(r0["changed"])
+        self.assertEqual(r0["idle_sec"], 0)
+        self.assertEqual(r0["next_interval_sec"], 300)
+
+        # 16 分钟无变化 -> 退避到 15 分钟
+        t[0] += 16 * 60
+        r1 = pulse.check_pulse(self.root, commit=True, now_fn=now)
+        self.assertFalse(r1["changed"])
+        self.assertEqual(r1["idle_sec"], 16 * 60)
+        self.assertEqual(r1["next_interval_sec"], 900)
+
+        # 新留言到达
+        c = self._post_call(subject="新任务")
+        t[0] += 60
+
+        # 浮层连续只读调用（commit=False）不能消费变化
+        ro1 = pulse.check_pulse(self.root, commit=False, now_fn=now)
+        ro2 = pulse.check_pulse(self.root, commit=False, now_fn=now)
+        self.assertTrue(ro1["changed"])
+        self.assertTrue(ro2["changed"])
+        self.assertFalse(ro2["committed"])
+
+        # CLI 正式提交时依然能完整看到这条新增变化，并重置回 5 分钟
+        r2 = pulse.check_pulse(self.root, commit=True, now_fn=now)
+        self.assertTrue(r2["changed"])
+        self.assertEqual(r2["next_interval_sec"], 300)
+        self.assertEqual(r2["changes"][0]["type"], "added")
+        self.assertEqual(r2["changes"][0]["id"], c["id"])
+
+        # 状态迁移（open -> done）检测
+        p, m = schema.find_message(self.root, c["id"])
+        m["status"] = "done"
+        schema.write_message(p, m)
+        t[0] += 30
+        r3 = pulse.check_pulse(self.root, commit=True, now_fn=now)
+        self.assertTrue(r3["changed"])
+        self.assertEqual(r3["changes"][0]["type"], "status_changed")
+
+        # 时钟回拨不能产生负 idle_sec
+        t[0] -= 500
+        r4 = pulse.check_pulse(self.root, commit=True, now_fn=now)
+        self.assertFalse(r4["changed"])
+        self.assertEqual(r4["idle_sec"], 0)
+
+        # 损坏状态文件自愈
+        (self.root / pulse.STATE_FILENAME).write_text("{corrupt", encoding="utf-8")
+        r5 = pulse.check_pulse(self.root, commit=True, now_fn=now)
+        self.assertTrue(r5["ok"])
+        self.assertTrue(r5["baseline_rebuilt"])
+
+        # CLI --json 输出为合法单 JSON
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.main(["pulse", "--json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertIn("next_interval_sec", parsed)
+
+
+class OverlayHttpTests(OverlayAndPulseCase):
+    def test_cancel_http_headers_limits_and_states(self):
+        call = self._post_call()
+        authority = "127.0.0.1:18790"
+        host = f"Host: {authority}"
+        origin = f"Origin: http://{authority}"
+
+        def post(headers, body):
+            data = json.dumps(body).encode()
+            lines = ["POST /api/cancel HTTP/1.1", *headers, "Content-Type: application/json",
+                     f"Content-Length: {len(data)}", "", ""]
+            with contextlib.ExitStack() as stack:
+                client, peer = socket.socketpair()
+                stack.enter_context(client)
+                stack.enter_context(peer)
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+                client.settimeout(5)
+                client.sendall("\r\n".join(lines).encode() + data)
+                client.shutdown(socket.SHUT_WR)
+                handler = overlay_server.make_handler_class(self.root, quiet=True)
+                handler(peer, ("127.0.0.1", 1), SimpleNamespace(server_address=("127.0.0.1", 18790)))
+                response = http.client.HTTPResponse(client)
+                response.begin()
+                return response.status, json.loads(response.read())
+
+        body = {"id": call["id"]}
+        for headers in ([host], [origin], [], [host, host, origin], [host, origin, origin],
+                        [host, "Origin: https://" + authority], [host, "Origin: http://evil.test"],
+                        [host, "Origin: http://localhost:18790"], [host, "Origin: http://127.0.0.1:18791"],
+                        ["Host: localhost:18790", origin]):
+            with self.subTest(headers=headers):
+                self.assertEqual(post(headers, body)[0], 403)
+        for invalid, expected in (({"id": "x"*81}, 400), ({**body, "reason": "a"*501}, 400),
+                                  ({**body, "reason": "x"*8200}, 413)):
+            self.assertEqual(post([host, origin], invalid)[0], expected)
+        review = schema.post_message(self.root, {"v": 1, "kind": "review", "from": "codex", "to": "gemini",
+            "subject": "评价", "review": {"target_id": call["id"], "verdict": "accept", "comment": "好"}})
+        self.assertEqual(post([host, origin], {"id": review["id"]})[0], 400)
+        result = post([host, origin], body)
+        self.assertEqual(result, (200, {"ok": True, "id": call["id"], "status": "cancelled"}))
+        self.assertEqual(overlay_data.build_messages_payload(self.root, status="cancelled")["messages"][0]["state_label"], "已中止")
+
+    def test_http_endpoints_host_origin_and_400_404(self) -> None:
+        self._post_call(subject="HTTP冒烟")
+        with contextlib.ExitStack() as stack:
+            try:
+                srv = overlay_server.OverlayServer(self.root, 0, quiet=True)
+            except PermissionError:
+                port = 18790
+                # Keep urllib and the HTTP handler on a real streaming socket in restricted CI.
+                def connect(connection):
+                    connection.sock, peer = socket.socketpair()
+                    def serve():
+                        with peer:
+                            handler = overlay_server.make_handler_class(self.root, quiet=True)
+                            handler(peer, ("127.0.0.1", 1), SimpleNamespace(server_address=("127.0.0.1", port)))
+                    threading.Thread(target=serve, daemon=True).start()
+                stack.enter_context(patch.object(http.client.HTTPConnection, "connect", connect))
+            else:
+                port = srv.server_address[1]
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                stack.callback(srv.server_close)
+                stack.callback(srv.shutdown)
+            base = f"http://127.0.0.1:{port}"
+            with urllib.request.urlopen(f"{base}/") as r:
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.read(), overlay_server.UI_HTML_PATH.read_bytes())
+            with urllib.request.urlopen(f"{base}/api/messages") as r:
+                data = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(len(data["messages"]), 1)
+            with urllib.request.urlopen(f"{base}/api/quota") as r:
+                q = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(q["ok"])
+            with urllib.request.urlopen(f"{base}/api/inbox-pulse") as r:
+                p = json.loads(r.read().decode("utf-8"))
+                self.assertFalse(p["committed"])
+
+            # 非法筛选 -> 400
+            with self.assertRaises(urllib.error.HTTPError) as cm400:
+                urllib.request.urlopen(f"{base}/api/messages?status=invalid")
+            self.assertEqual(cm400.exception.code, 400)
+
+            # 未知路径 -> 404
+            with self.assertRaises(urllib.error.HTTPError) as cm404:
+                urllib.request.urlopen(f"{base}/api/unknown")
+            self.assertEqual(cm404.exception.code, 404)
+
+            # 跨域 Origin -> 403
+            req = urllib.request.Request(f"{base}/api/messages", headers={"Origin": "https://evil.example"})
+            with self.assertRaises(urllib.error.HTTPError) as cm403:
+                urllib.request.urlopen(req)
+            self.assertEqual(cm403.exception.code, 403)
+
+    def test_dynamic_agent_short_name_disabled_history_and_no_secret_leak(self) -> None:
+        from collab import helper_models, registry
+        registry.register(self.root, registry.record("planner", "Pl", name="Planner", quota="agy"))
+        call = self._post_call(
+            **{
+                "from": "cursor-cli",
+                "to": "planner",
+                "subject": "动态注册测试",
+                "call": {
+                    "cli": "agy",
+                    "input_path": str(self.task),
+                    "output_path": str(self.output),
+                    "cwd": str(self.root),
+                },
+            }
+        )
+        # pulse 扫描到新注册收件箱
+        p_res = pulse.check_pulse(self.root, agent="planner", commit=True)
+        self.assertTrue(p_res["ok"])
+        self.assertEqual([ch["id"] for ch in p_res["changes"]], [call["id"]])
+
+        # 停用后拒绝新投递，但历史仍可读
+        registry.set_enabled(self.root, "planner", False)
+        with self.assertRaises(ValueError):
+            self._post_call(to="planner", subject="停用后不可投递")
+
+        # 写入私有凭据测试密钥，验证浮层绝不泄露
+        with tempfile.TemporaryDirectory() as fake_home:
+            sentinel = "sentinel-overlay-secret-9988"
+            with patch.dict(os.environ, {"HOME": str(Path(fake_home).resolve())}):
+                helper_models.add(self.root, "custom", "m1", "https://example.test/v1", None, sentinel)
+                q_payload = overlay_data.build_quota_payload(self.root, daily_cache_path=self.root / "no.json")
+                m_payload = overlay_data.build_messages_payload(self.root)
+        self.assertIn("planner", m_payload["agents"])
+        self.assertEqual([m["id"] for m in m_payload["messages"]], [call["id"]])
+        planner_ch = next(c for c in q_payload["channels"] if c["id"] == "planner")
+        self.assertEqual(planner_ch["short_name"], "Pl")
+        self.assertFalse(planner_ch["enabled"])
+        self.assertNotIn(sentinel, json.dumps(q_payload, ensure_ascii=False))
+        self.assertNotIn(sentinel, json.dumps(m_payload, ensure_ascii=False))
+
+    def test_quota_availability_fields_auto_recovery_and_ui_contract(self) -> None:
+        sessions_dir = self.root / "codex_sessions"
+        sessions_dir.mkdir()
+        future_reset = int((datetime.now().astimezone() + timedelta(hours=1)).timestamp())
+        session_file = sessions_dir / "rollout-1.jsonl"
+        session_file.write_text(
+            json.dumps({
+                "timestamp": "2026-12-01T15:55:00Z",
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {
+                        "plan_type": "plus",
+                        "primary": {"used_percent": 100.0, "resets_at": future_reset},
+                        "secondary": {"used_percent": 20.0, "resets_at": future_reset + 86400},
+                    },
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        # 同时为 agy 写入运行时冷却
+        agy_avail_dt = (datetime.now().astimezone() + timedelta(minutes=20)).replace(microsecond=0)
+        availability.record_cooldown(self.root, "agy", available_at=agy_avail_dt, detail="quota exceeded")
+
+        q1 = overlay_data.build_quota_payload(
+            self.root,
+            daily_cache_path=self.root / "no.json",
+            codex_sessions_dir=sessions_dir,
+        )
+        by_id = {c["id"]: c for c in q1["channels"]}
+        for ch in q1["channels"]:
+            self.assertIn("available", ch)
+            self.assertIn("unavailable_reason", ch)
+            self.assertIn("available_at", ch)
+        self.assertFalse(by_id["codex"]["available"])
+        self.assertEqual(by_id["codex"]["unavailable_reason"], "quota_exhausted")
+        self.assertTrue(by_id["codex"]["available_at"])
+        self.assertFalse(by_id["agy"]["available"])
+        self.assertEqual(by_id["agy"]["unavailable_reason"], "quota_exhausted")
+        self.assertEqual(by_id["agy"]["available_at"], agy_avail_dt.isoformat(timespec="seconds"))
+        self.assertTrue(by_id["api"]["available"])
+
+        # 实时会话额度恢复 > 0 后，codex（含冷却清理）恢复可用
+        availability.record_cooldown(
+            self.root,
+            "codex",
+            available_at=agy_avail_dt,
+            codex_sessions_dir=sessions_dir,
+        )
+        session_file.write_text(
+            json.dumps({
+                "timestamp": "2026-12-01T16:05:00Z",
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {
+                        "plan_type": "plus",
+                        "primary": {"used_percent": 10.0, "resets_at": future_reset},
+                        "secondary": {"used_percent": 20.0, "resets_at": future_reset + 86400},
+                    },
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        q2 = overlay_data.build_quota_payload(
+            self.root,
+            daily_cache_path=self.root / "no.json",
+            codex_sessions_dir=sessions_dir,
+        )
+        by_id2 = {c["id"]: c for c in q2["channels"]}
+        self.assertTrue(by_id2["codex"]["available"])
+        self.assertIsNone(by_id2["codex"]["unavailable_reason"])
+        self.assertIsNone(by_id2["codex"]["available_at"])
+
+        # 校验 ui.html 保留灰白双弧与告警态/恢复提示文案
+        ui_text = overlay_server.UI_HTML_PATH.read_text(encoding="utf-8")
+        self.assertIn("stroke: activeStroke", ui_text)
+        self.assertIn("'#ffffff'", ui_text)
+        self.assertIn("rgba(255,255,255,.24)", ui_text)
+        self.assertIn(".ch-btn.unavailable", ui_text)
+        self.assertIn("unavail-badge", ui_text)
+        self.assertIn("状态：额度已耗尽（暂不可用，预计", ui_text)
+        self.assertIn(".msg.kind-report", ui_text)
+        self.assertIn("['report', 'report']", ui_text)
+        self.assertIn("↩ 回执：", ui_text)
+        self.assertIn("makeChannelAvatar", ui_text)
+        self.assertIn("ch-av", ui_text)
+        self.assertIn("ch-arcs", ui_text)
+        self.assertIn("usage-badge", ui_text)
+        self.assertIn(".ch-btn.no-dual", ui_text)
+        # 校验窄宽响应式布局、去掉独立 #viewer 下拉，以及底部合并状态与建议间隔
+        self.assertNotIn('<select id="viewer"', ui_text)
+        self.assertIn("narrow-top", ui_text)
+        self.assertIn("narrow-bar", ui_text)
+        self.assertIn("proj-compact", ui_text)
+        self.assertIn("syncResponsiveLayout", ui_text)
+        self.assertIn("updateChannelScrollHints", ui_text)
+        footer_idx = ui_text.index('<footer id="footer"')
+        footer_end = ui_text.index("</footer>", footer_idx)
+        footer_html = ui_text[footer_idx:footer_end]
+        self.assertIn('id="stats"', footer_html)
+        self.assertIn('id="pulse-backoff"', footer_html)
+
+    def test_api_messages_kind_report_rendering(self) -> None:
+        call = self._post_call(**{"from": "cursor-cli", "to": "codex", "subject": "浮层回执测试"})
+        with patch.object(runners, "execute_call", return_value=(0, "浮层回执摘要正文", "")):
+            done = runners.run_saved(self.root, call["id"])
+        self.assertEqual(done["status"], "done")
+
+        with contextlib.ExitStack() as stack:
+            try:
+                srv = overlay_server.OverlayServer(self.root, 0, quiet=True)
+            except PermissionError:
+                port = 18790
+
+                def connect(connection):
+                    connection.sock, peer = socket.socketpair()
+
+                    def serve():
+                        with peer:
+                            handler = overlay_server.make_handler_class(self.root, quiet=True)
+                            handler(peer, ("127.0.0.1", 1), SimpleNamespace(server_address=("127.0.0.1", port)))
+
+                    threading.Thread(target=serve, daemon=True).start()
+
+                stack.enter_context(patch.object(http.client.HTTPConnection, "connect", connect))
+            else:
+                port = srv.server_address[1]
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                stack.callback(srv.server_close)
+                stack.callback(srv.shutdown)
+
+            base = f"http://127.0.0.1:{port}"
+            with urllib.request.urlopen(f"{base}/api/messages?kind=report") as r:
+                self.assertEqual(r.status, 200)
+                payload = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(len(payload["messages"]), 1)
+            rep = payload["messages"][0]
+            self.assertEqual(rep["kind"], "report")
+            self.assertEqual(rep["from"], "codex")
+            self.assertEqual(rep["to"], "cursor-cli")
+            self.assertEqual(rep["mention"], "@cursor-cli")
+            self.assertEqual(rep["target_id"], call["id"])
+            self.assertEqual(rep["target_short_id"], call["id"][-8:])
+            self.assertEqual(rep["target_subject"], "浮层回执测试")
+            self.assertEqual(rep["status"], "done")
+            self.assertEqual(rep["state_label"], "已完成")
+            self.assertEqual(rep["summary"], "浮层回执摘要正文")
+            self.assertEqual(rep["output_path"], str(self.output.resolve()))
+            self.assertTrue(rep["target_available"])
+
+    def test_agy_live_quota_prefers_gemini_pool_over_claude_gpt(self) -> None:
+        daemon_dir = self.root / "agy_daemon"
+        daemon_dir.mkdir()
+        (daemon_dir / "hub_1.json").write_text(
+            json.dumps({"pid": os.getpid(), "httpPort": 54321, "csrfToken": "tok"}),
+            encoding="utf-8",
+        )
+        summary_resp = {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {"window": "weekly", "remainingFraction": 0.853, "resetTime": "2026-12-08T06:05:19Z"},
+                        {"window": "5h", "remainingFraction": 0.869, "resetTime": "2026-12-03T08:04:12Z"},
+                    ],
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {"window": "weekly", "remainingFraction": 0.452, "resetTime": "2026-12-04T06:25:23Z"},
+                        {"window": "5h", "remainingFraction": 0.0, "resetTime": "2026-12-03T07:00:00Z"},
+                    ],
+                },
+            ]
+        }
+        env_clean = {k: v for k, v in os.environ.items() if k != "COLLAB_AGY_LIVE_QUOTA_DISABLE"}
+        with patch.dict(os.environ, env_clean, clear=True), \
+                patch.object(availability, "_post_local_hub", return_value=summary_resp):
+            res = availability.load_agy_live_quota((daemon_dir,))
+        self.assertTrue(res["available"])
+        self.assertEqual(res["selected_pool"], "Gemini Models")
+        self.assertEqual(res["quota_5h_remaining_pct"], 86.9)
+        self.assertEqual(res["quota_week_remaining_pct"], 85.3)
+        self.assertEqual(res["reset_5h_at"], "2026-12-03T08:04:12Z")
+        self.assertEqual(res["reset_week_at"], "2026-12-08T06:05:19Z")
+        avail_map = availability.check_all(self.root, live_quotas={"agy": res, "codex": {"available": False}})
+        self.assertTrue(avail_map["agy"]["available"])
+
+        # 无 Gemini 分组时回退读取可用池
+        fallback_resp = {
+            "groups": [
+                {
+                    "displayName": "Default Pool",
+                    "buckets": [
+                        {"window": "weekly", "remainingFraction": 0.61, "resetTime": "2026-12-09T00:00:00Z"},
+                        {"window": "5h", "remainingFraction": 0.42, "resetTime": "2026-12-03T09:00:00Z"},
+                    ],
+                }
+            ]
+        }
+        with patch.dict(os.environ, env_clean, clear=True), \
+                patch.object(availability, "_post_local_hub", return_value=fallback_resp):
+            fb = availability.load_agy_live_quota((daemon_dir,))
+        self.assertTrue(fb["available"])
+        self.assertIsNone(fb["selected_pool"])
+        self.assertEqual(fb["quota_5h_remaining_pct"], 42.0)
+        self.assertEqual(fb["quota_week_remaining_pct"], 61.0)
+
+    def test_helper_models_collapsed_into_single_api_channel_and_modal_focus(self) -> None:
+        from collab import helper_models
+
+        with tempfile.TemporaryDirectory() as fake_home:
+            secrets = ("secret-helper-alpha-111", "secret-helper-beta-222", "secret-helper-gamma-333")
+            with patch.dict(os.environ, {"HOME": str(Path(fake_home).resolve())}):
+                helper_models.add(self.root, "m-one", "model-one", "https://provider-a.example/v1", None, secrets[0])
+                helper_models.add(self.root, "m-two", "model-two", "https://provider-a.example/v1", None, secrets[1])
+                helper_models.add(self.root, "m-three", "model-three", "https://provider-b.example/v1", None, secrets[2])
+                q_payload = overlay_data.build_quota_payload(self.root, daily_cache_path=self.root / "no.json")
+
+        channel_ids = [c["id"] for c in q_payload["channels"]]
+        self.assertEqual(channel_ids.count("api"), 1)
+        for alias in ("m-one", "m-two", "m-three"):
+            self.assertNotIn(alias, channel_ids)
+        api_ch = next(c for c in q_payload["channels"] if c["id"] == "api")
+        self.assertEqual(api_ch["helper_models_count"], 3)
+        self.assertEqual(
+            [(m["alias"], m["model_id"], m["host"]) for m in api_ch["helper_models"]],
+            [
+                ("m-one", "model-one", "provider-a.example"),
+                ("m-three", "model-three", "provider-b.example"),
+                ("m-two", "model-two", "provider-a.example"),
+            ],
+        )
+        dumped = json.dumps(q_payload, ensure_ascii=False)
+        for secret in secrets:
+            self.assertNotIn(secret, dumped)
+        self.assertNotIn("key_ref", dumped)
+
+        ui_text = overlay_server.UI_HTML_PATH.read_text(encoding="utf-8")
+        self.assertIn("openQuotaModal(ch.id)", ui_text)
+        self.assertIn("qtabs", ui_text)
+        self.assertIn("helperModels", ui_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

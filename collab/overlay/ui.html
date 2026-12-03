@@ -1,0 +1,1113 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>COLLAB HUD</title>
+<style>
+:root{
+  --bg:rgba(16,19,26,.84);--bg2:rgba(25,29,40,.92);--card:rgba(255,255,255,.045);
+  --card-h:rgba(255,255,255,.075);--bd:rgba(255,255,255,.11);--bd2:rgba(255,255,255,.18);
+  --fg:#edf1f7;--fg2:#9aa4b6;--fg3:#667085;--blue:#38bdf8;--green:#34d399;
+  --red:#f87171;--amber:#fbbf24;--indigo:#818cf8;
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;
+  --mono:"SF Mono",ui-monospace,Menlo,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-font-smoothing:antialiased}
+html,body{height:100%;font-family:var(--font);color:var(--fg);font-size:12px;user-select:none;overflow:hidden}
+body{display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 20% 0%,#1f293d,#0b0e14 68%)}
+body.desktop-mode{display:block;background:transparent}
+#hud{
+  position:relative;width:430px;max-width:100vw;height:620px;display:flex;flex-direction:column;
+  background:var(--bg);backdrop-filter:blur(26px) saturate(170%);-webkit-backdrop-filter:blur(26px) saturate(170%);
+  border:1px solid var(--bd);border-radius:16px;overflow:hidden;
+  box-shadow:0 24px 64px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.1);
+}
+body.desktop-mode #hud{width:100vw;height:100vh;border-radius:14px;box-shadow:inset 0 1px 0 rgba(255,255,255,.1)}
+/* Row 1: Top bar */
+#topbar{
+  height:46px;flex-shrink:0;padding:0 10px 0 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;
+  border-bottom:1px solid rgba(255,255,255,.07);background:linear-gradient(180deg,rgba(255,255,255,.05),rgba(255,255,255,0));
+  cursor:grab;
+}
+#topbar:active{cursor:grabbing}
+.brand{display:flex;align-items:center;gap:7px;flex-shrink:0;min-width:0}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green);flex-shrink:0;animation:breathe 2.4s ease-in-out infinite}
+.dot.busy{background:var(--blue);box-shadow:0 0 9px var(--blue)}
+.dot.err{background:var(--red);box-shadow:0 0 9px var(--red)}
+.title{font-size:11.5px;font-weight:700;letter-spacing:.14em;color:#f3f6fb;white-space:nowrap}
+#mini-summary{display:none;font-size:11px;color:var(--fg2);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#channels{
+  display:flex;align-items:center;gap:7px;flex:1 1 auto;min-width:0;height:46px;padding:5px 5px;
+  overflow-x:auto;overflow-y:hidden;scrollbar-width:none;scroll-behavior:smooth;
+}
+#channels::-webkit-scrollbar{display:none}
+#channels .ch-btn{flex-shrink:0}
+#channels .ch-btn:first-child{margin-left:auto}
+#channels.has-left{-webkit-mask-image:linear-gradient(90deg,transparent 0,#000 12px,#000 100%);mask-image:linear-gradient(90deg,transparent 0,#000 12px,#000 100%)}
+#channels.has-right{-webkit-mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 12px),transparent 100%);mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 12px),transparent 100%)}
+#channels.has-left.has-right{-webkit-mask-image:linear-gradient(90deg,transparent 0,#000 12px,#000 calc(100% - 12px),transparent 100%);mask-image:linear-gradient(90deg,transparent 0,#000 12px,#000 calc(100% - 12px),transparent 100%)}
+body:not(.collapsed) #hud.narrow-top #topbar{padding:0 6px}
+body:not(.collapsed) #hud.narrow-top .brand{display:none}
+.ch-btn{
+  position:relative;width:34px;height:34px;border-radius:10px;border:1px solid var(--bd);background:rgba(255,255,255,.055);
+  display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;color:var(--fg);
+  transition:border-color .16s,background .16s,transform .12s;font-family:var(--mono);font-size:11px;font-weight:600;
+  font-variant-numeric:tabular-nums;
+}
+.ch-btn:hover,.ch-btn.active{background:rgba(255,255,255,.11);border-color:rgba(255,255,255,.26);transform:translateY(-.5px)}
+.ch-btn.no-dual{border-color:transparent;background:rgba(255,255,255,.06)}
+.ch-btn.no-dual:hover,.ch-btn.no-dual.active{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.2)}
+.ch-btn.unavailable{border-color:rgba(239,68,68,.68);background:rgba(127,29,29,.45);color:#fecaca}
+.ch-btn.unavailable:hover,.ch-btn.unavailable.active{border-color:rgba(248,113,113,.9);background:rgba(153,27,27,.58)}
+.ch-av{
+  position:relative;z-index:1;width:20px;height:20px;border-radius:50%;overflow:hidden;
+  display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 1px rgba(16,19,26,.78);pointer-events:none;
+}
+.ch-btn.no-dual .ch-av{width:26px;height:26px;border-radius:7px;box-shadow:0 1px 4px rgba(0,0,0,.32)}
+.ch-btn.unavailable .ch-av img{filter:saturate(.55) brightness(.85)}
+.ch-av img{width:100%;height:100%;object-fit:cover;display:block}
+.ch-av-fb{
+  display:none;width:100%;height:100%;align-items:center;justify-content:center;
+  font-family:var(--font);font-size:9.5px;font-weight:700;color:#fff;letter-spacing:-.02em;
+}
+.ch-av.fallback .ch-av-fb{display:flex}
+.ch-arcs{position:absolute;inset:2px;width:30px;height:30px;display:block;pointer-events:none;z-index:2}
+.ch-btn .unavail-badge{
+  position:absolute;top:-3px;right:-3px;z-index:4;width:12px;height:12px;border-radius:50%;
+  background:#dc2626;border:1.5px solid rgba(16,19,26,.96);color:#fff;
+  font-family:var(--font);font-size:8.5px;font-weight:800;line-height:9px;display:flex;align-items:center;justify-content:center;
+  pointer-events:none;box-shadow:0 0 6px rgba(220,38,38,.75);
+}
+.ch-btn .usage-badge{
+  position:absolute;top:-4px;left:-4px;z-index:4;min-width:14px;height:13px;padding:0 3.5px;border-radius:4px;
+  background:#1e293b;border:1px solid rgba(148,163,184,.5);color:#e2e8f0;
+  font-family:var(--mono);font-size:8.5px;font-weight:700;line-height:11px;font-variant-numeric:tabular-nums;
+  display:flex;align-items:center;justify-content:center;pointer-events:none;box-shadow:0 1px 4px rgba(0,0,0,.45);
+}
+.ch-btn .usage-badge.has-usage{background:#0369a1;border-color:rgba(125,211,252,.72);color:#f0f9ff}
+/* Hover Codex-style Quota Popover */
+#qpop{
+  position:absolute;top:50px;right:10px;width:226px;max-width:calc(100% - 20px);z-index:40;display:none;
+  background:rgba(20,23,31,.96);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);
+  border:1px solid rgba(255,255,255,.14);border-radius:11px;padding:9px 11px;
+  box-shadow:0 14px 36px rgba(0,0,0,.55),0 2px 8px rgba(0,0,0,.3);
+}
+#qpop.open{display:block;animation:fadeIn .12s ease-out}
+.qp-alert{
+  font-size:11px;font-weight:600;color:#fecaca;background:rgba(153,27,27,.48);
+  border:1px solid rgba(248,113,113,.5);border-radius:7px;padding:5px 7px;margin-bottom:7px;line-height:1.4;
+}
+.qp-title{font-size:11.5px;font-weight:700;color:#f3f6fb;margin-bottom:2px}
+.qp-src{font-size:10.5px;color:var(--fg2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.qp-div{height:1px;background:rgba(255,255,255,.09);margin:7px 0}
+.qp-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;line-height:1.75;font-variant-numeric:tabular-nums}
+.qp-row span:first-child{color:var(--fg2);white-space:nowrap;flex-shrink:0}
+.qp-row span:last-child{color:var(--fg);font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right}
+.qp-row.qcard-hd{align-items:flex-start}
+.qp-row.qcard-hd span:first-child{white-space:normal;flex-shrink:1;line-height:1.45}
+.qp-row.qcard-hd span:last-child{white-space:nowrap;flex-shrink:0;overflow:visible}
+.qp-foot{
+  width:100%;border:0;background:none;color:var(--blue);font-size:11.5px;font-weight:500;text-align:left;
+  cursor:pointer;padding:2px 0 0;display:flex;align-items:center;justify-content:space-between;
+}
+.qp-foot:hover{color:#7dd3fc}
+/* Row 2: Project controls & action icon buttons */
+#statbar{
+  height:30px;flex-shrink:0;padding:0 10px 0 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;
+  border-bottom:1px solid rgba(255,255,255,.06);background:rgba(0,0,0,.14);cursor:grab;
+}
+#statbar:active{cursor:grabbing}
+#proj{display:flex;align-items:center;gap:4px;min-width:0}
+.proj-wrap{position:relative;display:inline-flex;align-items:center;min-width:0}
+.proj-compact{display:none}
+#project{
+  max-width:156px;height:22px;padding:0 6px;border-radius:6px;border:1px solid var(--bd);
+  background:rgba(255,255,255,.04);color:var(--fg);font-size:11px;cursor:pointer;
+}
+body:not(.collapsed) #hud.narrow-bar #statbar{padding:0 8px 0 10px}
+body:not(.collapsed) #hud.narrow-bar .proj-wrap{
+  width:26px;height:22px;border-radius:6px;border:1px solid var(--bd);background:rgba(255,255,255,.055);
+  justify-content:center;color:var(--fg2);transition:.15s;overflow:hidden;flex-shrink:0;
+}
+body:not(.collapsed) #hud.narrow-bar .proj-wrap:hover{background:rgba(255,255,255,.1);border-color:var(--bd2);color:var(--fg)}
+body:not(.collapsed) #hud.narrow-bar .proj-wrap.custom-proj{border-color:rgba(56,189,248,.5);color:var(--blue);background:rgba(56,189,248,.12)}
+body:not(.collapsed) #hud.narrow-bar .proj-compact{display:inline-flex;align-items:center;justify-content:center;pointer-events:none}
+body:not(.collapsed) #hud.narrow-bar #project{
+  position:absolute;inset:0;width:100%;min-width:0;max-width:100%;height:100%;
+  opacity:0;cursor:pointer;padding:0;border:0;-webkit-appearance:none;appearance:none;
+}
+.lane-h{font-size:10px;letter-spacing:.04em;color:var(--fg3);padding:2px 2px 0}
+.checks{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.checks label{font-size:11px;color:var(--fg2)}
+#pname,#pcwd{width:100%;box-sizing:border-box;margin-bottom:8px;border-radius:6px;border:1px solid var(--bd);background:rgba(255,255,255,.04);color:var(--fg);padding:4px 6px;font-size:12px}
+.acts{display:flex;align-items:center;gap:5px;flex-shrink:0}
+.ibtn{
+  position:relative;width:22px;height:22px;border-radius:6px;border:1px solid transparent;background:transparent;
+  color:var(--fg2);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:.15s;
+}
+.ibtn:hover,.ibtn.on{background:rgba(255,255,255,.09);border-color:var(--bd);color:var(--fg)}
+.ibtn.filtered::after{content:"";position:absolute;top:2px;right:2px;width:5px;height:5px;border-radius:50%;background:var(--blue)}
+.ibtn.spin svg{animation:spin .55s linear infinite}
+/* Floating Filter Popover */
+#fpop{
+  position:absolute;top:78px;right:10px;width:276px;max-width:calc(100% - 20px);z-index:35;display:none;
+  background:rgba(20,23,31,.96);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);
+  border:1px solid rgba(255,255,255,.14);border-radius:11px;padding:10px;box-shadow:0 14px 36px rgba(0,0,0,.55);
+}
+#fpop.open{display:block;animation:fadeIn .12s ease-out}
+.fg{margin-bottom:8px}.fg:last-child{margin-bottom:0}
+.fl{font-size:10px;color:var(--fg3);margin-bottom:5px;letter-spacing:.04em}
+.pills{display:flex;flex-wrap:wrap;gap:5px}
+.pill{
+  border:1px solid var(--bd);background:rgba(255,255,255,.04);color:var(--fg2);font-size:11px;
+  padding:2px 8px;border-radius:999px;cursor:pointer;transition:.14s;
+}
+.pill:hover{border-color:var(--bd2);color:var(--fg)}
+.pill.on{background:rgba(56,189,248,.18);border-color:rgba(56,189,248,.55);color:#e0f2fe}
+/* Row 3: Main chat feed (>80% height) */
+#feed{flex:1;min-height:0;overflow-y:auto;padding:8px 9px;display:flex;flex-direction:column;gap:7px}
+#feed::-webkit-scrollbar{width:5px}
+#feed::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14);border-radius:99px}
+.empty{margin:auto;color:var(--fg3);font-size:12px}
+.msg{
+  display:flex;gap:8px;padding:8px 9px;border-radius:11px;background:var(--card);border:1px solid rgba(255,255,255,.075);
+  transition:background .15s,border-color .15s;
+}
+.msg:hover{background:var(--card-h)}
+.msg.st-pending{border:1px dashed rgba(255,255,255,.24);background:rgba(255,255,255,.03)}
+.msg.st-running{border:1px solid rgba(56,189,248,.65);animation:pulseBd 1.9s ease-in-out infinite;background:rgba(56,189,248,.055)}
+.msg.st-done{border-left:3px solid var(--green)}
+.msg.st-error{border-left:3px solid var(--red);background:rgba(248,113,113,.05)}
+.msg.st-cancelled{opacity:.52;filter:grayscale(.9)}
+.msg.st-cancelled .m-title,.msg.st-cancelled .m-body{text-decoration:line-through}
+.av{
+  width:30px;height:30px;border-radius:9px;flex-shrink:0;overflow:hidden;position:relative;
+  display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;color:#fff;
+  border:1px solid rgba(255,255,255,.14);
+}
+.av img{width:100%;height:100%;object-fit:cover;display:block}
+.av .badge{display:none;width:100%;height:100%;align-items:center;justify-content:center}
+.av.fallback .badge{display:flex}
+.mc{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
+.mh{display:flex;align-items:center;gap:5px;flex-wrap:wrap;line-height:1.2}
+.m-from{font-weight:600;color:#f3f6fb;font-size:11.5px}
+.m-time{margin-left:auto;font-size:10px;color:var(--fg3);font-variant-numeric:tabular-nums}
+.tag{font-size:10px;padding:1px 6px;border-radius:999px;border:1px solid var(--bd);color:var(--fg2);background:rgba(255,255,255,.05);line-height:1.45}
+.tag.at{background:rgba(129,140,248,.18);border-color:rgba(129,140,248,.48);color:#e0e7ff;font-weight:600}
+.tag.verdict{background:rgba(52,211,153,.15);border-color:rgba(52,211,153,.45);color:#a7f3d0;font-weight:600}
+.tag.sid{font-family:var(--mono);color:var(--fg3);border-color:transparent;background:rgba(255,255,255,.04)}
+.tag.st-pending{background:rgba(251,191,36,.15);border-color:rgba(251,191,36,.48);color:#fde68a;font-weight:600}
+.tag.st-running{background:rgba(56,189,248,.18);border-color:rgba(56,189,248,.58);color:#7dd3fc;font-weight:600}
+.tag.st-done{background:rgba(52,211,153,.15);border-color:rgba(52,211,153,.48);color:#6ee7b7;font-weight:600}
+.tag.st-error{background:rgba(248,113,113,.16);border-color:rgba(248,113,113,.5);color:#fca5a5;font-weight:600}
+.tag.st-cancelling,.tag.st-cancelled{background:rgba(148,163,184,.14);border-color:rgba(148,163,184,.36);color:#94a3b8;font-weight:600}
+.msg.kind-review,.msg.kind-reply,.msg.kind-report{margin-left:14px;border-radius:14px 14px 14px 4px;background:rgba(129,140,248,.08);border:1px solid rgba(129,140,248,.24);border-left:3px solid #818cf8}
+.msg.kind-report.st-done{background:rgba(52,211,153,.06);border-color:rgba(52,211,153,.24);border-left:3px solid var(--green)}
+.msg.kind-report.st-error{background:rgba(248,113,113,.07);border-color:rgba(248,113,113,.28);border-left:3px solid var(--red)}
+.msg.kind-report.st-cancelled{background:rgba(148,163,184,.07);border-color:rgba(148,163,184,.26);border-left:3px solid #94a3b8;opacity:.78;filter:none}
+.msg.kind-report.st-cancelled .m-title,.msg.kind-report.st-cancelled .m-body{text-decoration:none}
+.quote-ref{font-size:10.5px;color:var(--fg3);padding:3px 7px;border-radius:6px;background:rgba(255,255,255,.04);border-left:2px solid rgba(129,140,248,.5);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.msg.kind-report.st-done .quote-ref{border-left-color:rgba(52,211,153,.6)}
+.msg.kind-report.st-error .quote-ref{border-left-color:rgba(248,113,113,.65)}
+.msg.kind-report.st-cancelled .quote-ref{border-left-color:rgba(148,163,184,.55)}
+.spin-ring{width:11px;height:11px;border:1.8px solid rgba(56,189,248,.25);border-top-color:var(--blue);border-radius:50%;animation:spin .8s linear infinite;flex-shrink:0}
+.m-title{font-size:12px;font-weight:600;color:#eef2f8;line-height:1.35;word-break:break-word;user-select:text}
+.m-body{font-size:11.5px;color:var(--fg2);line-height:1.45;word-break:break-word;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;user-select:text}
+.m-acts{display:flex;align-items:center;gap:5px;margin-top:2px;flex-wrap:wrap}
+.cbtn{
+  border:1px solid var(--bd);background:rgba(255,255,255,.05);color:var(--fg2);font-size:10.5px;
+  padding:2px 7px;border-radius:6px;cursor:pointer;transition:.14s;
+}
+.cbtn:hover{background:rgba(255,255,255,.12);color:var(--fg);border-color:var(--bd2)}
+.cbtn.danger{border-color:rgba(248,113,113,.35);color:#fca5a5}
+.cbtn.danger:hover{background:rgba(248,113,113,.16);border-color:rgba(248,113,113,.65);color:#fee2e2}
+.cbtn.confirm{background:rgba(239,68,68,.28);border-color:#f87171;color:#fff;font-weight:600}
+/* Row 4: Footer (status summary + suggested poll interval on single line) */
+#footer{
+  height:26px;flex-shrink:0;padding:0 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;
+  border-top:1px solid rgba(255,255,255,.07);background:rgba(0,0,0,.22);font-size:10.5px;color:var(--fg2);
+  white-space:nowrap;overflow:hidden;
+}
+#stats{font-size:10.5px;color:var(--fg2);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+#pulse-wrap{display:inline-flex;align-items:center;gap:4px;flex-shrink:0;white-space:nowrap}
+.pulse-label{font-size:10px;color:var(--fg3)}
+#pulse-backoff{white-space:nowrap;font-family:var(--mono);color:var(--fg2);font-size:10px;font-variant-numeric:tabular-nums}
+body:not(.collapsed) #hud.narrow-foot .pulse-label{display:none}
+/* Collapsed Capsule Mode */
+body.desktop-mode.collapsed #hud{height:38px;border-radius:999px;background:rgba(16,19,26,.9)}
+body.desktop-mode.collapsed #topbar{height:38px;border-bottom:0;padding:0 9px 0 11px}
+body.desktop-mode.collapsed #statbar,
+body.desktop-mode.collapsed #feed,
+body.desktop-mode.collapsed #footer,
+body.desktop-mode.collapsed #qpop,
+body.desktop-mode.collapsed #fpop{display:none!important}
+body.desktop-mode.collapsed #mini-summary{display:block}
+body.desktop-mode.collapsed .ch-btn{width:26px;height:26px;border-radius:8px}
+body.desktop-mode.collapsed .ch-btn .ch-arcs{inset:1.5px;width:23px;height:23px}
+body.desktop-mode.collapsed .ch-btn .ch-av{width:15px;height:15px}
+body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
+/* Modal */
+#modal{
+  position:absolute;inset:0;z-index:60;display:none;align-items:center;justify-content:center;
+  background:rgba(6,8,13,.66);backdrop-filter:blur(6px);padding:14px;
+}
+#modal.open{display:flex}
+.mbox{
+  width:100%;max-height:90%;display:flex;flex-direction:column;background:var(--bg2);
+  border:1px solid var(--bd2);border-radius:12px;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.6);
+}
+.mhead{display:flex;align-items:center;justify-content:space-between;padding:9px 12px;border-bottom:1px solid var(--bd);font-weight:600;font-size:12px}
+.mclose{border:0;background:transparent;color:var(--fg2);cursor:pointer;font-size:15px;line-height:1;padding:2px 5px;border-radius:5px}
+.mclose:hover{background:rgba(255,255,255,.1);color:var(--fg)}
+.mcontent{padding:11px 12px;overflow:auto;font-size:11.5px;line-height:1.55;color:var(--fg);user-select:text}
+.mpre{font-family:var(--mono);font-size:11px;white-space:pre-wrap;word-break:break-word;color:#dbe4f3}
+.qcard{padding:8px 10px;border-radius:9px;background:rgba(255,255,255,.04);border:1px solid var(--bd);margin-bottom:8px}
+.qcard:last-child{margin-bottom:0}
+.qcard.focused{border-color:rgba(99,102,241,.48);background:rgba(99,102,241,.07)}
+.qcard-jump{cursor:pointer;transition:.14s}
+.qcard-jump:hover{border-color:var(--bd2);background:rgba(255,255,255,.07)}
+.qtabs{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:9px}
+.qtab{border:1px solid var(--bd);background:rgba(255,255,255,.04);color:var(--fg2);font-size:10.5px;padding:3px 8px;border-radius:999px;cursor:pointer;transition:.14s;display:inline-flex;align-items:center;gap:4px}
+.qtab:hover{background:rgba(255,255,255,.1);color:var(--fg);border-color:var(--bd2)}
+.qtab.on{background:rgba(99,102,241,.28);border-color:rgba(129,140,248,.75);color:#fff;font-weight:600}
+.qsec-h{font-size:10.5px;color:var(--fg2);font-weight:600;margin:8px 0 4px}
+.qmodels{display:flex;flex-direction:column;gap:4px;max-height:220px;overflow:auto}
+.qmodel-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 7px;border-radius:7px;background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.06);font-size:10.5px}
+.qmodel-alias{font-family:var(--mono);font-weight:600;color:#f3f6fb;white-space:nowrap}
+.qmodel-meta{color:var(--fg3);font-family:var(--mono);font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;text-align:right}
+.qmodel-calls{color:var(--fg2);font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0}
+@keyframes breathe{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.48;transform:scale(.84)}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes fadeIn{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:translateY(0)}}
+@keyframes pulseBd{0%,100%{border-color:rgba(56,189,248,.4);box-shadow:0 0 0 0 rgba(56,189,248,.16)}50%{border-color:rgba(56,189,248,.92);box-shadow:0 0 0 2px rgba(56,189,248,.14)}}
+</style>
+</head>
+<body>
+<div id="hud">
+  <header id="topbar">
+    <div class="brand">
+      <span id="sdot" class="dot"></span>
+      <span class="title">COLLAB</span>
+      <span id="mini-summary"></span>
+    </div>
+    <div id="channels"></div>
+  </header>
+  <div id="qpop" role="tooltip"></div>
+  <div id="statbar">
+    <div id="proj">
+      <div id="proj-wrap" class="proj-wrap" title="默认项目">
+        <span class="proj-compact" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.4 1.6h4.6A1.5 1.5 0 0 1 14 6.1v5.4a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7z"/></svg>
+        </span>
+        <select id="project" aria-label="项目"></select>
+      </div>
+      <button id="btn-project" class="ibtn" title="新建项目" aria-label="新建项目">+</button>
+      <button id="btn-project-edit" class="ibtn" title="管理项目" aria-label="管理项目">
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M13.2 9.7a1.1 1.1 0 0 0 .22 1.21l.04.04a1.33 1.33 0 1 1-1.88 1.88l-.04-.04a1.1 1.1 0 0 0-1.21-.22 1.1 1.1 0 0 0-.67 1.01V13.8a1.33 1.33 0 1 1-2.66 0v-.06a1.1 1.1 0 0 0-.72-1.01 1.1 1.1 0 0 0-1.21.22l-.04.04a1.33 1.33 0 1 1-1.88-1.88l.04-.04a1.1 1.1 0 0 0 .22-1.21 1.1 1.1 0 0 0-1.01-.67H2.2a1.33 1.33 0 1 1 0-2.66h.06a1.1 1.1 0 0 0 1.01-.72 1.1 1.1 0 0 0-.22-1.21l-.04-.04a1.33 1.33 0 1 1 1.88-1.88l.04.04a1.1 1.1 0 0 0 1.21.22h.05a1.1 1.1 0 0 0 .67-1.01V2.2a1.33 1.33 0 1 1 2.66 0v.06a1.1 1.1 0 0 0 .67 1.01 1.1 1.1 0 0 0 1.21-.22l.04-.04a1.33 1.33 0 1 1 1.88 1.88l-.04.04a1.1 1.1 0 0 0-.22 1.21v.05a1.1 1.1 0 0 0 1.01.67H13.8a1.33 1.33 0 1 1 0 2.66h-.06a1.1 1.1 0 0 0-1.01.67z"/></svg>
+      </button>
+    </div>
+    <div class="acts">
+      <button id="btn-filter" class="ibtn" title="筛选" aria-label="筛选">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h12l-4.5 5.2v4.3l-3 1.5V8.2L2 3z"/></svg>
+      </button>
+      <button id="btn-refresh" class="ibtn" title="刷新" aria-label="刷新">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/><path d="M13.5 2.5v2.9h-2.9"/></svg>
+      </button>
+    </div>
+  </div>
+  <div id="fpop"></div>
+  <main id="feed"><div class="empty">加载中…</div></main>
+  <footer id="footer" title="等待同步…">
+    <span id="stats">待 0 · 跑 0 · 完 0 · 错 0</span>
+    <span id="pulse-wrap"><span class="pulse-label">建议间隔</span><span id="pulse-backoff">--</span></span>
+  </footer>
+  <div id="modal"><div class="mbox"><div class="mhead"><span id="mtitle"></span><button id="mclose" class="mclose" aria-label="关闭">×</button></div><div id="mcontent" class="mcontent"></div></div></div>
+</div>
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search);
+  if (qs.get('desktop') === '1') document.body.classList.add('desktop-mode');
+
+  const $ = id => document.getElementById(id);
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+  const svgEl = (tag, attrs) => { const n = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v)); return n; };
+
+  function updateChannelScrollHints() {
+    const box = $('channels');
+    if (!box) return;
+    const maxScroll = Math.max(0, box.scrollWidth - box.clientWidth);
+    box.classList.toggle('has-left', box.scrollLeft > 1);
+    box.classList.toggle('has-right', maxScroll > 1 && box.scrollLeft < maxScroll - 1);
+  }
+
+  function syncResponsiveLayout() {
+    const hud = $('hud');
+    const bar = $('topbar');
+    if (!hud || !bar) return;
+    if (document.body.classList.contains('collapsed')) {
+      hud.classList.remove('narrow-top', 'narrow-bar', 'narrow-foot');
+      updateChannelScrollHints();
+      return;
+    }
+    const hudW = hud.clientWidth || 0;
+    const topW = bar.clientWidth || 0;
+    const channelsNeeded = Math.max(0, state.channels.length) * 41 + 10;
+    const brandNeeded = 96;
+    hud.classList.toggle('narrow-top', topW > 0 && topW < brandNeeded + channelsNeeded + 24);
+    hud.classList.toggle('narrow-bar', hudW > 0 && hudW <= 320);
+    hud.classList.toggle('narrow-foot', hudW > 0 && hudW <= 310);
+    requestAnimationFrame(updateChannelScrollHints);
+  }
+
+  window.__collabSetCollapsed = flag => {
+    document.body.classList.toggle('collapsed', Boolean(flag));
+    syncResponsiveLayout();
+  };
+
+  const storeGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
+  const storeSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+  const storeDel = k => { try { localStorage.removeItem(k); } catch {} };
+
+  const state = { filters: { to: '', kind: '', status: '' }, channels: [], recipients: new Set(), confirmMap: new Map(), qHover: null, qTimer: null, project: storeGet('collab-project') || 'default', viewer: storeGet('collab-viewer') || '', projects: [], agents: [], projSig: '', msgSeq: 0, pulseSeq: 0, refreshing: false, refreshQueued: false, pollTimer: null };
+  const PALETTE = { agy: '#6366f1', codex: '#10b981', api: '#f59e0b', user: '#38bdf8' };
+  const colorOf = name => PALETTE[String(name || '').toLowerCase()] || `hsl(${[...String(name || 'x')].reduce((a, c) => a + c.charCodeAt(0) * 37, 0) % 360} 55% 48%)`;
+  const arcColor = p => p == null ? 'rgba(255,255,255,.22)' : p <= 15 ? '#f87171' : p <= 35 ? '#fbbf24' : '#34d399';
+  const SHORT_NAMES = { agy: 'Ag', codex: 'Cx', gemini: 'Ge', cursor: 'Cu', 'cursor-cli': 'Cu', api: 'Ap' };
+  const avatarFile = id => String(id || '').toLowerCase() === 'cursor-cli' ? 'cursor' : String(id || '').toLowerCase();
+  const clampPct = v => v == null || isNaN(Number(v)) ? null : Math.max(0, Math.min(100, Math.round(Number(v))));
+
+  function formatRecoverHHMM(iso) {
+    if (!iso) return '--:--';
+    const d = new Date(iso);
+    if (!isNaN(d.getTime())) {
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      return `${hh}:${mm}`;
+    }
+    const m = String(iso).match(/T(\d{2}:\d{2})/);
+    return m ? m[1] : '--:--';
+  }
+
+  function normChannel(raw, key) {
+    const id = String(raw?.id || raw?.channel || raw?.name || key || '').toLowerCase();
+    const p5 = clampPct(raw?.quota_5h_remaining_pct ?? raw?.remaining_5h_pct ?? raw?.five_hour_remaining_pct ?? raw?.quota_5h_pct);
+    const p7 = clampPct(raw?.quota_week_remaining_pct ?? raw?.remaining_7d_pct ?? raw?.weekly_remaining_pct ?? raw?.quota_7d_pct);
+    const dual = p5 != null || p7 != null || ['agy', 'codex'].includes(raw?.quota_provider ?? id);
+    const calls = raw?.inbox_calls_total ?? raw?.today_calls ?? raw?.calls ?? 0;
+    const todayTok = raw?.today_tokens;
+    const shortName = raw?.short_name || SHORT_NAMES[id] || id.slice(0, 2).toUpperCase();
+    const available = raw?.available !== false;
+    const helperModels = Array.isArray(raw?.helper_models) ? raw.helper_models : [];
+    const helperModelsCount = Number(raw?.helper_models_count ?? helperModels.length) || 0;
+    return {
+      id,
+      shortName,
+      label: raw?.label || id.toUpperCase(),
+      status: raw?.quota_status || raw?.source || (dual ? '实时接口' : '无额度接口'),
+      p5,
+      p7,
+      dual,
+      calls,
+      calls7d: raw?.inbox_calls_7d ?? null,
+      todayTok,
+      resetAt: raw?.reset_at || null,
+      resetWeekAt: raw?.reset_week_at || null,
+      planType: raw?.plan_type || null,
+      quotaGroups: Array.isArray(raw?.quota_groups) ? raw.quota_groups : [],
+      models: (raw?.models && typeof raw.models === 'object') ? raw.models : {},
+      helperModels,
+      helperModelsCount,
+      available,
+      unavailableReason: raw?.unavailable_reason || null,
+      availableAt: raw?.available_at || null,
+    };
+  }
+
+  function makeChannelAvatar(ch) {
+    const wrap = el('span', 'ch-av');
+    wrap.style.background = colorOf(ch.id);
+    const img = document.createElement('img');
+    img.src = `/assets/${encodeURIComponent(avatarFile(ch.id))}.png`;
+    img.alt = ch.label;
+    img.addEventListener('error', () => { img.style.display = 'none'; wrap.classList.add('fallback'); });
+    wrap.append(img, el('span', 'ch-av-fb', ch.shortName));
+    return wrap;
+  }
+
+  function makeDualArcSvg(ch) {
+    const unavail = ch.available === false;
+    const trackStroke = unavail ? 'rgba(248,113,113,.32)' : 'rgba(255,255,255,.24)';
+    const activeStroke = unavail ? '#f87171' : '#ffffff';
+    const svg = svgEl('svg', { class: 'ch-arcs', viewBox: '0 0 32 32', fill: 'none', 'aria-hidden': 'true' });
+    const topD = 'M 3.0 12.76 A 13.4 13.4 0 0 1 29.0 12.76';
+    const botD = 'M 3.0 19.24 A 13.4 13.4 0 0 0 29.0 19.24';
+    for (const d of [topD, botD]) {
+      svg.append(svgEl('path', { d, stroke: trackStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round' }));
+    }
+    if (ch.p5 != null && ch.p5 > 0) {
+      svg.append(svgEl('path', { d: topD, pathLength: 100, stroke: activeStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-dasharray': `${ch.p5} 100` }));
+    }
+    if (ch.p7 != null && ch.p7 > 0) {
+      svg.append(svgEl('path', { d: botD, pathLength: 100, stroke: activeStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-dasharray': `${ch.p7} 100` }));
+    }
+    return svg;
+  }
+
+  function renderChannels(channels) {
+    state.channels = channels;
+    const box = $('channels');
+    box.replaceChildren();
+    for (const ch of channels) {
+      const cls = `ch-btn${ch.dual ? '' : ' no-dual'}${ch.available === false ? ' unavailable' : ''}`;
+      const btn = el('button', cls);
+      btn.type = 'button';
+      const countNum = Number(ch.calls) || 0;
+      const ariaExtra = (ch.id === 'api' && ch.helperModelsCount > 0) ? ` · 已接入 ${ch.helperModelsCount} 个模型` : '';
+      btn.setAttribute(
+        'aria-label',
+        ch.available === false ? `${ch.label}（暂不可用）` : (ch.dual ? ch.label : `${ch.label}（调用 ${countNum} 次${ariaExtra}）`)
+      );
+      btn.append(makeChannelAvatar(ch));
+      if (ch.dual) {
+        btn.append(makeDualArcSvg(ch));
+        if (ch.available === false) {
+          const badge = el('span', 'unavail-badge', '!');
+          badge.setAttribute('aria-hidden', 'true');
+          btn.append(badge);
+        }
+      } else {
+        const countTxt = countNum > 99 ? '99+' : String(countNum);
+        const uBadge = el('span', `usage-badge${countNum > 0 ? ' has-usage' : ''}`, countTxt);
+        uBadge.setAttribute('aria-hidden', 'true');
+        btn.append(uBadge);
+      }
+      btn.addEventListener('mouseenter', () => showQPop(ch, btn));
+      btn.addEventListener('mouseleave', scheduleHideQPop);
+      btn.addEventListener('click', () => { hideQPop(); openQuotaModal(ch.id); });
+      box.append(btn);
+    }
+    syncResponsiveLayout();
+    if (state.qHover) {
+      const cur = channels.find(c => c.id === state.qHover);
+      if (cur && $('qpop').classList.contains('open')) fillQPop(cur);
+    }
+  }
+
+  function fillQPop(ch) {
+    const pop = $('qpop');
+    pop.replaceChildren();
+    if (ch.available === false) {
+      const hhmm = formatRecoverHHMM(ch.availableAt);
+      pop.append(el('div', 'qp-alert', `状态：额度已耗尽（暂不可用，预计 ${hhmm} 恢复）`));
+    }
+    pop.append(el('div', 'qp-title', ch.label), el('div', 'qp-src', `额度来源：${ch.status}`), el('div', 'qp-div'));
+    const addRow = (k, v) => { const r = el('div', 'qp-row'); r.append(el('span', '', k), el('span', '', v)); pop.append(r); };
+    addRow('5 小时用量上限', ch.dual ? (ch.p5 != null ? `剩余 ${ch.p5}%` : '--') : '无上限');
+    addRow('每周限额', ch.dual ? (ch.p7 != null ? `剩余 ${ch.p7}%` : '--') : '无上限');
+    addRow(ch.dual ? '今日用量' : '留言调用', String(ch.calls));
+    if (ch.helperModels.length) {
+      const names = ch.helperModels.slice(0, 3).map(m => m.alias).join(', ');
+      addRow('已接入模型', `${ch.helperModels.length} 个（${names}${ch.helperModels.length > 3 ? '…' : ''}）`);
+    }
+    pop.append(el('div', 'qp-div'));
+    const foot = el('button', 'qp-foot');
+    foot.type = 'button';
+    foot.append(el('span', '', '查看详细用量'), el('span', '', '›'));
+    foot.addEventListener('click', () => { hideQPop(); openQuotaModal(ch.id); });
+    pop.append(foot);
+  }
+  function showQPop(ch, btn) {
+    clearTimeout(state.qTimer);
+    state.qHover = ch.id;
+    document.querySelectorAll('.ch-btn.active').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    fillQPop(ch);
+    $('qpop').classList.add('open');
+  }
+  function hideQPop() { $('qpop').classList.remove('open'); state.qHover = null; document.querySelectorAll('.ch-btn.active').forEach(b => b.classList.remove('active')); }
+  function scheduleHideQPop() { clearTimeout(state.qTimer); state.qTimer = setTimeout(hideQPop, 180); }
+  $('qpop').addEventListener('mouseenter', () => clearTimeout(state.qTimer));
+  $('qpop').addEventListener('mouseleave', scheduleHideQPop);
+
+  function openModal(title, node) { $('mtitle').textContent = title; $('mcontent').replaceChildren(node); $('modal').classList.add('open'); }
+  function closeModal() { $('modal').classList.remove('open'); }
+  $('mclose').addEventListener('click', closeModal);
+  $('modal').addEventListener('click', e => { if (e.target === $('modal')) closeModal(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeModal(); $('fpop').classList.remove('open'); hideQPop(); } });
+
+  function renderQuotaCard(ch, focusedFlag) {
+    const c = el('div', `qcard${focusedFlag ? ' focused' : ' qcard-jump'}`);
+    if (ch.available === false) {
+      c.append(el('div', 'qp-alert', `状态：额度已耗尽（暂不可用，预计 ${formatRecoverHHMM(ch.availableAt)} 恢复）`));
+    }
+    const h = el('div', 'qp-row qcard-hd');
+    h.append(el('span', '', `${ch.label} · ${ch.status}`), el('span', '', ch.dual ? '双额度' : '计数'));
+    c.append(h, el('div', 'qp-div'));
+    const addRow = (k, v) => { const r = el('div', 'qp-row'); r.append(el('span', '', k), el('span', '', v)); c.append(r); };
+    const p5Val = ch.dual ? (ch.p5 != null ? `剩余 ${ch.p5}%${ch.resetAt ? ` · 重置 ${formatRecoverHHMM(ch.resetAt)}` : ''}` : '--') : '无上限';
+    const p7Val = ch.dual ? (ch.p7 != null ? `剩余 ${ch.p7}%${ch.resetWeekAt ? ` · 重置 ${formatRecoverHHMM(ch.resetWeekAt)}` : ''}` : '--') : '无上限';
+    addRow('5 小时用量上限', p5Val);
+    addRow('每周限额', p7Val);
+    addRow(ch.dual ? '今日用量 / 留言' : '留言调用', ch.calls7d != null ? `${ch.calls}（近 7 天 ${ch.calls7d}）` : String(ch.calls));
+    if (ch.todayTok != null) addRow('今日 Token', String(ch.todayTok));
+    if (focusedFlag) {
+      if (ch.quotaGroups.length) {
+        c.append(el('div', 'qsec-h', `额度分组（${ch.quotaGroups.length}）`));
+        const gList = el('div', 'qmodels');
+        for (const g of ch.quotaGroups) {
+          const row = el('div', 'qmodel-row');
+          const gName = g.display_name || g.pool || g.name || 'pool';
+          const r5 = clampPct(g.quota_5h_remaining_pct);
+          const rw = clampPct(g.quota_week_remaining_pct);
+          row.append(
+            el('span', 'qmodel-alias', gName),
+            el('span', 'qmodel-meta', `5h ${r5 != null ? r5 + '%' : '--'} / 周 ${rw != null ? rw + '%' : '--'}`)
+          );
+          gList.append(row);
+        }
+        c.append(gList);
+      }
+      if (ch.helperModels.length) {
+        c.append(el('div', 'qsec-h', `已接入 Helper 模型（${ch.helperModels.length}）`));
+        const mList = el('div', 'qmodels');
+        for (const m of ch.helperModels) {
+          const row = el('div', 'qmodel-row');
+          const callsNum = Number(m.calls) || 0;
+          row.append(
+            el('span', 'qmodel-alias', m.alias),
+            el('span', 'qmodel-meta', `${m.model_id}${m.host ? ' @ ' + m.host : ''}`),
+            el('span', 'qmodel-calls', callsNum > 0 ? `${callsNum} 次` : '')
+          );
+          mList.append(row);
+        }
+        c.append(mList);
+      }
+      const modelEntries = Object.entries(ch.models || {});
+      if (modelEntries.length && !ch.helperModels.length) {
+        c.append(el('div', 'qsec-h', '模型调用统计'));
+        const mList = el('div', 'qmodels');
+        for (const [mName, cnt] of modelEntries.sort((a, b) => Number(b[1]) - Number(a[1]))) {
+          const row = el('div', 'qmodel-row');
+          row.append(el('span', 'qmodel-alias', mName), el('span', 'qmodel-calls', `${cnt} 次`));
+          mList.append(row);
+        }
+        c.append(mList);
+      }
+    } else {
+      c.addEventListener('click', () => openQuotaModal(ch.id));
+    }
+    return c;
+  }
+
+  function openQuotaModal(focusId = '') {
+    const wrap = el('div');
+    const target = focusId ? state.channels.find(c => c.id === focusId) : null;
+    if (state.channels.length) {
+      const tabs = el('div', 'qtabs');
+      for (const ch of state.channels) {
+        const b = el('button', `qtab${target && target.id === ch.id ? ' on' : ''}`, ch.shortName ? `${ch.shortName} · ${ch.label}` : ch.label);
+        b.type = 'button';
+        b.addEventListener('click', () => openQuotaModal(ch.id));
+        tabs.append(b);
+      }
+      const allBtn = el('button', `qtab${!target ? ' on' : ''}`, '全部');
+      allBtn.type = 'button';
+      allBtn.addEventListener('click', () => openQuotaModal(''));
+      tabs.append(allBtn);
+      wrap.append(tabs);
+    }
+    if (target) {
+      wrap.append(renderQuotaCard(target, true));
+      openModal(`${target.label} · 详细用量`, wrap);
+      return;
+    }
+    for (const ch of state.channels) {
+      wrap.append(renderQuotaCard(ch, false));
+    }
+    if (!state.channels.length) wrap.append(el('div', 'empty', '暂无通道额度数据'));
+    openModal('全部通道 · 详细用量', wrap);
+  }
+
+  function currentProjectMembers() {
+    const cur = state.projects.find(p => p.id === state.project) || state.projects[0];
+    return cur ? (cur.collaborators || []) : [];
+  }
+
+  function renderFilterPop() {
+    const pop = $('fpop');
+    pop.replaceChildren();
+    const members = currentProjectMembers();
+    if (members.length) {
+      const vg = el('div', 'fg');
+      vg.append(el('div', 'fl', '视角'));
+      const vrow = el('div', 'pills');
+      for (const [val, txt] of [['', '时间线'], ...members.map(id => [id, id])]) {
+        const b = el('button', `pill${state.viewer === val ? ' on' : ''}`, txt);
+        b.type = 'button';
+        b.addEventListener('click', () => {
+          state.viewer = val;
+          if (state.viewer) storeSet('collab-viewer', state.viewer);
+          else storeDel('collab-viewer');
+          updateFilterBtn();
+          renderFilterPop();
+          fetchMessages();
+        });
+        vrow.append(b);
+      }
+      vg.append(vrow);
+      pop.append(vg);
+    }
+    const groups = [
+      ['@收件人', 'to', [['', '全部'], ...[...state.recipients].map(r => [r, `@${r}`])]],
+      ['类型', 'kind', [['', '全部'], ['call', 'call'], ['review', 'review'], ['reply', 'reply'], ['report', 'report']]],
+      ['状态', 'status', [['', '全部'], ['pending', '待办'], ['running', '运行'], ['done', '完成'], ['error', '出错'], ['cancelling', '已请求中止'], ['cancelled', '已中止']]]
+    ];
+    for (const [label, key, opts] of groups) {
+      const g = el('div', 'fg');
+      g.append(el('div', 'fl', label));
+      const row = el('div', 'pills');
+      for (const [val, txt] of opts) {
+        const b = el('button', `pill${state.filters[key] === val ? ' on' : ''}`, txt);
+        b.type = 'button';
+        b.addEventListener('click', () => { state.filters[key] = val; updateFilterBtn(); renderFilterPop(); fetchMessages(); });
+        row.append(b);
+      }
+      g.append(row); pop.append(g);
+    }
+  }
+  function updateFilterBtn() {
+    const active = Boolean(state.filters.to || state.filters.kind || state.filters.status || state.viewer);
+    $('btn-filter').classList.toggle('filtered', active);
+  }
+  $('btn-filter').addEventListener('click', e => {
+    e.stopPropagation();
+    const open = $('fpop').classList.toggle('open');
+    $('btn-filter').classList.toggle('on', open);
+    if (open) renderFilterPop();
+  });
+  document.addEventListener('click', e => {
+    if (!$('fpop').contains(e.target) && e.target !== $('btn-filter')) { $('fpop').classList.remove('open'); $('btn-filter').classList.remove('on'); }
+  });
+
+  async function openPreview(id, slot, label) {
+    openModal(`${label}预览 #${String(id).slice(0, 6)}`, el('div', 'mpre', '加载中…'));
+    try {
+      const r = await fetch(`/api/preview?id=${encodeURIComponent(id)}&slot=${encodeURIComponent(slot)}`);
+      const ct = r.headers.get('content-type') || '';
+      let txt = ct.includes('json') ? await r.json() : await r.text();
+      if (txt && typeof txt === 'object') txt = txt.content ?? txt.text ?? txt.preview ?? txt.body ?? JSON.stringify(txt, null, 2);
+      $('mcontent').replaceChildren(el('pre', 'mpre', String(txt || '（空内容）')));
+    } catch (err) {
+      $('mcontent').replaceChildren(el('pre', 'mpre', `预览加载失败：${err.message}`));
+    }
+  }
+
+  function makeAvatar(from) {
+    const name = String(from || '?');
+    const av = el('div', 'av');
+    av.style.background = colorOf(name);
+    const img = document.createElement('img');
+    img.src = `/assets/${encodeURIComponent(avatarFile(name))}.png`;
+    img.alt = name;
+    img.addEventListener('error', () => { img.style.display = 'none'; av.classList.add('fallback'); });
+    av.append(img, el('span', 'badge', name.slice(0, 1).toUpperCase()));
+    return av;
+  }
+
+  function renderMessages(list) {
+    const counts = { pending: 0, running: 0, done: 0, error: 0, cancelling: 0, cancelled: 0 };
+    for (const m of list) {
+      const st = String(m.state || m.status || '').toLowerCase();
+      if (m.kind === 'call' && st in counts) counts[st]++;
+      if (m.to) state.recipients.add(String(m.to).toLowerCase());
+      if (m.from) state.recipients.add(String(m.from).toLowerCase());
+    }
+    const sum = `待 ${counts.pending} · 跑 ${counts.running} · 完 ${counts.done} · 错 ${counts.error}${counts.cancelling ? ` · 已请求中止 ${counts.cancelling}` : ''}${counts.cancelled ? ` · 止 ${counts.cancelled}` : ''}`;
+    $('stats').textContent = sum;
+    $('stats').title = sum;
+    $('mini-summary').textContent = sum;
+    const dot = $('sdot');
+    dot.className = `dot${counts.error ? ' err' : counts.running ? ' busy' : ''}`;
+
+    const feed = $('feed');
+    const keepBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 28;
+    feed.replaceChildren();
+    if (!list.length) { feed.append(el('div', 'empty', '暂无符合条件的协作消息')); return; }
+
+    const now = Date.now();
+    const laneName = { received: '收到', sent: '发出', other: '项目里其他人的往来' };
+    let lastLane = '';
+    for (const m of list) {
+      if (state.viewer && m.lane && m.lane !== lastLane) {
+        lastLane = m.lane;
+        feed.append(el('div', 'lane-h', laneName[m.lane] || m.lane));
+      }
+      const st = String(m.state || m.status || 'done').toLowerCase();
+      const kind = String(m.kind || 'call').toLowerCase();
+      const card = el('article', `msg kind-${kind} st-${st}`);
+      card.append(makeAvatar(m.from));
+
+      const mc = el('div', 'mc');
+      const mh = el('div', 'mh');
+      if (st === 'running') mh.append(el('span', 'spin-ring'));
+      mh.append(el('span', 'm-from', String(m.from || 'unknown')));
+      if (m.to) mh.append(el('span', 'tag at', `@${m.to}`));
+      if (kind === 'review' || kind === 'reply') {
+        const verdict = m.verdict || m.stance || m.conclusion || m.decision || kind;
+        mh.append(el('span', 'tag verdict', String(verdict)));
+        mh.append(el('span', 'tag sid', `#${m.target_short_id || m.short_id || String(m.id || '').slice(-8)}`));
+      } else if (kind === 'report') {
+        mh.append(el('span', `tag st-${st}`, m.state_label || st));
+        mh.append(el('span', 'tag sid', `#${m.target_short_id || m.short_id || String(m.id || '').slice(-8)}`));
+      } else {
+        mh.append(el('span', `tag st-${st}`, m.state_label || kind));
+      }
+      if (m.time || m.created_at) mh.append(el('span', 'm-time', String(m.time || m.created_at).replace(/^.*T/, '').slice(0, 8)));
+      mc.append(mh);
+
+      if (kind === 'report') {
+        const refLabel = m.target_subject || m.target_short_id || m.target_id || '';
+        if (refLabel) mc.append(el('div', 'quote-ref', `↩ 回执：${refLabel}`));
+      } else if ((kind === 'review' || kind === 'reply') && m.target_subject) {
+        mc.append(el('div', 'quote-ref', `↩ 引用：${m.target_subject}`));
+      }
+      const title = m.title || m.subject;
+      if (title && !(kind === 'report' && m.target_subject && title === `回执：${m.target_subject}`)) {
+        mc.append(el('div', 'm-title', String(title)));
+      }
+      const body = m.comment || m.body || m.summary || m.content || m.message || '';
+      if (body) {
+        const bodyEl = el('div', 'm-body');
+        if ((kind === 'review' || kind === 'reply' || kind === 'report') && m.to) {
+          const atSpan = el('span', 'tag at', `@${m.to}`);
+          atSpan.style.marginRight = '5px';
+          bodyEl.append(atSpan, document.createTextNode(String(body)));
+        } else {
+          bodyEl.textContent = String(body);
+        }
+        mc.append(bodyEl);
+      }
+
+      const acts = el('div', 'm-acts');
+      if (kind === 'call') {
+        const bTask = el('button', 'cbtn', '任务'); bTask.type = 'button';
+        bTask.addEventListener('click', () => openPreview(m.id, 'input', '任务'));
+        const bOut = el('button', 'cbtn', '产出'); bOut.type = 'button';
+        bOut.addEventListener('click', () => openPreview(m.id, 'output', '产出'));
+        acts.append(bTask, bOut);
+      }
+      if (kind === 'call' && (st === 'pending' || st === 'running')) {
+        const exp = state.confirmMap.get(m.id) || 0;
+        const armed = exp > now;
+        const bCan = el('button', `cbtn ${armed ? 'confirm' : 'danger'}`, armed ? '确认中止？' : '中止');
+        bCan.type = 'button';
+        bCan.addEventListener('click', async () => {
+          const t = state.confirmMap.get(m.id) || 0;
+          if (t > Date.now()) {
+            state.confirmMap.delete(m.id);
+            bCan.disabled = true; bCan.textContent = '中止中…';
+            try { await fetch('/api/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: m.id }) }); } catch {}
+            fetchMessages();
+          } else {
+            state.confirmMap.set(m.id, Date.now() + 3000);
+            bCan.className = 'cbtn confirm'; bCan.textContent = '确认中止？';
+            setTimeout(() => { if ((state.confirmMap.get(m.id) || 0) <= Date.now()) { state.confirmMap.delete(m.id); bCan.className = 'cbtn danger'; bCan.textContent = '中止'; } }, 3050);
+          }
+        });
+        acts.append(bCan);
+      }
+      if (acts.childElementCount) mc.append(acts);
+      card.append(mc);
+      feed.append(card);
+    }
+    if (keepBottom) feed.scrollTop = feed.scrollHeight;
+  }
+
+  function fillProjectControls() {
+    const sel = $('project');
+    const wrap = $('proj-wrap');
+    const projectIds = state.projects.map(p => p.id + ':' + p.name).join('|');
+    const current = state.projects.find(p => p.id === state.project) || state.projects[0];
+    if (current) state.project = current.id;
+    const members = current ? current.collaborators || [] : [];
+    const projName = current ? (current.name || current.id) : state.project;
+    if (wrap) {
+      wrap.title = `项目：${projName}`;
+      wrap.classList.toggle('custom-proj', state.project !== 'default');
+    }
+    if (state.viewer && !members.includes(state.viewer)) {
+      state.viewer = '';
+      storeDel('collab-viewer');
+    }
+    updateFilterBtn();
+    const sig = projectIds + '>' + members.join(',') + '>' + state.project;
+    if (sig === state.projSig && sel.options.length) return;
+    state.projSig = sig;
+    sel.replaceChildren();
+    for (const p of state.projects) {
+      const o = document.createElement('option');
+      o.value = p.id;
+      o.textContent = p.name || p.id;
+      sel.append(o);
+    }
+    sel.value = state.project;
+    if ($('fpop').classList.contains('open')) renderFilterPop();
+  }
+
+  async function fetchProjects() {
+    try {
+      const r = await fetch('/api/projects');
+      if (!r.ok) throw new Error(r.status);
+      const data = await r.json();
+      state.projects = Array.isArray(data.projects) ? data.projects : [];
+      state.agents = Array.isArray(data.agents) ? data.agents : [];
+      if (!state.projects.some(p => p.id === state.project)) state.project = 'default';
+      fillProjectControls();
+    } catch {}
+  }
+
+  function openCreateProject() {
+    const box = el('div');
+    const name = document.createElement('input');
+    name.id = 'pname';
+    name.placeholder = '项目名称';
+    name.maxLength = 40;
+    box.append(name);
+    const checks = el('div', 'checks');
+    const picks = [];
+    for (const agent of state.agents.filter(a => a.enabled !== false)) {
+      const label = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = true;
+      cb.dataset.id = agent.id;
+      label.append(cb, document.createTextNode(' ' + (agent.name || agent.id)));
+      checks.append(label);
+      picks.push(cb);
+    }
+    box.append(checks);
+    const err = el('div', 'lane-h', '');
+    const save = el('button', 'cbtn', '创建');
+    save.addEventListener('click', async () => {
+      const collaborators = picks.filter(cb => cb.checked).map(cb => cb.dataset.id);
+      try {
+        const r = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: name.value, collaborators }) });
+        const data = await r.json();
+        if (!r.ok || !data.ok) { err.textContent = data.error || '创建失败'; return; }
+        state.project = data.project.id;
+        state.viewer = '';
+        state.projSig = '';
+        storeSet('collab-project', state.project);
+        storeDel('collab-viewer');
+        closeModal();
+        await fetchProjects();
+        fetchMessages();
+      } catch { err.textContent = '创建失败'; }
+    });
+    box.append(err, save);
+    openModal('新建项目', box);
+    name.focus();
+  }
+
+  function openEditProject() {
+    const cur = state.projects.find(p => p.id === state.project) || state.projects[0];
+    if (!cur) return;
+    const box = el('div');
+    const name = document.createElement('input');
+    name.id = 'pname';
+    name.placeholder = '项目名称';
+    name.maxLength = 40;
+    name.value = cur.name || cur.id;
+    const cwdIn = document.createElement('input');
+    cwdIn.id = 'pcwd';
+    cwdIn.placeholder = '可选：项目默认工作目录（留空则清除）';
+    cwdIn.value = cur.cwd || '';
+    box.append(name, cwdIn);
+
+    const checks = el('div', 'checks');
+    const picks = [];
+    const curMembers = new Set(cur.collaborators || []);
+    for (const agent of state.agents.filter(a => a.enabled !== false)) {
+      const label = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = curMembers.has(agent.id);
+      cb.dataset.id = agent.id;
+      label.append(cb, document.createTextNode(' ' + (agent.name || agent.id)));
+      checks.append(label);
+      picks.push(cb);
+    }
+    box.append(checks);
+
+    const err = el('div', 'lane-h', '');
+    const row = el('div', 'm-acts');
+    const save = el('button', 'cbtn', '保存');
+    save.type = 'button';
+    save.addEventListener('click', async () => {
+      const collaborators = picks.filter(cb => cb.checked).map(cb => cb.dataset.id);
+      try {
+        const r = await fetch('/api/projects/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: cur.id,
+            name: name.value,
+            cwd: cwdIn.value.trim() || null,
+            collaborators,
+          }),
+        });
+        const data = await r.json();
+        if (!r.ok || !data.ok) { err.textContent = data.error || '保存失败'; return; }
+        state.projSig = '';
+        closeModal();
+        await fetchProjects();
+        fetchMessages();
+        fetchPulse();
+      } catch { err.textContent = '保存失败'; }
+    });
+    row.append(save);
+
+    if (cur.id !== 'default') {
+      const arch = el('button', 'cbtn danger', '归档项目');
+      arch.type = 'button';
+      arch.addEventListener('click', async () => {
+        try {
+          const r = await fetch('/api/projects/update', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: cur.id, archived: true }),
+          });
+          const data = await r.json();
+          if (!r.ok || !data.ok) { err.textContent = data.error || '归档失败'; return; }
+          state.project = 'default';
+          state.viewer = '';
+          state.projSig = '';
+          storeSet('collab-project', 'default');
+          storeDel('collab-viewer');
+          closeModal();
+          await fetchProjects();
+          fetchMessages();
+          fetchPulse();
+        } catch { err.textContent = '归档失败'; }
+      });
+      row.append(arch);
+    }
+    box.append(err, row);
+    openModal(`管理项目 · ${cur.id}`, box);
+    name.focus();
+  }
+
+  async function fetchMessages() {
+    const seq = ++state.msgSeq;
+    const reqProj = state.project || 'default';
+    const reqViewer = state.viewer || '';
+    const p = new URLSearchParams(state.filters);
+    p.set('project', reqProj);
+    if (reqViewer) p.set('viewer', reqViewer);
+    try {
+      const r = await fetch(`/api/messages?${p}`);
+      if (!r.ok) throw new Error(r.status);
+      const data = await r.json();
+      if (seq !== state.msgSeq || reqProj !== (state.project || 'default') || reqViewer !== (state.viewer || '')) return;
+      if (Array.isArray(data.agents)) state.recipients = new Set(data.agents);
+      renderMessages(Array.isArray(data) ? data : (data.messages || data.items || []));
+    } catch {}
+  }
+
+  async function fetchQuota() {
+    try {
+      const r = await fetch('/api/quota');
+      if (!r.ok) throw new Error(r.status);
+      const data = await r.json();
+      const raw = data.channels ?? data;
+      const list = Array.isArray(raw) ? raw.map(c => normChannel(c)) : Object.entries(raw || {}).map(([k, v]) => normChannel(v, k));
+      renderChannels(list);
+    } catch {}
+  }
+
+  async function fetchPulse() {
+    const seq = ++state.pulseSeq;
+    const reqProj = state.project || 'default';
+    try {
+      const r = await fetch(`/api/inbox-pulse?project=${encodeURIComponent(reqProj)}`);
+      if (!r.ok) throw new Error(r.status);
+      const p = await r.json();
+      if (seq !== state.pulseSeq || reqProj !== (state.project || 'default')) return;
+      const tip = p.message || '队列空闲';
+      $('footer').title = tip;
+      $('pulse-wrap').title = tip;
+      let bo = p.next_interval_human || p.backoff_label || p.backoff || '';
+      if (!bo && p.next_interval_sec != null) bo = p.next_interval_sec >= 60 ? `${Math.round(p.next_interval_sec / 60)}m` : `${p.next_interval_sec}s`;
+      $('pulse-backoff').textContent = String(bo || '--');
+    } catch {}
+  }
+
+  function schedulePoll() {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = setTimeout(() => refreshAll(false), 3000);
+  }
+
+  async function refreshAll(manual) {
+    if (state.refreshing) {
+      state.refreshQueued = true;
+      return;
+    }
+    clearTimeout(state.pollTimer);
+    state.refreshing = true;
+    state.refreshQueued = false;
+    if (manual) $('btn-refresh').classList.add('spin');
+    try {
+      await fetchProjects();
+      await Promise.all([fetchMessages(), fetchQuota(), fetchPulse()]);
+    } finally {
+      if (manual) setTimeout(() => $('btn-refresh').classList.remove('spin'), 320);
+      state.refreshing = false;
+      if (state.refreshQueued) {
+        state.refreshQueued = false;
+        refreshAll(false);
+      } else {
+        schedulePoll();
+      }
+    }
+  }
+
+  $('btn-refresh').addEventListener('click', () => refreshAll(true));
+  $('btn-project').addEventListener('click', openCreateProject);
+  $('btn-project-edit').addEventListener('click', openEditProject);
+  $('project').addEventListener('change', () => {
+    state.project = $('project').value;
+    state.viewer = '';
+    state.projSig = '';
+    storeSet('collab-project', state.project);
+    storeDel('collab-viewer');
+    updateFilterBtn();
+    fetchProjects().then(() => { fetchMessages(); fetchPulse(); });
+  });
+  $('channels').addEventListener('scroll', updateChannelScrollHints, { passive: true });
+  $('channels').addEventListener('wheel', e => {
+    const box = $('channels');
+    if (box.scrollWidth > box.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      e.preventDefault();
+      box.scrollLeft += e.deltaY;
+    }
+  }, { passive: false });
+  const startOverlayDrag = e => {
+    if (e.button !== 0 || e.target.closest('button, .ch-btn, #qpop, select, input, label, .proj-wrap')) return;
+    window.webkit?.messageHandlers?.collabMac?.postMessage({ type: 'startDrag' });
+  };
+  $('topbar').addEventListener('mousedown', startOverlayDrag);
+  $('statbar').addEventListener('mousedown', startOverlayDrag);
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(syncResponsiveLayout).observe($('hud'));
+  } else {
+    window.addEventListener('resize', syncResponsiveLayout);
+  }
+
+  updateFilterBtn();
+  syncResponsiveLayout();
+  refreshAll(false);
+})();
+</script>
+</body>
+</html>

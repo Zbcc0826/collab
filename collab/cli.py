@@ -1,0 +1,674 @@
+"""collab 命令行：投递留言、查看收件箱、执行已声明的 CLI。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from collab import adapters, api_channel, availability, mail, projects, pulse, registry, runners, schema, watch
+from collab.overlay import server as overlay_server
+
+
+def _root() -> Path:
+    return schema.workspace_root()
+
+
+def _print_message_line(item: dict[str, Any]) -> None:
+    status = item.get("status") or "-"
+    print(
+        f"{item.get('created_at', ''):<25} {item.get('kind', ''):<6} "
+        f"{item.get('from', '')}->{item.get('to', ''):<6} {status:<7} "
+        f"{item.get('id', '')}  {item.get('subject', '')}"
+    )
+
+
+def _body(args: argparse.Namespace) -> str:
+    if args.body and args.body_file:
+        raise ValueError("--body 和 --body-file 只能用一个")
+    if args.body_file:
+        return Path(args.body_file).read_text(encoding="utf-8")
+    return args.body or ""
+
+
+def _post_raw(raw: dict[str, Any]) -> int:
+    message = schema.post_message(_root(), raw)
+    print(message["id"])
+    print(schema.message_path(_root(), message))
+    return 0
+
+
+def cmd_post_file(path: Path) -> int:
+    """从 JSON 文件投递。文件里可以不写 id 和 created_at。"""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("留言文件必须是 JSON 对象")
+    return _post_raw(raw)
+
+
+def cmd_post_call(args: argparse.Namespace) -> int:
+    """投递一条调用 CLI 的留言。"""
+    call: dict[str, Any] = {
+        "cli": args.cli,
+        "timeout_sec": args.timeout,
+        "overwrite": args.overwrite,
+    }
+    if args.input:
+        call["input_path"] = args.input
+    if args.output:
+        call["output_path"] = args.output
+    if getattr(args, "prompt", None) is not None:
+        call["prompt"] = args.prompt
+    if args.cwd:
+        call["cwd"] = args.cwd
+    if args.sandbox:
+        call["sandbox"] = args.sandbox
+    if args.mode:
+        call["mode"] = args.mode
+    if args.model:
+        call["model"] = args.model
+    raw: dict[str, Any] = {
+        "v": 1,
+        "kind": "call",
+        "from": args.sender,
+        "to": args.to,
+        "subject": args.subject,
+        "body": _body(args),
+        "call": call,
+    }
+    if args.relates_to:
+        raw["relates_to"] = args.relates_to
+    if args.tag:
+        raw["tags"] = args.tag
+    if args.project:
+        raw["project"] = args.project
+    if not getattr(args, "force", False):
+        root = _root()
+        statuses = availability.check_all(root)
+        avail = statuses.get(args.to)
+        if avail is not None and not avail["available"]:
+            raise RuntimeError(availability.format_unavailable_message(args.to, avail))
+    return _post_raw(raw)
+
+
+def cmd_post_review(args: argparse.Namespace) -> int:
+    """投递一条对某次调用的评价。"""
+    review: dict[str, Any] = {
+        "target_id": args.target,
+        "verdict": args.verdict,
+        "comment": args.comment,
+    }
+    if args.request:
+        review["request_path"] = args.request
+    if args.output:
+        review["output_path"] = args.output
+    raw: dict[str, Any] = {
+        "v": 1,
+        "kind": "review",
+        "from": args.sender,
+        "to": args.to,
+        "subject": args.subject,
+        "body": _body(args),
+        "review": review,
+    }
+    if args.tag:
+        raw["tags"] = args.tag
+    if args.project:
+        raw["project"] = args.project
+    if not getattr(args, "force", False):
+        root = _root()
+        statuses = availability.check_all(root)
+        avail = statuses.get(args.to)
+        if avail is not None and not avail["available"]:
+            raise RuntimeError(availability.format_unavailable_message(args.to, avail))
+    return _post_raw(raw)
+
+
+def cmd_post_reply(args: argparse.Namespace) -> int:
+    """回应一条评价。发件人必须是被评价的代理。"""
+    raw: dict[str, Any] = {
+        "v": 1,
+        "kind": "reply",
+        "from": args.sender,
+        "to": args.to,
+        "subject": args.subject,
+        "body": _body(args),
+        "reply": {
+            "target_id": args.target,
+            "stance": args.stance,
+            "comment": args.comment,
+        },
+    }
+    if args.tag:
+        raw["tags"] = args.tag
+    if args.project:
+        raw["project"] = args.project
+    if not getattr(args, "force", False):
+        root = _root()
+        statuses = availability.check_all(root)
+        avail = statuses.get(args.to)
+        if avail is not None and not avail["available"]:
+            raise RuntimeError(availability.format_unavailable_message(args.to, avail))
+    return _post_raw(raw)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    """列出收件箱。"""
+    rows = schema.list_messages(
+        _root(),
+        to=args.to,
+        sender=args.sender,
+        kind=args.kind,
+        status=args.status,
+        project=args.project,
+    )
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    if not rows:
+        print("没有留言。")
+        return 0
+    for item in rows:
+        _print_message_line(item)
+    return 0
+
+
+def cmd_show(message_id: str) -> int:
+    """打印一条留言。"""
+    _path, message = schema.find_message(_root(), message_id)
+    print(json.dumps(message, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_check(path: Path) -> int:
+    """只校验，不写入收件箱。"""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    message = schema.assemble_message(raw, _root(), new=True)
+    print(f"格式正确 {message['kind']} {message['from']} -> {message['to']}")
+    return 0
+
+
+def cmd_run(message_id: str, force: bool, *, no_feedback: bool = False) -> int:
+    """执行一条 call。"""
+    message = runners.run_saved(_root(), message_id, force=force, no_feedback=no_feedback)
+    print(f"{message['status']} exit={message.get('exit_code')} {message['call']['output_path']}")
+    if message.get("stderr_tail") and message.get("status") != "done":
+        print(message["stderr_tail"], file=sys.stderr)
+    return 0 if message.get("status") == "done" else 1
+
+
+def cmd_project(args: argparse.Namespace) -> int:
+    """创建或管理项目。省略协作者时拉入当前全部已启用智能体。"""
+    root = _root()
+    if args.project_command == "list":
+        rows = projects.list_projects(root, include_archived=args.all)
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            for row in rows:
+                cwd_part = f"\t{row['cwd']}" if row.get("cwd") else ""
+                arch_part = "\t[archived]" if row.get("archived") else ""
+                print(f"{row['id']}\t{row['name']}\t{','.join(row['collaborators'])}{cwd_part}{arch_part}")
+        return 0
+    if args.project_command == "create":
+        created = projects.create_project(root, args.name, args.agent, cwd=args.cwd)
+        print(created["id"])
+        return 0
+    if args.project_command == "members":
+        if args.remove:
+            updated = projects.remove_collaborators(root, args.id, args.agent)
+        else:
+            updated = projects.add_collaborators(root, args.id, args.agent)
+        print(",".join(updated["collaborators"]))
+        return 0
+    if args.project_command == "cwd":
+        updated = projects.set_cwd(root, args.id, None if args.clear else args.cwd)
+        print(updated.get("cwd") or "(cleared)")
+        return 0
+    if args.project_command == "rename":
+        updated = projects.update_project(root, args.id, name=args.name)
+        print(f"{updated['id']}\t{updated['name']}")
+        return 0
+    if args.project_command in ("archive", "unarchive"):
+        updated = projects.update_project(root, args.id, archived=(args.project_command == "archive"))
+        print(f"{updated['id']} archived={updated['archived']}")
+        return 0
+    print(f"未知 project 子命令 {args.project_command}", file=sys.stderr)
+    return 2
+
+
+def cmd_context(args: argparse.Namespace) -> int:
+    """打印压缩后的项目往来。--load 才带上点名邮件的正文。"""
+    payload = mail.build_context(
+        _root(),
+        args.project,
+        args.agent,
+        load_ids=args.load,
+        limit=args.limit,
+        thread_id=args.thread,
+        kind=args.kind,
+        since=args.since,
+        search=args.search,
+    )
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(payload["digest"])
+    return 0
+
+
+def cmd_pulse(args: argparse.Namespace) -> int:
+    """检测收件箱变化并给出 5 分钟 → 4 小时自适应检查建议。"""
+    result = pulse.check_pulse(_root(), agent=args.agent, project=args.project, commit=not args.no_commit)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(result["message"])
+        for ch in result.get("changes") or []:
+            print(f"  - [{ch.get('type')}] {ch.get('id')} ({ch.get('from')}->{ch.get('to')}) {ch.get('subject')}")
+    return 0 if result.get("ok") else 1
+
+
+def _print_watch_cycle(res: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2 if len(res.get("notifications") or []) else None), flush=True)
+        return
+    n_ev = len(res.get("notifications") or [])
+    n_disp = len(res.get("dispatched") or [])
+    n_skip = len(res.get("skipped") or [])
+    flag = " [CIRCUIT-OPEN]" if res.get("circuit_open") else ""
+    print(f"watch events={n_ev} dispatched={n_disp} skipped={n_skip}{flag}: {res['pulse']['message']}", flush=True)
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    """前台收件箱事件通知；仅显式加 --dispatch 时受控拉起 wake_mode=dispatch 的待办 call。"""
+    results = watch.watch_loop(
+        _root(),
+        project=args.project,
+        agent=args.agent,
+        dispatch=args.dispatch,
+        allow_writes=args.allow_writes,
+        interval_sec=args.interval,
+        max_hops=args.max_hops,
+        max_errors=args.max_errors,
+        notify=args.notify_macos,
+        once=args.once,
+        on_cycle=lambda item: _print_watch_cycle(item, args.json),
+    )
+    if not results:
+        return 0
+    return 0 if results[-1].get("ok") and not results[-1].get("circuit_open") else 1
+
+
+def cmd_runner(args: argparse.Namespace) -> int:
+    """列出、注册或移除自定义可执行 CLI 适配器。"""
+    root = _root()
+    if args.runner_command == "list":
+        rows = adapters.list_runners(root)
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            for row in rows:
+                kind = "builtin" if row["builtin"] else "custom"
+                ro = "readonly" if row["readonly"] else "writable"
+                desc = f"\t{row['description']}" if row.get("description") else ""
+                print(f"{row['id']}\t{kind}\t{ro}{desc}")
+        return 0
+    if args.runner_command == "register":
+        if bool(args.argv_json) == bool(args.cmd):
+            raise ValueError("--argv-json 和 --cmd 必须二选一")
+        if args.argv_json:
+            if args.arg:
+                raise ValueError("--arg 只能与 --cmd 一起使用")
+            try:
+                argv = json.loads(args.argv_json)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"--argv-json 不是合法 JSON：{exc}") from None
+        else:
+            argv = [args.cmd, *(args.arg or [])]
+        saved = adapters.register_runner(
+            root,
+            args.id,
+            argv,
+            readonly=args.readonly,
+            description=args.desc or "",
+            default_model=args.default_model,
+            result_json_keys=args.result_key,
+            replace=args.replace,
+        )
+        print(f"{saved['id']} readonly={saved['readonly']} argv={json.dumps(saved['argv'], ensure_ascii=False)}")
+        return 0
+    if args.runner_command == "remove":
+        adapters.remove_runner(root, args.id)
+        print(f"removed {args.id}")
+        return 0
+    print(f"未知 runner 子命令 {args.runner_command}", file=sys.stderr)
+    return 2
+
+
+def cmd_guide(args: argparse.Namespace) -> int:
+    """打印新 Agent 自助发现与注册指南。"""
+    guide = adapters.build_guide(_root())
+    if args.json:
+        print(json.dumps(guide, ensure_ascii=False, indent=2))
+    else:
+        print(adapters.format_guide_text(guide))
+    return 0
+
+
+def cmd_overlay(args: argparse.Namespace) -> int:
+    """管理协作台群聊浮层服务。"""
+    root = Path(args.root).expanduser().resolve() if getattr(args, "root", None) else _root()
+    if args.overlay_command == "serve":
+        return overlay_server.serve_overlay(root, port=args.port)
+    if args.overlay_command == "start":
+        return overlay_server.start_overlay_daemon(root, port=args.port)
+    if args.overlay_command == "stop":
+        return overlay_server.stop_overlay_daemon(root)
+    if args.overlay_command == "status":
+        return overlay_server.status_overlay_daemon(root)
+    print(f"未知 overlay 子命令 {args.overlay_command}", file=sys.stderr)
+    return 2
+
+
+def _add_common(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--from", dest="sender", required=True, help="发件代理")
+    parser.add_argument("--to", required=True, help="收件代理")
+    parser.add_argument("--subject", required=True, help="一行标题")
+    parser.add_argument("--body", help="可选补充说明")
+    parser.add_argument("--body-file", type=Path, help="从文件读补充说明")
+    parser.add_argument("--tag", action="append", help="可选标签，可重复")
+    parser.add_argument("--project", help="项目 id，省略则写入默认项目")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """命令行参数。"""
+    parser = argparse.ArgumentParser(
+        prog="collab",
+        description="协作台：在收件箱留言，让 Cursor、Codex、Antigravity 互相调用 CLI。",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    agent = sub.add_parser("agent").add_subparsers(dest="action", required=True)
+    register = agent.add_parser("register")
+    register.add_argument("id")
+    register.add_argument("--short", required=True)
+    register.add_argument("--name")
+    register.add_argument("--doc")
+    register.add_argument("--quota", choices=("agy", "codex", "none"), default="none")
+    register.add_argument("--wake", choices=registry.WAKE_MODES, default=registry.DEFAULT_WAKE_MODE, help="唤醒模式：poll（巡检）或 dispatch（允许分发唤醒）")
+    register.add_argument("--join", action="append", help="注册后顺便加入指定项目（可重复，如 --join default）")
+    agent.add_parser("list").add_argument("--json", action="store_true")
+    for action in ("enable", "disable"):
+        agent.add_parser(action).add_argument("id")
+    wake_parser = agent.add_parser("wake", help="设置 Agent 唤醒模式（poll 或 dispatch）")
+    wake_parser.add_argument("id")
+    wake_parser.add_argument("mode", choices=registry.WAKE_MODES)
+
+    post = sub.add_parser("post", help="投递一条留言")
+    post_sub = post.add_subparsers(dest="post_command", required=True)
+    post_file = post_sub.add_parser("file", help="投递一份 JSON 留言")
+    post_file.add_argument("path", type=Path)
+
+    call = post_sub.add_parser("call", help="声明调用某个 CLI")
+    _add_common(call)
+    call.add_argument("--cli", required=True, choices=adapters.all_runnable_clis(_root()))
+    call.add_argument("--input", help="任务文件绝对路径（省略时使用 --prompt 或 --body 托管写入）")
+    call.add_argument("--output", help="标准输出写入的绝对路径（省略时自动分配到项目托管目录）")
+    call.add_argument("--prompt", help="内联任务内容（省略 --input 时写入项目托管附件）")
+    call.add_argument("--cwd", help="CLI 工作目录，默认项目 cwd 或协作目录")
+    call.add_argument("--sandbox", choices=schema.SANDBOXES, help="仅 codex：read-only 或 workspace-write")
+    call.add_argument(
+        "--mode",
+        choices=tuple(sorted(set(schema.AGY_MODES) | set(schema.CURSOR_MODES))),
+        help="agy: plan/accept-edits；cursor: plan/ask/edit（默认 plan 只读）",
+    )
+    call.add_argument("--model", help="agy、cursor-cli、api 或自定义 runner 的模型名 / 别名")
+    call.add_argument("--timeout", type=int, default=schema.DEFAULT_TIMEOUT)
+    call.add_argument("--overwrite", action="store_true", help="允许 run 覆盖已有产出")
+    call.add_argument("--force", action="store_true", help="目标 Agent 暂不可用时仍强制投递")
+    call.add_argument("--relates-to", help="可选的相关留言 id")
+
+    review = post_sub.add_parser("review", help="评价某条 call 的需求和产出")
+    _add_common(review)
+    review.add_argument("--target", required=True, help="被评价的 call id")
+    review.add_argument("--verdict", required=True, choices=schema.VERDICTS)
+    review.add_argument("--comment", required=True, help="评价正文")
+    review.add_argument("--request", help="需求文件；省略则用 call 的 input_path")
+    review.add_argument("--output", help="产出文件；省略则用 call 的 output_path")
+    review.add_argument("--force", action="store_true", help="目标 Agent 暂不可用时仍强制投递")
+
+    reply = post_sub.add_parser("reply", help="回应一条评价")
+    _add_common(reply)
+    reply.add_argument("--target", required=True, help="被回应的 review id")
+    reply.add_argument("--stance", required=True, choices=schema.STANCES)
+    reply.add_argument("--comment", required=True, help="回应正文")
+    reply.add_argument("--force", action="store_true", help="目标 Agent 暂不可用时仍强制投递")
+
+    cancel = sub.add_parser("cancel", help="中止一条 call")
+    cancel.add_argument("id")
+    cancel.add_argument("--reason", default="")
+
+    listing = sub.add_parser("list", help="列出留言")
+    listing.add_argument("--to")
+    listing.add_argument("--from", dest="sender")
+    listing.add_argument("--kind", choices=schema.KINDS)
+    listing.add_argument("--status", choices=schema.STATUS_FILTERS)
+    listing.add_argument("--project", help="只看这个项目；省略则跨项目列出")
+    listing.add_argument("--json", action="store_true")
+
+    project_parser = sub.add_parser("project", help="创建和查看协作项目")
+    project_sub = project_parser.add_subparsers(dest="project_command", required=True)
+    project_list = project_sub.add_parser("list", help="列出项目")
+    project_list.add_argument("--all", action="store_true", help="包含已归档项目")
+    project_list.add_argument("--json", action="store_true")
+    project_create = project_sub.add_parser("create", help="新建项目")
+    project_create.add_argument("--name", required=True)
+    project_create.add_argument("--agent", action="append", help="协作者，可重复；省略则全选已启用智能体")
+    project_create.add_argument("--cwd", help="可选：项目默认工作目录")
+    project_members = project_sub.add_parser("members", help="新增或移除项目协作者")
+    project_members.add_argument("id")
+    project_members.add_argument("--agent", action="append", required=True)
+    project_members.add_argument("--remove", action="store_true", help="从项目中移除指定协作者")
+    project_cwd = project_sub.add_parser("cwd", help="设置或清除项目默认工作目录")
+    project_cwd.add_argument("id")
+    cwd_group = project_cwd.add_mutually_exclusive_group(required=True)
+    cwd_group.add_argument("--cwd", help="工作目录绝对路径")
+    cwd_group.add_argument("--clear", action="store_true", help="清除项目默认工作目录")
+    project_rename = project_sub.add_parser("rename", help="重命名项目")
+    project_rename.add_argument("id")
+    project_rename.add_argument("--name", required=True)
+    for act, help_txt in (("archive", "归档项目（只读保留历史，禁止新投递）"), ("unarchive", "取消归档项目")):
+        p_arch = project_sub.add_parser(act, help=help_txt)
+        p_arch.add_argument("id")
+
+    context_parser = sub.add_parser("context", help="压缩查看某个项目里某个智能体能看到的往来")
+    context_parser.add_argument("--project", default=projects.DEFAULT_ID)
+    context_parser.add_argument("--agent", required=True)
+    context_parser.add_argument("--load", action="append", help="点名加载的留言 id，可重复")
+    context_parser.add_argument("--limit", type=int, default=mail.DEFAULT_LIMIT)
+    context_parser.add_argument("--thread", help="仅看所属线程（可传根 call 或任意子留言 id）")
+    context_parser.add_argument("--kind", choices=schema.KINDS, help="按留言类型过滤")
+    context_parser.add_argument("--since", help="只看该时刻/日期之后的留言（YYYY-MM-DD 或 ISO8601）")
+    context_parser.add_argument("--search", help="按主题、正文、评价、标签、代理或附件名关键词过滤")
+    context_parser.add_argument("--json", action="store_true")
+
+    show = sub.add_parser("show", help="查看一条留言")
+    show.add_argument("id")
+
+    check = sub.add_parser("check", help="校验 JSON，不投递")
+    check.add_argument("path", type=Path)
+
+    run = sub.add_parser("run", help="执行一条 call")
+    run.add_argument("id")
+    run.add_argument("--force", action="store_true", help="已完成时重跑，并允许覆盖产出")
+    run.add_argument("--no-feedback", action="store_true", help="执行结束后不自动向发起方投递 report 回执")
+
+    pulse_parser = sub.add_parser("pulse", help="检测收件箱变化并计算自适应轮询间隔")
+    pulse_parser.add_argument("--agent", help="仅检测指定收件人的收件箱")
+    pulse_parser.add_argument("--project", help="仅检测指定项目的留言变化")
+    pulse_parser.add_argument("--no-commit", action="store_true", help="只读采样，不推进基线")
+    pulse_parser.add_argument("--json", action="store_true", help="仅输出单个 JSON 对象")
+
+    watch_parser = sub.add_parser("watch", help="前台监听收件箱事件，可选受控自动分发 wake_mode=dispatch 的待办")
+    watch_parser.add_argument("--project", help="仅监听指定项目")
+    watch_parser.add_argument("--agent", help="仅监听指定收件人")
+    watch_parser.add_argument("--dispatch", action="store_true", help="显式开启自动分发（仅执行 wake_mode=dispatch 的只读任务）")
+    watch_parser.add_argument("--allow-writes", action="store_true", help="显式允许分发可写 call（谨慎使用）")
+    watch_parser.add_argument("--once", action="store_true", help="仅执行一轮检查后退出")
+    watch_parser.add_argument("--interval", type=int, default=watch.DEFAULT_INTERVAL_SEC, help="轮询间隔秒数（最小 5）")
+    watch_parser.add_argument("--max-hops", type=int, default=watch.DEFAULT_MAX_HOPS, help="防死循环最大调用链深度")
+    watch_parser.add_argument("--max-errors", type=int, default=watch.DEFAULT_MAX_ERRORS, help="连续失败熔断阈值")
+    watch_parser.add_argument("--notify-macos", action="store_true", help="发现新变化时发送本机桌面通知")
+    watch_parser.add_argument("--json", action="store_true", help="输出 JSON 格式")
+
+    overlay_parser = sub.add_parser("overlay", help="只读群聊浮层与额度观察服务")
+    overlay_sub = overlay_parser.add_subparsers(dest="overlay_command", required=True)
+    overlay_serve = overlay_sub.add_parser("serve", help="前台启动本地回环浮层 HTTP 服务")
+    overlay_serve.add_argument("--port", type=int, default=None, help="监听端口，默认 18790")
+    overlay_serve.add_argument("--root", type=Path, help="指定协作目录（用于多实例进程识别）")
+    overlay_start = overlay_sub.add_parser("start", help="后台启动本地回环浮层 HTTP 服务")
+    overlay_start.add_argument("--port", type=int, default=None, help="监听端口，默认 18790")
+    overlay_sub.add_parser("stop", help="停止后台浮层服务")
+    overlay_sub.add_parser("status", help="查看后台浮层服务状态")
+
+    api_parser = sub.add_parser("api", help="通用 OpenAI 兼容 HTTP API 通道（管理 key / base_url / model 或直接对话）")
+    api_parser.add_argument("api_argv", nargs=argparse.REMAINDER)
+
+    runner_parser = sub.add_parser("runner", help="查看或自助注册自定义 CLI 执行器")
+    runner_sub = runner_parser.add_subparsers(dest="runner_command", required=True)
+    runner_list = runner_sub.add_parser("list", help="列出内置与自定义 CLI 执行器")
+    runner_list.add_argument("--json", action="store_true")
+    runner_reg = runner_sub.add_parser("register", help="自助注册一个自定义 CLI 执行器")
+    runner_reg.add_argument("id", help="runner id（如 claude-code / mybot）")
+    runner_reg.add_argument("--argv-json", help='参数模板 JSON 数组，如 \'["mycli", "-p", "{prompt}"]\'')
+    runner_reg.add_argument("--cmd", help="可执行文件名或绝对路径（与 --argv-json 二选一）")
+    runner_reg.add_argument("--arg", action="append", help="配合 --cmd 追加的参数模板（可重复）")
+    runner_reg.add_argument("--readonly", action="store_true", help="声明该 CLI 仅执行只读任务（允许 watch --dispatch 自动派发）")
+    runner_reg.add_argument("--default-model", help="当参数模板含 {model} 时的默认模型名")
+    runner_reg.add_argument("--result-key", action="append", help="若 stdout 为 JSON，按优先级抽取文本结果的字段名（可重复）")
+    runner_reg.add_argument("--desc", help="简短说明")
+    runner_reg.add_argument("--replace", action="store_true", help="覆盖已有的同名自定义 runner")
+    runner_rm = runner_sub.add_parser("remove", help="移除自定义 CLI 执行器")
+    runner_rm.add_argument("id")
+
+    guide_parser = sub.add_parser("guide", help="打印当前协作台成员/项目/通道与新 Agent 自助接入命令")
+    guide_parser.add_argument("--json", action="store_true")
+
+    sub.add_parser("path", help="打印协作目录")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """入口。格式错误返回 2，执行失败返回 1。"""
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw[:1] == ["api"]:
+        return api_channel.main(raw[2:] if raw[1:2] == ["--"] else raw[1:])
+    args = build_parser().parse_args(raw)
+    try:
+        if args.command == "agent":
+            root = _root()
+            if args.action == "register":
+                join_projects = list(dict.fromkeys(args.join or []))
+                row = registry.record(args.id, args.short, args.name, args.doc, args.quota, wake_mode=args.wake)
+                with registry.transaction(root):
+                    if join_projects:
+                        projects.ensure_default(root)
+                        for pid in join_projects:
+                            proj = projects.get_project(root, pid)
+                            if proj.get("archived"):
+                                raise ValueError(f"项目 {pid} 已归档，不能加入")
+                    registry.register(root, row)
+                    for pid in join_projects:
+                        projects.add_collaborators(root, pid, [args.id])
+            elif args.action == "wake":
+                updated = registry.set_wake_mode(root, args.id, args.mode)
+                print(f"{updated['id']} wake_mode={updated['wake_mode']}")
+            elif args.action == "list":
+                statuses = availability.check_all(root)
+                rows = [
+                    dict(
+                        row,
+                        inbox=f"inbox/{row['id']}",
+                        available=statuses[row["id"]]["available"],
+                        unavailable_reason=statuses[row["id"]]["unavailable_reason"],
+                        available_at=statuses[row["id"]]["available_at"],
+                    )
+                    for row in registry.read(root).values()
+                ]
+                if args.json:
+                    print(json.dumps(rows, ensure_ascii=False, indent=2))
+                else:
+                    for row in rows:
+                        state = "enabled" if row["enabled"] else "disabled"
+                        if row["available"]:
+                            avail_str = "available"
+                        else:
+                            reason = row["unavailable_reason"] or "unavailable"
+                            until = f" (until {row['available_at']})" if row.get("available_at") else ""
+                            avail_str = f"unavailable:{reason}{until}"
+                        print(
+                            row["id"],
+                            row["short_name"],
+                            row["display_name"],
+                            state,
+                            row.get("wake_mode", registry.DEFAULT_WAKE_MODE),
+                            avail_str,
+                            row["inbox"],
+                            row["cli_doc"],
+                        )
+            else:
+                registry.set_enabled(root, args.id, args.action == "enable")
+            return 0
+        if args.command == "path":
+            print(_root())
+            return 0
+        if args.command == "api":
+            api_argv = list(args.api_argv)
+            if api_argv[:1] == ["--"]:
+                api_argv = api_argv[1:]
+            return api_channel.main(api_argv)
+        if args.command == "project":
+            return cmd_project(args)
+        if args.command == "context":
+            return cmd_context(args)
+        if args.command == "list":
+            return cmd_list(args)
+        if args.command == "show":
+            return cmd_show(args.id)
+        if args.command == "check":
+            return cmd_check(args.path)
+        if args.command == "cancel":
+            message = runners.cancel_call(_root(), args.id, args.reason)
+            print(f"{message['status']} {message['id']}")
+            return 0
+        if args.command == "run":
+            return cmd_run(args.id, args.force, no_feedback=args.no_feedback)
+        if args.command == "pulse":
+            return cmd_pulse(args)
+        if args.command == "watch":
+            return cmd_watch(args)
+        if args.command == "overlay":
+            return cmd_overlay(args)
+        if args.command == "runner":
+            return cmd_runner(args)
+        if args.command == "guide":
+            return cmd_guide(args)
+        if args.command == "post" and args.post_command == "file":
+            return cmd_post_file(args.path)
+        if args.command == "post" and args.post_command == "call":
+            return cmd_post_call(args)
+        if args.command == "post" and args.post_command == "review":
+            return cmd_post_review(args)
+        if args.command == "post" and args.post_command == "reply":
+            return cmd_post_reply(args)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError, json.JSONDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"未知命令 {args.command}", file=sys.stderr)
+    return 2

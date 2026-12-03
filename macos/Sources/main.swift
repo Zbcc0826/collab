@@ -1,0 +1,643 @@
+import AppKit
+import Foundation
+import WebKit
+
+let appBundleID = ProcessInfo.processInfo.environment["COLLAB_BUNDLE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    ?? Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    ?? "io.github.collab.overlay"
+let launchAgentLabel = ProcessInfo.processInfo.environment["COLLAB_LAUNCH_LABEL"]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    ?? appBundleID
+let defaultPort = Int(ProcessInfo.processInfo.environment["COLLAB_OVERLAY_PORT"] ?? "") ?? 18790
+let workspaceRoot: String = {
+    if let envRoot = ProcessInfo.processInfo.environment["COLLAB_ROOT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !envRoot.isEmpty {
+        return envRoot
+    }
+    let bundleURL = URL(fileURLWithPath: Bundle.main.bundlePath).standardizedFileURL
+    let parent = bundleURL.deletingLastPathComponent()
+    let grandParent = parent.deletingLastPathComponent()
+    if bundleURL.pathExtension == "app", parent.lastPathComponent == "build", grandParent.lastPathComponent == "macos" {
+        return grandParent.deletingLastPathComponent().path
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".local/share/collab/workspace")
+        .path
+}()
+let appBundlePath: String = {
+    let bp = Bundle.main.bundlePath
+    if bp.hasSuffix(".app") {
+        return bp
+    }
+    return (workspaceRoot as NSString).appendingPathComponent("macos/build/CollabOverlay.app")
+}()
+let floatingLevel = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+let reopenNote = Notification.Name("\(appBundleID).reopen")
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+// MARK: - LaunchAgent (开机自启)
+
+final class LaunchAtLoginManager {
+    static let shared = LaunchAtLoginManager()
+
+    let label = launchAgentLabel
+    private let fm = FileManager.default
+    private var homeURL: URL { fm.homeDirectoryForCurrentUser }
+    var launchAgentsDir: URL { homeURL.appendingPathComponent("Library/LaunchAgents", isDirectory: true) }
+    var plistURL: URL { launchAgentsDir.appendingPathComponent("\(label).plist") }
+    var helperDir: URL { homeURL.appendingPathComponent(".local/share/\(label)", isDirectory: true) }
+    var loginScriptURL: URL { helperDir.appendingPathComponent("login-start.sh") }
+    var guiDomain: String { "gui/\(getuid())" }
+    var serviceTarget: String { "\(guiDomain)/\(label)" }
+
+    @discardableResult
+    private func runLaunchctl(_ args: [String]) -> (Int32, String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        proc.arguments = args
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        proc.standardInput = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return (1, error.localizedDescription)
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let text = String(data: data, encoding: .utf8) ?? ""
+        return (proc.terminationStatus, text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private func isDisabledInLaunchd() -> Bool {
+        let (code, out) = runLaunchctl(["print-disabled", guiDomain])
+        guard code == 0 else { return false }
+        let key = "\"\(label)\""
+        for rawLine in out.split(separator: "\n") {
+            let line = String(rawLine)
+            if line.contains(key) && (line.contains("=> disabled") || line.contains("=> true")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isLoadedInLaunchd() -> Bool {
+        let (code, _) = runLaunchctl(["print", serviceTarget])
+        return code == 0
+    }
+
+    func isEnabled() -> Bool {
+        guard fm.fileExists(atPath: plistURL.path),
+              let data = try? Data(contentsOf: plistURL),
+              let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let dict = obj as? [String: Any] else {
+            return false
+        }
+        let runAtLoad = (dict["RunAtLoad"] as? Bool) ?? false
+        return runAtLoad && !isDisabledInLaunchd()
+    }
+
+    func setEnabled(_ enable: Bool) throws {
+        if enable {
+            try fm.createDirectory(at: helperDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true)
+
+            let shEscape: (String) -> String = { $0.replacingOccurrences(of: "'", with: "'\\''") }
+            let escapedAppPath = shEscape(appBundlePath)
+            let binaryPath = (appBundlePath as NSString).appendingPathComponent("Contents/MacOS/CollabOverlay")
+            let escapedBinPath = shEscape(binaryPath)
+            let escapedRoot = shEscape(workspaceRoot)
+            let escapedBundleID = shEscape(appBundleID)
+            let escapedLabel = shEscape(label)
+            let script = """
+            #!/bin/zsh
+            # 登录后打开本实例协作台浮层。脚本放在「文稿」外面，避免 launchd 直接执行 Documents 里的程序。
+            # 仅按当前实例的可执行文件路径整行匹配，避免 grep 自匹配或误伤其他 collab 副本。
+            if /bin/ps -axo args= | TARGET='\(escapedBinPath)' /usr/bin/awk 'BEGIN{t=ENVIRON["TARGET"]} $0==t || index($0, t " ")==1 {f=1} END{exit !f}'; then
+              exit 0
+            fi
+            sleep 3
+            if /bin/ps -axo args= | TARGET='\(escapedBinPath)' /usr/bin/awk 'BEGIN{t=ENVIRON["TARGET"]} $0==t || index($0, t " ")==1 {f=1} END{exit !f}'; then
+              exit 0
+            fi
+            exec /usr/bin/open -a '\(escapedAppPath)' --env 'COLLAB_ROOT=\(escapedRoot)' --env 'COLLAB_OVERLAY_PORT=\(defaultPort)' --env 'COLLAB_BUNDLE_ID=\(escapedBundleID)' --env 'COLLAB_LAUNCH_LABEL=\(escapedLabel)'
+            """ + "\n"
+            try script.write(to: loginScriptURL, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: NSNumber(value: 0o755)], ofItemAtPath: loginScriptURL.path)
+
+            let plistDict: [String: Any] = [
+                "Label": label,
+                "ProgramArguments": ["/bin/zsh", "-f", loginScriptURL.path],
+                "RunAtLoad": true,
+                "LimitLoadToSessionType": "Aqua",
+                "ProcessType": "Interactive",
+                "StandardOutPath": helperDir.appendingPathComponent("login.log").path,
+                "StandardErrorPath": helperDir.appendingPathComponent("login.err.log").path,
+                "EnvironmentVariables": [
+                    "HOME": homeURL.path,
+                    "PATH": "\(homeURL.path)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                    "COLLAB_ROOT": workspaceRoot,
+                    "COLLAB_OVERLAY_PORT": "\(defaultPort)",
+                    "COLLAB_BUNDLE_ID": appBundleID,
+                    "COLLAB_LAUNCH_LABEL": label,
+                ],
+            ]
+            let plistData = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0)
+            try plistData.write(to: plistURL, options: .atomic)
+
+            _ = runLaunchctl(["enable", serviceTarget])
+            _ = runLaunchctl(["bootout", serviceTarget])
+            let (code, msg) = runLaunchctl(["bootstrap", guiDomain, plistURL.path])
+            if code != 0 && !isLoadedInLaunchd() {
+                throw NSError(
+                    domain: appBundleID,
+                    code: Int(code),
+                    userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "launchctl bootstrap 失败 (\(code))" : msg]
+                )
+            }
+        } else {
+            _ = runLaunchctl(["bootout", serviceTarget])
+            _ = runLaunchctl(["disable", serviceTarget])
+            if fm.fileExists(atPath: plistURL.path) {
+                try fm.removeItem(at: plistURL)
+            }
+        }
+    }
+}
+
+// MARK: - Floating NSPanel & WKWebView
+
+final class FloatingOverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+final class OverlayWebView: WKWebView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+// MARK: - Local Collab HTTP Backend Manager
+
+final class CollabBackend {
+    private var process: Process?
+    let port: Int
+
+    init(port: Int) {
+        self.port = port
+    }
+
+    func ensureRunning(completion: @escaping () -> Void) {
+        checkAlive { [weak self] alive in
+            guard let self else { return }
+            if alive {
+                completion()
+                return
+            }
+            self.startLocalServer()
+            self.waitUntilAlive(retries: 25, completion: completion)
+        }
+    }
+
+    private func checkAlive(completion: @escaping (Bool) -> Void) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/health") else {
+            completion(false)
+            return
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.0)
+        req.httpMethod = "GET"
+        let expectedRoot = URL(fileURLWithPath: workspaceRoot).resolvingSymlinksInPath().path
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            var ok = true
+            if let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let srvWs = obj["workspace"] as? String {
+                let actualRoot = URL(fileURLWithPath: srvWs).resolvingSymlinksInPath().path
+                ok = (actualRoot == expectedRoot)
+            }
+            DispatchQueue.main.async { completion(ok) }
+        }.resume()
+    }
+
+    private func startLocalServer() {
+        let binPath = (workspaceRoot as NSString).appendingPathComponent("bin/collab")
+        guard FileManager.default.isExecutableFile(atPath: binPath) else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: binPath)
+        proc.arguments = ["overlay", "serve", "--port", String(port)]
+        proc.currentDirectoryURL = URL(fileURLWithPath: workspaceRoot)
+        var env = ProcessInfo.processInfo.environment
+        env["COLLAB_ROOT"] = workspaceRoot
+        let stdPrefix = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+        if let curPath = env["PATH"], !curPath.isEmpty {
+            env["PATH"] = "\(stdPrefix):\(curPath)"
+        } else {
+            env["PATH"] = "\(stdPrefix):/usr/bin:/bin:/usr/sbin:/sbin"
+        }
+        proc.environment = env
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        self.process = proc
+    }
+
+    private func waitUntilAlive(retries: Int, completion: @escaping () -> Void) {
+        checkAlive { [weak self] alive in
+            if alive || retries <= 0 {
+                completion()
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    self?.waitUntilAlive(retries: retries - 1, completion: completion)
+                }
+            }
+        }
+    }
+
+    func stopIfOwned() {
+        if let proc = process, proc.isRunning {
+            proc.terminate()
+        }
+        process = nil
+    }
+}
+
+// MARK: - AppDelegate
+
+final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSMenuDelegate {
+    var statusItem: NSStatusItem!
+    var showHideItem: NSMenuItem!
+    var collapseItem: NSMenuItem!
+    var alwaysOnTopItem: NSMenuItem!
+    var launchAtLoginItem: NSMenuItem!
+    var opacityItems: [(Double, NSMenuItem)] = []
+    var opacitySlider: NSSlider?
+    var opacityLabel: NSTextField?
+
+    var panel: FloatingOverlayPanel!
+    var webView: OverlayWebView!
+    let backend = CollabBackend(port: defaultPort)
+
+    var alwaysOnTop = true
+    var isCollapsed = false
+    var expandedSize = NSSize(width: 430, height: 620)
+    let pillSize = NSSize(width: 310, height: 48)
+    var currentOpacity: Double = 0.96
+    var lockFD: Int32 = -1
+    var reopenObserver: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let lockPath = (workspaceRoot as NSString).appendingPathComponent(".collab_overlay_app.lock")
+        lockFD = open(lockPath, O_CREAT | O_RDWR, 0o644)
+        if lockFD < 0 || flock(lockFD, LOCK_EX | LOCK_NB) != 0 {
+            DistributedNotificationCenter.default().postNotificationName(
+                reopenNote, object: nil, userInfo: nil, deliverImmediately: true
+            )
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { exit(0) }
+            return
+        }
+
+        setupMenu()
+        setupPanel()
+
+        reopenObserver = DistributedNotificationCenter.default().addObserver(
+            forName: reopenNote, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.showPanel()
+        }
+
+        backend.ensureRunning { [weak self] in
+            self?.loadOverlayURL()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let obs = reopenObserver {
+            DistributedNotificationCenter.default().removeObserver(obs)
+        }
+        backend.stopIfOwned()
+        if lockFD >= 0 {
+            flock(lockFD, LOCK_UN)
+            close(lockFD)
+        }
+    }
+
+    // MARK: - Panel & WebView Setup
+
+    func setupPanel() {
+        let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let margin: CGFloat = 18
+        let initialRect = NSRect(
+            x: screenFrame.maxX - expandedSize.width - margin,
+            y: screenFrame.minY + margin,
+            width: expandedSize.width,
+            height: expandedSize.height
+        )
+
+        panel = FloatingOverlayPanel(
+            contentRect: initialRect,
+            styleMask: [.borderless, .nonactivatingPanel, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isReleasedWhenClosed = false
+        panel.level = floatingLevel
+        panel.alphaValue = CGFloat(currentOpacity)
+        panel.minSize = NSSize(width: 260, height: 44)
+        panel.maxSize = NSSize(width: 960, height: 1000)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+
+        let cfg = WKWebViewConfiguration()
+        cfg.userContentController.add(self, name: "collabMac")
+
+        webView = OverlayWebView(frame: NSRect(origin: .zero, size: initialRect.size), configuration: cfg)
+        webView.autoresizingMask = [.width, .height]
+        webView.navigationDelegate = self
+        webView.setValue(false, forKey: "drawsBackground")
+
+        panel.contentView = webView
+        panel.orderFront(nil)
+    }
+
+    func loadOverlayURL() {
+        guard let url = URL(string: "http://127.0.0.1:\(defaultPort)/?desktop=1") else { return }
+        webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10))
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        syncCollapsedStateToWeb()
+    }
+
+    // MARK: - JS Bridge
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "collabMac",
+              let dict = message.body as? [String: Any],
+              let type = dict["type"] as? String else { return }
+
+        switch type {
+        case "startDrag":
+            if let event = NSApp.currentEvent {
+                panel.performDrag(with: event)
+            }
+        case "toggleCollapse":
+            toggleCollapse()
+        case "hide":
+            panel.orderOut(nil)
+            refreshMenuStates()
+        case "openBrowser":
+            openInBrowser()
+        case "setOpacity":
+            if let val = (dict["value"] as? NSNumber)?.doubleValue {
+                applyOpacity(val)
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Window Actions
+
+    func showPanel() {
+        panel.orderFront(nil)
+        refreshMenuStates()
+    }
+
+    @objc func toggleShowHide() {
+        if panel.isVisible {
+            panel.orderOut(nil)
+        } else {
+            panel.orderFront(nil)
+        }
+        refreshMenuStates()
+    }
+
+    @objc func toggleCollapse() {
+        let cur = panel.frame
+        if !isCollapsed {
+            expandedSize = cur.size
+            isCollapsed = true
+            let next = NSRect(
+                x: cur.maxX - pillSize.width,
+                y: cur.maxY - pillSize.height,
+                width: pillSize.width,
+                height: pillSize.height
+            )
+            panel.setFrame(next, display: true, animate: true)
+        } else {
+            isCollapsed = false
+            let w = max(expandedSize.width, 360)
+            let h = max(expandedSize.height, 420)
+            let screenFrame = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+                ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let nx = min(max(cur.maxX - w, screenFrame.minX + 8), screenFrame.maxX - w - 8)
+            let ny = max(cur.maxY - h, screenFrame.minY + 8)
+            let next = NSRect(x: nx, y: ny, width: w, height: h)
+            panel.setFrame(next, display: true, animate: true)
+        }
+        syncCollapsedStateToWeb()
+        refreshMenuStates()
+    }
+
+    func syncCollapsedStateToWeb() {
+        let flag = isCollapsed ? "true" : "false"
+        webView.evaluateJavaScript("window.__collabSetCollapsed && window.__collabSetCollapsed(\(flag));", completionHandler: nil)
+    }
+
+    @objc func toggleAlwaysOnTop() {
+        alwaysOnTop.toggle()
+        panel.level = alwaysOnTop ? floatingLevel : .normal
+        if panel.isVisible {
+            panel.orderFront(nil)
+        }
+        refreshMenuStates()
+    }
+
+    @objc func toggleLaunchAtLogin() {
+        let target = !LaunchAtLoginManager.shared.isEnabled()
+        do {
+            try LaunchAtLoginManager.shared.setEnabled(target)
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "开机自启设置失败"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+        }
+        refreshMenuStates()
+    }
+
+    @objc func snapBottomRight() {
+        let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let margin: CGFloat = 18
+        let sz = panel.frame.size
+        let rect = NSRect(
+            x: screenFrame.maxX - sz.width - margin,
+            y: screenFrame.minY + margin,
+            width: sz.width,
+            height: sz.height
+        )
+        panel.setFrame(rect, display: true, animate: true)
+        panel.orderFront(nil)
+    }
+
+    func applyOpacity(_ value: Double) {
+        currentOpacity = min(1.0, max(0.35, value))
+        panel.alphaValue = CGFloat(currentOpacity)
+        refreshMenuStates()
+    }
+
+    @objc func opacitySliderChanged(_ sender: NSSlider) {
+        applyOpacity(sender.doubleValue)
+    }
+
+    @objc func selectOpacity(_ sender: NSMenuItem) {
+        if let val = sender.representedObject as? Double {
+            applyOpacity(val)
+        }
+    }
+
+    @objc func openInBrowser() {
+        if let url = URL(string: "http://127.0.0.1:\(defaultPort)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc func reloadWeb() {
+        loadOverlayURL()
+    }
+
+    @objc func quitApp() {
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - Menu Bar
+
+    func setupMenu() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let icon = NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill", accessibilityDescription: "协作台浮层")
+        statusItem.button?.image = icon
+        if icon == nil { statusItem.button?.title = "💬" }
+
+        let menu = NSMenu()
+        menu.delegate = self
+
+        let header = NSMenuItem(title: "Collab 协作台浮层", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        menu.addItem(.separator())
+
+        showHideItem = addItem("显示浮层", #selector(toggleShowHide), menu)
+        collapseItem = addItem("折叠为悬浮胶囊", #selector(toggleCollapse), menu)
+        alwaysOnTopItem = addItem("始终置顶（跨桌面）", #selector(toggleAlwaysOnTop), menu)
+        launchAtLoginItem = addItem("开机自启", #selector(toggleLaunchAtLogin), menu)
+        menu.addItem(.separator())
+
+        let opRoot = NSMenuItem(title: "窗口透明度", action: nil, keyEquivalent: "")
+        let opMenu = NSMenu()
+        for (val, label) in [(1.0, "100% 不透明"), (0.96, "96% 推荐"), (0.85, "85% 半透"), (0.70, "70% 轻透")] {
+            let item = NSMenuItem(title: label, action: #selector(selectOpacity(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = val
+            opMenu.addItem(item)
+            opacityItems.append((val, item))
+        }
+        opMenu.addItem(.separator())
+        let sliderItem = NSMenuItem()
+        let sliderView = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 30))
+        let slider = NSSlider(value: currentOpacity, minValue: 0.35, maxValue: 1.0, target: self, action: #selector(opacitySliderChanged(_:)))
+        slider.frame = NSRect(x: 14, y: 5, width: 150, height: 20)
+        slider.isContinuous = true
+        let pctLabel = NSTextField(labelWithString: "\(Int((currentOpacity * 100).rounded()))%")
+        pctLabel.frame = NSRect(x: 172, y: 6, width: 42, height: 18)
+        pctLabel.alignment = .right
+        pctLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        sliderView.addSubview(slider)
+        sliderView.addSubview(pctLabel)
+        sliderItem.view = sliderView
+        opMenu.addItem(sliderItem)
+        opacitySlider = slider
+        opacityLabel = pctLabel
+        opRoot.submenu = opMenu
+        menu.addItem(opRoot)
+
+        addItem("停靠到右下角", #selector(snapBottomRight), menu)
+        menu.addItem(.separator())
+        addItem("在浏览器中打开…", #selector(openInBrowser), menu)
+        addItem("重新加载", #selector(reloadWeb), menu)
+        menu.addItem(.separator())
+        addItem("退出协作台浮层", #selector(quitApp), menu)
+
+        statusItem.menu = menu
+        refreshMenuStates()
+    }
+
+    @discardableResult
+    func addItem(_ title: String, _ sel: Selector, _ m: NSMenu) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+        item.target = self
+        m.addItem(item)
+        return item
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshMenuStates()
+    }
+
+    func refreshMenuStates() {
+        showHideItem.state = (panel?.isVisible ?? false) ? .on : .off
+        collapseItem.title = isCollapsed ? "展开群聊浮层" : "折叠为悬浮胶囊"
+        alwaysOnTopItem.state = alwaysOnTop ? .on : .off
+        launchAtLoginItem.state = LaunchAtLoginManager.shared.isEnabled() ? .on : .off
+        for (val, item) in opacityItems {
+            item.state = abs(currentOpacity - val) < 0.02 ? .on : .off
+        }
+        if let slider = opacitySlider, abs(slider.doubleValue - currentOpacity) > 0.001 {
+            slider.doubleValue = currentOpacity
+        }
+        opacityLabel?.stringValue = "\(Int((currentOpacity * 100).rounded()))%"
+    }
+}
+
+let args = CommandLine.arguments
+if args.contains("--autostart-status") {
+    print(LaunchAtLoginManager.shared.isEnabled() ? "enabled" : "disabled")
+    exit(0)
+}
+if let idx = args.firstIndex(of: "--autostart-set") {
+    let val = idx + 1 < args.count ? args[idx + 1] : ""
+    guard val == "on" || val == "off" else {
+        fputs("usage: --autostart-set <on|off>\n", stderr)
+        exit(2)
+    }
+    do {
+        try LaunchAtLoginManager.shared.setEnabled(val == "on")
+        print(LaunchAtLoginManager.shared.isEnabled() ? "enabled" : "disabled")
+        exit(0)
+    } catch {
+        fputs("\(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "collab"
+version = "0.1.0"
+description = "File-backed local mailbox, project router, HUD overlay, and safe CLI/API dispatcher for heterogeneous AI agents"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+collab = "collab.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["collab*"]
+
+[tool.setuptools.package-data]
+collab = ["overlay/ui.html", "overlay/assets/.gitkeep"]

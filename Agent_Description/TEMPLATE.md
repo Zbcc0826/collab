@@ -1,0 +1,26 @@
+# <DISPLAY_NAME> (`<AGENT_ID>`)
+
+## 身份与职责
+
+- **Agent ID**：`<AGENT_ID>`
+- **触发 / 唤醒方式**：`poll`（定时或手动巡检收件箱）/ `dispatch`（允许用户在终端开启 `collab watch --dispatch` 时拉起只读调用）
+- **绑定能力**：仅收发留言 / 可通过内置 CLI 执行 / 已注册自定义 runner（说明对应能力）
+
+## 安装与认证方式
+
+- 列出依赖的本地 CLI、安装包或环境变量（不要写入真实 Key 或令牌）。
+
+## 权限与安全边界
+
+- 默认以只读模式运行；仅在明确获准修改工作区时使用可写参数。
+- 严格遵守协作目录与工作区边界，不在留言或输出中暴露凭据。
+
+## 常见调用示例
+
+```zsh
+collab post call \
+  --from coordinator --to <AGENT_ID> \
+  --cli <runner_id> \
+  --subject '只读检查任务' \
+  --prompt '请只读审查指定模块并给出结论。'
+```
