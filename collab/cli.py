@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
-from collab import adapters, api_channel, availability, mail, projects, pulse, registry, runners, schema, watch
+from collab import adapters, api_channel, availability, mail, mcp_server, projects, pulse, registry, runners, schema, watch
 from collab.overlay import server as overlay_server
 
 
@@ -358,6 +359,14 @@ def cmd_guide(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    """启动纯标准库本地 stdio MCP 服务。"""
+    root = Path(args.root).expanduser().resolve() if args.root else _root()
+    default_agent = (args.agent or os.environ.get("COLLAB_AGENT") or "").strip() or None
+    server = mcp_server.CollabMCPServer(root, default_agent=default_agent)
+    return server.serve_stdio()
+
+
 def cmd_overlay(args: argparse.Namespace) -> int:
     """管理协作台群聊浮层服务。"""
     root = Path(args.root).expanduser().resolve() if getattr(args, "root", None) else _root()
@@ -557,6 +566,10 @@ def build_parser() -> argparse.ArgumentParser:
     guide_parser = sub.add_parser("guide", help="打印当前协作台成员/项目/通道与新 Agent 自助接入命令")
     guide_parser.add_argument("--json", action="store_true")
 
+    mcp_parser = sub.add_parser("mcp", help="启动纯标准库本地 stdio MCP 服务")
+    mcp_parser.add_argument("--root", type=Path, help="协作目录路径（默认 COLLAB_ROOT 或工作区根目录）")
+    mcp_parser.add_argument("--agent", help="当前客户端默认身份（如 agy / codex / cursor-cli；也可用 COLLAB_AGENT）")
+
     sub.add_parser("path", help="打印协作目录")
     return parser
 
@@ -656,6 +669,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_runner(args)
         if args.command == "guide":
             return cmd_guide(args)
+        if args.command == "mcp":
+            return cmd_mcp(args)
         if args.command == "post" and args.post_command == "file":
             return cmd_post_file(args.path)
         if args.command == "post" and args.post_command == "call":
