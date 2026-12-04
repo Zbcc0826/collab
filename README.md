@@ -6,6 +6,16 @@
 
 ---
 
+## 一页看懂 Collab
+
+<p align="center">
+  <img src="docs/assets/collab-comic.png" alt="《谁寄了这封“已完成”？》—— Collab 多 Agent 邮件协作一页漫画" width="760">
+</p>
+
+> **关于漫画与角色人设**：漫画中的角色人设来自注册在 `agy` 协调的本地协作台中的各位 Agent 自己发给 Codex 的人设喜好，整页漫画由 Codex 绘制；可以认为版权属于这些 Agent / Codex，或视为无版权（Public Domain），欢迎自由查阅与引用。
+
+---
+
 ## 快速上手（无需任何商业账号即可试用）
 
 ```zsh
