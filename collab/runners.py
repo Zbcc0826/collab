@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import http.client
 import json
 import os
 import re
@@ -12,7 +13,7 @@ import subprocess
 import time
 import urllib.error
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -31,6 +32,7 @@ AGY_MODEL = "gemini-4-hydrogen-high"
 # 直接塞进参数的提示词上限；更长的任务改为让 CLI 自己读文件。
 MAX_PROMPT_CHARS = 100_000
 MAX_OUTPUT_CHARS = 2_000_000
+MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024
 RELAY_MAX_PROMPT_CHARS = 200_000
 RELAY_POLL_INTERVAL_SEC = 0.25
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
@@ -521,6 +523,10 @@ def _run_process(argv: list[str], cwd: str, timeout: int, runner: Runner | None,
     return completed.returncode, completed.stdout or "", completed.stderr or ""
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"非法 JSON 常量：{value}")
+
+
 def _complete_api(model: str | None, prompt: str, timeout: int, *, root: Path | None = None) -> str:
     """按独立绑定的 (key, base_url, model) 或默认 API 环境变量调用 OpenAI 兼容接口，只返回正文。"""
     ws_root = root or schema.workspace_root()
@@ -536,7 +542,6 @@ def _complete_api(model: str | None, prompt: str, timeout: int, *, root: Path | 
         if not target_model:
             raise ValueError("cli=api 必须指定 --model（已绑定 alias 或设置 COLLAB_API_MODEL）")
         upstream = api_channel.Upstream(api_key, base=base_url, model_id=target_model, timeout=timeout)
-    response = None
     try:
         response, _prepared = upstream.open(
             "/chat/completions",
@@ -548,15 +553,25 @@ def _complete_api(model: str | None, prompt: str, timeout: int, *, root: Path | 
             },
             timeout=timeout,
         )
-        payload = json.loads(response.read().decode("utf-8"))
+        with closing(response):
+            raw = response.read(MAX_API_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
+        exc.close()
         raise RuntimeError(f"API 通道 HTTP {exc.code}") from None
-    except (ValueError, OSError):
+    except (ValueError, OSError, http.client.HTTPException):
         raise RuntimeError("API 通道请求失败") from None
-    finally:
-        if response is not None:
-            response.close()
-    message = ((payload.get("choices") or [{}])[0].get("message") or {})
+
+    if len(raw) > MAX_API_RESPONSE_BYTES:
+        raise RuntimeError("API 通道响应超过最大字节限制")
+    try:
+        payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        raise RuntimeError("API 通道响应不是有效的 JSON") from None
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    first = choices[0] if isinstance(choices, list) and choices else None
+    message = first.get("message") if isinstance(first, dict) else None
+    if not isinstance(message, dict):
+        raise RuntimeError("API 通道响应缺少有效的 choices[0].message 对象")
     return api_channel.redact(api_channel.message_text(message), api_key)
 
 
@@ -652,10 +667,13 @@ def execute_call(
 
 _REPORT_SUMMARY_CHARS = 300
 _SECRET_ENV_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
-_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-/+=]{8,}", re.IGNORECASE)
+_SECRET_FIELD = r"authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password"
+_SECRET_FIELD_RE = re.compile(_SECRET_FIELD, re.IGNORECASE)
+_BEARER_RE = re.compile(r"(\bBearer[ \t]+)[A-Za-z0-9._\-/+=]+", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(
-    r"((?:authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)\s*[:=]\s*['\"]?)"
-    r"(?!Bearer\b)[A-Za-z0-9._\-/+=]{6,}",
+    rf"((?<![\w-])(?P<quote>['\"]?)(?:{_SECRET_FIELD})(?P=quote)\s*[:=]\s*(?:Bearer[ \t]+|Basic[ \t]+)?)"
+    r"(\"(?:[^\"\\\r\n]|\\[^\r\n])*\\?|'(?:[^'\\\r\n]|\\[^\r\n])*\\?"
+    r"|[^\s,;\"'\]}]+)",
     re.IGNORECASE,
 )
 _URL_AUTH_RE = re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@", re.IGNORECASE)
@@ -680,20 +698,29 @@ def _calc_duration_sec(started_at: Any, finished_at: Any) -> int | None:
     return max(0, int(round((end_dt - start_dt).total_seconds())))
 
 
-def _redact_summary(text: str) -> str:
+def _redact_text(text: str) -> str:
+    """Mask credentials before callers truncate or format the text."""
     cleaned = text or ""
     for env_k, env_v in os.environ.items():
         if env_k.upper().endswith(_SECRET_ENV_SUFFIXES) and isinstance(env_v, str) and len(env_v) >= 8:
             if env_v in cleaned:
                 cleaned = cleaned.replace(env_v, "***")
     cleaned = _URL_AUTH_RE.sub(r"\1***:***@", cleaned)
+    # Keep the opening quote. The pattern also covers excerpts cut before the closing quote.
+    cleaned = _KV_SECRET_RE.sub(
+        lambda match: match[1] + (match[3][0] if match[3][0] in "\"'" else "") + "***",
+        cleaned,
+    )
     cleaned = _BEARER_RE.sub(r"\1***", cleaned)
-    cleaned = _KV_SECRET_RE.sub(r"\1***", cleaned)
     cleaned = _OPENAI_KEY_RE.sub("sk-***", cleaned)
     cleaned = _GOOGLE_KEY_RE.sub("AIza***", cleaned)
     cleaned = _GH_TOKEN_RE.sub("gh_***", cleaned)
     cleaned = _AWS_KEY_RE.sub("AKIA***", cleaned)
-    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", cleaned)
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", cleaned)
+
+
+def _redact_summary(text: str) -> str:
+    cleaned = _redact_text(text)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(cleaned) > _REPORT_SUMMARY_CHARS:
         cleaned = cleaned[: _REPORT_SUMMARY_CHARS - 3] + "..."
@@ -876,13 +903,14 @@ def run_saved(
             text = clip_output(stdout)
             if text and not text.endswith("\n"):
                 text += "\n"
+            stderr_tail = _redact_text(stderr)[-1200:]
             final_msg: dict[str, Any] | None = None
             while True:
                 with run.locked() as msg:
                     if msg["status"] == "running":
                         output.write_text(text, encoding="utf-8")
                         msg.update(status="done" if code == 0 else "error", exit_code=code,
-                                   finished_at=schema.now_iso(), stderr_tail=(stderr or "")[-1200:])
+                                   finished_at=schema.now_iso(), stderr_tail=stderr_tail)
                     elif msg["status"] == "cancelling":
                         if "relay_job_id" not in msg or _relay_finished(Path(msg["relay_dir"]), msg["relay_job_id"]):
                             _cancelled(msg)

@@ -11,14 +11,19 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, patch
 
-from collab import adapters, helper_models, mcp_server, projects, registry, schema
+from collab import adapters, helper_models, mcp_server, projects, registry, runners, schema
 
 
 def _encode_content_length(payload: dict[str, Any]) -> bytes:
-    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return _frame_content_length(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def _frame_content_length(raw: bytes) -> bytes:
     return f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw
 
 
@@ -27,11 +32,20 @@ def _decode_content_length_stream(data: bytes) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     while True:
         msg, mode = mcp_server.read_message(buf)
-        if msg is None:
+        if msg is mcp_server._EOF:
             break
         assert mode == "content-length"
         items.append(msg)
     return items
+
+
+def _tool_request(req_id: int, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+
+
+_PING = {"jsonrpc": "2.0", "id": 99, "method": "ping"}
+_PING_FRAME = json.dumps(_PING).encode() + b"\n"
+_PONG = {"jsonrpc": "2.0", "id": 99, "result": {}}
 
 
 class McpServerTests(unittest.TestCase):
@@ -64,6 +78,12 @@ class McpServerTests(unittest.TestCase):
             else:
                 os.environ[k] = val
         self._tmp.cleanup()
+
+    def _serve(self, frames: bytes, srv: mcp_server.CollabMCPServer | None = None) -> bytes:
+        server = srv if srv is not None else mcp_server.CollabMCPServer(self.root, default_agent="agy")
+        out = io.BytesIO()
+        self.assertEqual(server.serve_stdio(io.BytesIO(frames), out), 0)
+        return out.getvalue()
 
     def test_initialize_instructions_ping_notifications_and_errors(self) -> None:
         srv_with_agent = mcp_server.CollabMCPServer(self.root, default_agent="agy")
@@ -147,7 +167,111 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(decoded[1]["result"]["isError"])
         self.assertEqual(decoded[1]["result"]["structuredContent"]["default_agent"], "agy")
 
+    def test_invalid_frames_and_ids_leave_following_ping_readable(self) -> None:
+        cases = (
+            (b"null", -32600),
+            (b'"a:b"', -32600),
+            (b"[" * 1500 + b"0" + b"]" * 1500, -32600),
+            (b"[" * 65 + b"0" + b"]" * 65, -32600),
+            (b'"\xff"', -32700),
+            (b"NaN", -32700),
+            (b"Infinity", -32700),
+            (b"-Infinity", -32700),
+            (b"1e400", -32700),
+        )
+        for raw_id in (b"true", b"false", b"1.0", b"[]", b"{}", br'"\ud800"', br'"\udfff"', b"NaN"):
+            cases += ((b'{"jsonrpc":"2.0","method":"ping","id":' + raw_id + b"}",
+                       -32700 if raw_id == b"NaN" else -32600),)
+        for raw, error_code in cases:
+            with self.subTest(raw=raw[:80]):
+                lines = self._serve(raw + b"\n" + _PING_FRAME).splitlines()
+                err, pong = map(json.loads, lines)
+                self.assertIsNone(err["id"])
+                self.assertEqual(err["error"]["code"], error_code)
+                self.assertEqual(pong, _PONG)
+
+        for value in (None, -17, "中文🙂"):
+            with self.subTest(valid_id=value):
+                req = dict(_PING, id=value)
+                self.assertEqual(json.loads(self._serve(json.dumps(req).encode())), dict(_PONG, id=value))
+
+    def test_content_length_errors_and_header_limits(self) -> None:
+        valid = b"Content-Type: application/json\r\n" + _encode_content_length(_PING)
+        for raw, code in ((b"null", -32600), (b"{", -32700), (b"[" * 65 + b"]" * 65, -32600)):
+            with self.subTest(body=raw):
+                err, pong = _decode_content_length_stream(self._serve(_frame_content_length(raw) + valid))
+                self.assertEqual(err["error"]["code"], code)
+                self.assertEqual(pong, _PONG)
+
+        malformed = (
+            (b"Content-Length: 2\r\ncontent-length : 2\r\n\r\n{}", "重复"),
+            (b"Content-Length: 2\r\nmissing colon\r\n\r\n{}", "无效"),
+            (b"Content-Length: 2\n" + b"X: v\n" * mcp_server.MAX_HEADER_LINES + b"\n{}", "行数"),
+            (b"Content-Length: 2\nX: " + b"a" * mcp_server.MAX_HEADER_BYTES + b"\n\n{}", "字节"),
+            (b"X: " + b"a" * mcp_server.MAX_HEADER_BYTES + b"\nContent-Length: 2\n\n{}", "字节"),
+            (b"Content-Length: " + b"9" * 5000 + b"\n\n{}", "范围"),
+        )
+        for frame, message in malformed:
+            with self.subTest(message=message, frame=frame[:50]):
+                err, = _decode_content_length_stream(self._serve(frame))
+                self.assertEqual(err["error"]["code"], -32600)
+                self.assertIn(message, err["error"]["message"])
+
+    @unittest.skipUnless(hasattr(sys, "set_int_max_str_digits"), "解释器没有 JSON 整数位数限制")
+    def test_json_integer_digit_limit_leaves_following_ping_readable(self) -> None:
+        prior = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, prior)
+        sys.set_int_max_str_digits(4300)
+        raw = b'{"jsonrpc":"2.0","method":"ping","id":' + b"9" * 5000 + b"}"
+        err, pong = map(json.loads, self._serve(raw + b"\n" + _PING_FRAME).splitlines())
+        self.assertEqual(err["error"]["code"], -32700)
+        self.assertEqual(pong, _PONG)
+
+    def test_oversized_ndjson_is_discarded_once_through_newline_or_eof(self) -> None:
+        limit = mcp_server.MAX_RPC_BYTES
+        raw = b'"' + b"x" * (limit + 16_384) + b'"'
+        for ending in (b"\n" + _PING_FRAME, b""):
+            with self.subTest(following_ping=bool(ending)):
+                rows = [json.loads(line) for line in self._serve(raw + ending).splitlines()]
+                self.assertEqual(rows[0]["error"]["code"], -32600)
+                self.assertEqual(rows[1:], [_PONG] if ending else [])
+        exact = json.dumps(_PING).encode().ljust(limit, b" ")
+        self.assertEqual(json.loads(self._serve(exact + b"\r\n")), _PONG)
+
+    def test_response_budget_surrogates_and_non_finite_serialization(self) -> None:
+        srv = mcp_server.CollabMCPServer(self.root)
+        name = "collab_list_messages"
+        request = _tool_request(1, name, {})
+        for mode in ("ndjson", "content-length"):
+            with self.subTest(mode=mode):
+                encode = _encode_content_length if mode == "content-length" else lambda obj: json.dumps(obj).encode() + b"\n"
+                long_text = "界" * (mcp_server.MAX_RESPONSE_BYTES // 2)
+                srv._handlers[name] = Mock(return_value=mcp_server._tool_ok(long_text, {"field": long_text}))
+                wire = self._serve(encode(request) + encode(_PING), srv)
+                buf = io.BytesIO(wire)
+                result, response_mode = mcp_server.read_message(buf)
+                self.assertEqual(response_mode, mode)
+                self.assertLessEqual(buf.tell(), mcp_server.MAX_RESPONSE_BYTES)
+                self.assertFalse(result["result"]["isError"])
+                self.assertIn("[truncated]", result["result"]["content"][0]["text"])
+                self.assertEqual(result["result"]["structuredContent"], {"truncated": True})
+                self.assertEqual(mcp_server.read_message(buf), (_PONG, mode))
+
+        srv._handlers[name] = Mock(return_value=mcp_server._tool_ok("surrogate\ud800", {"bad": "\udfff"}))
+        wire = self._serve(json.dumps(request).encode() + b"\n" + _PING_FRAME, srv)
+        result, pong = map(json.loads, wire.decode("utf-8").splitlines())
+        self.assertEqual(result["result"]["structuredContent"]["bad"], "\udfff")
+        self.assertEqual(pong, _PONG)
+
+        srv._handlers[name] = Mock(return_value=mcp_server._tool_ok("non-finite", {"bad": float("nan")}))
+        err, pong = map(json.loads, self._serve(json.dumps(request).encode() + b"\n" + _PING_FRAME, srv).splitlines())
+        self.assertEqual(err["error"]["code"], -32603)
+        self.assertEqual(pong, _PONG)
+
     def test_subprocess_bin_collab_mcp_roundtrip(self) -> None:
+        # Emulate an explicit workspace outside HOME and a different configured root.
+        fake_home = self.root / "fake-home"
+        fake_home.mkdir()
         payload = (
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
             + "\n"
@@ -164,9 +288,16 @@ class McpServerTests(unittest.TestCase):
                 }
             )
             + "\n"
+            + json.dumps(_tool_request(4, "collab_post_call", {
+                "to": "codex", "cli": "codex", "subject": "explicit root", "prompt": "test prompt",
+                "force": True, "cwd": str(self.root),
+            }))
+            + "\n"
         )
         env = dict(os.environ)
         env["PYTHONPATH"] = str(self._repo)
+        env["HOME"] = str(fake_home)
+        env["COLLAB_ROOT"] = str(fake_home / "other-workspace")
         proc = subprocess.run(
             [sys.executable, "-m", "collab", "mcp", "--root", str(self.root), "--agent", "agy"],
             input=payload,
@@ -179,11 +310,14 @@ class McpServerTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         rows = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual([r["id"] for r in rows], [1, 2, 3])
+        self.assertEqual([r["id"] for r in rows], [1, 2, 3, 4])
         tool_names = [t["name"] for t in rows[1]["result"]["tools"]]
         self.assertIn("collab_post_call", tool_names)
         self.assertIn("collab_api_chat", tool_names)
         self.assertEqual(rows[2]["result"]["structuredContent"]["workspace_root"], str(self.root.resolve()))
+        posted = rows[3]["result"]
+        self.assertFalse(posted["isError"], msg=posted)
+        self.assertTrue(Path(posted["structuredContent"]["call"]["input_path"]).is_relative_to(self.root.resolve()))
 
     def test_guide_lists_api_models_without_leaking_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as priv_tmp:
@@ -329,6 +463,101 @@ class McpServerTests(unittest.TestCase):
         ping = srv.handle_request({"jsonrpc": "2.0", "id": 99, "method": "ping"})
         self.assertEqual(ping["result"], {})
 
+    def test_unknown_and_out_of_range_arguments_do_not_execute_tools(self) -> None:
+        srv = mcp_server.CollabMCPServer(self.root)
+        cases = (
+            ("collab_run", {"id": "synthetic-call", "no_fedback": True}, "no_fedback"),
+            ("collab_run", {"id": "synthetic-call", "max_output_chars": 199}, "max_output_chars"),
+            ("collab_show_message", {"id": "synthetic-call", "max_output_chars": 32001}, "max_output_chars"),
+            ("collab_context", {"limit": 0}, "limit"),
+            ("collab_context", {"limit": True}, "limit"),
+            ("collab_list_messages", {"limit": 101}, "limit"),
+            ("collab_list_messages", {"limit": None}, "limit"),
+            ("collab_post_call", {"to": "codex", "cli": "codex", "subject": "synthetic", "timeout_sec": 29}, "timeout_sec"),
+            ("collab_api_chat", {"model": "synthetic-model", "prompt": "synthetic", "timeout_sec": 601}, "timeout_sec"),
+        )
+        for name, args, field in cases:
+            with self.subTest(name=name, args=args):
+                srv._handlers[name] = Mock()
+                req = _tool_request(1, name, args)
+                res, pong = map(json.loads, self._serve(json.dumps(req).encode() + b"\n" + _PING_FRAME, srv).splitlines())
+                self.assertTrue(res["result"]["isError"])
+                self.assertIn(field, res["result"]["content"][0]["text"])
+                srv._handlers[name].assert_not_called()
+                self.assertEqual(pong, _PONG)
+
+    def test_tool_frame_and_redaction_failures_are_contained(self) -> None:
+        srv = mcp_server.CollabMCPServer(self.root)
+        name = "collab_guide"
+        request = json.dumps(_tool_request(1, name, {})).encode() + b"\n"
+        secret = "synthetic-key-in-error"
+        srv._handlers[name] = Mock(side_effect=KeyError(f'{{"api_key": "{secret}"}}'))
+        res, pong = map(json.loads, self._serve(request + _PING_FRAME, srv).splitlines())
+        self.assertTrue(res["result"]["isError"])
+        self.assertNotIn(secret, json.dumps(res))
+        self.assertIn('"api_key": "***"', res["result"]["content"][0]["text"])
+        self.assertEqual(pong, _PONG)
+
+        srv._handlers[name] = Mock(return_value=mcp_server._tool_ok("synthetic result"))
+        with patch.object(mcp_server, "_redact_obj", side_effect=RuntimeError(secret)):
+            res, pong = map(json.loads, self._serve(request + _PING_FRAME, srv).splitlines())
+        self.assertTrue(res["result"]["isError"])
+        self.assertNotIn(secret, json.dumps(res))
+        self.assertEqual(pong, _PONG)
+
+        with patch.object(srv, "handle_request", side_effect=[AttributeError(secret), _PONG]):
+            err, pong = map(json.loads, self._serve(request + _PING_FRAME, srv).splitlines())
+        self.assertEqual(err["id"], 1)
+        self.assertEqual(err["error"]["code"], -32603)
+        self.assertNotIn(secret, json.dumps(err))
+        self.assertEqual(pong, _PONG)
+
+    def test_same_stdio_session_runs_pings_cancels_and_drains_on_eof(self) -> None:
+        srv = mcp_server.CollabMCPServer(self.root, default_agent="agy")
+        posted = srv.call_tool("collab_post_call", {
+            "to": "codex", "cli": "codex", "subject": "synthetic long task", "prompt": "wait", "force": True,
+        })
+        self.assertFalse(posted["isError"], msg=posted)
+        call_id = posted["structuredContent"]["id"]
+        run = _encode_content_length(_tool_request(1, "collab_run", {"id": call_id, "force": True, "no_feedback": True}))
+        cancel = json.dumps(_tool_request(2, "collab_cancel", {"id": call_id, "reason": "test"})).encode() + b"\n"
+        running = threading.Event()
+        eof = threading.Event()
+        observed_states = []
+
+        class Input(io.BytesIO):
+            def readline(self, *args: Any) -> bytes:
+                if self.tell() == len(run) and not running.wait(5):
+                    raise TimeoutError("collab_run did not enter execution")
+                line = super().readline(*args)
+                if not line:
+                    eof.set()
+                return line
+
+        def execute(*args: Any, **kwargs: Any) -> tuple[int, str, str]:
+            observed_states.append(schema.find_message(self.root, call_id)[1]["status"])
+            running.set()
+            if not eof.wait(5):
+                raise TimeoutError("stdio did not reach EOF during collab_run")
+            observed_states.append(schema.find_message(self.root, call_id)[1]["status"])
+            return 0, "", ""
+
+        out = io.BytesIO()
+        with patch.object(runners, "execute_call", side_effect=execute):
+            self.assertEqual(srv.serve_stdio(Input(run + _PING_FRAME + cancel), out), 0)
+        out.seek(0)
+        self.assertEqual(mcp_server.read_message(out), (_PONG, "ndjson"))
+        cancelled, cancel_mode = mcp_server.read_message(out)
+        finished, run_mode = mcp_server.read_message(out)
+        self.assertEqual((cancelled["id"], cancel_mode), (2, "ndjson"))
+        self.assertFalse(cancelled["result"]["isError"])
+        self.assertEqual(cancelled["result"]["structuredContent"]["status"], "cancelling")
+        self.assertEqual((finished["id"], run_mode), (1, "content-length"))
+        self.assertFalse(finished["result"]["isError"])
+        self.assertEqual(finished["result"]["structuredContent"]["status"], "cancelled")
+        self.assertEqual(observed_states, ["running", "cancelling"])
+        self.assertIs(mcp_server.read_message(out)[0], mcp_server._EOF)
+
     def test_output_preview_blocks_symlink_outside_root_and_redacts_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as outside_tmp:
             outside_file = Path(outside_tmp) / "secret.txt"
@@ -353,6 +582,152 @@ class McpServerTests(unittest.TestCase):
             self.assertIn("\n", ok_preview["text"])
             self.assertNotIn("testtoken123456", ok_preview["text"])
             self.assertIn("Bearer ***", ok_preview["text"])
+
+            lookup = self.root / "alias"
+            lookup.symlink_to(safe_file.parent, target_is_directory=True)
+            blocked = mcp_server._read_safe_output(self.root, lookup.name + "/safe.txt")
+            self.assertFalse(blocked["available"])
+            self.assertEqual(blocked["reason"], "symlink_blocked")
+
+    def test_preview_uses_open_parent_fd_when_directory_is_swapped(self) -> None:
+        parent = self.root / "work"
+        parent.mkdir()
+        output = parent / "result.txt"
+        output.write_text("original synthetic result", encoding="utf-8")
+        moved = self.root / "original"
+        with tempfile.TemporaryDirectory() as outside:
+            outside_path = Path(outside)
+            (outside_path / output.name).write_text("outside synthetic result", encoding="utf-8")
+            real_open = os.open
+
+            def swap_after_open(path: Any, flags: int, **kwargs: Any) -> int:
+                fd = real_open(path, flags, **kwargs)
+                if path == parent.name:
+                    parent.rename(moved)
+                    parent.symlink_to(outside_path, target_is_directory=True)
+                return fd
+
+            with patch.object(mcp_server.os, "open", side_effect=swap_after_open):
+                result = mcp_server._read_safe_output(self.root, str(output))
+        self.assertTrue(result["available"], msg=result)
+        self.assertEqual(result["text"], "original synthetic result")
+
+    def test_preview_validates_full_sample_and_discards_only_incomplete_utf8_tail(self) -> None:
+        output = self.root / "sample.txt"
+        limit = 300
+        cap = limit * 4 + 64
+        for raw in (b"x" * cap + b"\x00", b"x" * 900 + b"\xfftail", b"x" * cap + b"\xff", b"short\xf0\x9f"):
+            with self.subTest(tail=raw[-15:]):
+                output.write_bytes(raw)
+                result = mcp_server._read_safe_output(self.root, str(output), limit=limit)
+                self.assertFalse(result["available"])
+                self.assertEqual(result["reason"], "binary_file")
+
+        for prefix_size in (1, 2, 3):
+            with self.subTest(prefix_size=prefix_size):
+                output.write_bytes(b"x" * (cap - prefix_size) + "🙂".encode() + b"tail")
+                result = mcp_server._read_safe_output(self.root, str(output), limit=limit)
+                self.assertTrue(result["available"], msg=result)
+                self.assertTrue(result["truncated"])
+                self.assertEqual(result["text"], "x" * limit + "\n...[truncated]")
+
+        output.write_text("valid 🙂", encoding="utf-8")
+        result = mcp_server._read_safe_output(self.root, str(output), limit=limit)
+        self.assertEqual(result["text"], "valid 🙂")
+        self.assertFalse(result["truncated"])
+
+    def test_json_credentials_redacted_in_run_show_list_context_and_runner_summary(self) -> None:
+        samples = {
+            "api_key": "synthetic key with a space",
+            "token": 'synthetic-token-with-"quotes"',
+            "secret": "synthetic-attachment-secret",
+            "password": "synthetic historical stderr password",
+            "authorization": "Basic synthetic authorization value",
+        }
+        all_json = json.dumps(samples)
+        for redacted in (mcp_server.redact_multiline(all_json)[0], runners._redact_summary(all_json)):
+            self.assertEqual(json.loads(redacted), dict.fromkeys(samples, "***"))
+        self.assertEqual(mcp_server._redact_obj({"outer": [samples]}), {"outer": [dict.fromkeys(samples, "***")]})
+
+        srv = mcp_server.CollabMCPServer(self.root, default_agent="agy")
+        posted = srv.call_tool("collab_post_call", {
+            "to": "codex", "cli": "codex", "subject": "synthetic", "force": True,
+            "prompt": json.dumps({"secret": samples["secret"]}),
+            "body": json.dumps({"api_key": samples["api_key"]}),
+        })
+        self.assertFalse(posted["isError"], msg=posted)
+        call_id = posted["structuredContent"]["id"]
+        stderr = json.dumps({"password": "LEAK_REGION_" * 105, "authorization": samples["authorization"]})
+        with patch.object(runners, "execute_call", return_value=(1, json.dumps({"token": samples["token"]}), stderr)):
+            ran = srv.call_tool("collab_run", {"id": call_id, "force": True, "no_feedback": True})
+        self.assertFalse(ran["isError"], msg=ran)
+        self.assertIn('"token": "***"', ran["structuredContent"]["output_preview"]["text"])
+        self.assertIn('"authorization": "***"', ran["structuredContent"]["stderr_tail"])
+        path, historical = schema.find_message(self.root, call_id)
+        self.assertNotIn("LEAK_REGION_", historical["stderr_tail"])
+        historical["stderr_tail"] = json.dumps({"password": samples["password"]})
+        schema.write_message(path, historical)
+        self.assertIn(samples["password"], schema.load_message(path)["stderr_tail"])
+
+        shown = srv.call_tool("collab_show_message", {"id": call_id, "include_output": True})
+        listed = srv.call_tool("collab_list_messages", {"to": "codex"})
+        context = srv.call_tool("collab_context", {"load": [call_id]})
+        for res in (ran, shown, listed, context):
+            self.assertFalse(res["isError"], msg=res)
+            for secret in samples.values():
+                for text in (res["content"][0]["text"], json.dumps(res["structuredContent"])):
+                    self.assertNotIn(secret, text)
+                    self.assertNotIn(json.dumps(secret)[1:-1], text)
+        self.assertEqual(shown["structuredContent"]["message"]["stderr_tail"], '{"password": "***"}')
+        self.assertEqual(listed["structuredContent"]["messages"][0]["stderr_tail"], '{"password": "***"}')
+        loaded, = context["structuredContent"]["loaded"]
+        self.assertEqual(loaded["body"], '{"api_key": "***"}')
+        self.assertEqual([item["text"].strip() for item in loaded["work"]], ['{"secret": "***"}', '{"token": "***"}'])
+
+    def test_api_chat_rejects_malformed_and_oversized_upstream_responses(self) -> None:
+        secret = "synthetic-upstream-credential"
+        base_url = "https://api.example.test/v1"
+        limit = runners.MAX_API_RESPONSE_BYTES
+        request = _tool_request(1, "collab_api_chat", {"model": "test-api", "prompt": "ping"})
+        frames = json.dumps(request).encode() + b"\n" + _PING_FRAME
+        malformed = (
+            (b"[]", "choices"),
+            (b'{"choices": {}}', "choices"),
+            (b'{"choices": []}', "choices"),
+            (b'{"choices": [null]}', "choices"),
+            (b'{"choices": [{}]}', "choices"),
+            (b'{"choices": [{"message": "unexpected"}]}', "choices"),
+            (b'{"choices": [{"message": {"content": NaN}}]}', "JSON"),
+            (b"[" * 1500 + b"]" * 1500, "JSON"),
+            (b'{"bad": "\xff"}', "JSON"),
+            (b'{"bad": ' + secret.encode(), "JSON"),
+            (b" " * (limit + 10), "字节"),
+        )
+        row = {"model_id": "synthetic-model", "base_url": base_url}
+        with patch.object(helper_models, "resolve", return_value=(row, secret)), \
+             patch.object(runners.api_channel.Upstream, "open") as open_upstream:
+            for raw, error in malformed:
+                with self.subTest(raw=raw[:60]):
+                    body = io.BytesIO(raw)
+                    response = Mock(wraps=body)
+                    open_upstream.return_value = response, {}
+                    rows = {item["id"]: item for item in map(json.loads, self._serve(frames).splitlines())}
+                    self.assertTrue(rows[1]["result"]["isError"])
+                    self.assertIn(error, rows[1]["result"]["content"][0]["text"])
+                    self.assertNotIn(secret, json.dumps(rows))
+                    self.assertEqual(rows[99], _PONG)
+                    response.read.assert_called_once_with(limit + 1)
+                    self.assertTrue(body.closed)
+
+            valid = {"choices": [{"message": {"content": "", "reasoning_content": f"pong {secret}"}}]}
+            open_upstream.return_value = io.BytesIO(json.dumps(valid).encode()), {}
+            self.assertEqual(runners._complete_api("test-api", "ping", 5, root=self.root), "pong ***")
+
+            error_body = io.BytesIO(secret.encode())
+            open_upstream.side_effect = urllib.error.HTTPError(base_url, 403, secret, {}, error_body)
+            with self.assertRaisesRegex(RuntimeError, "^API 通道 HTTP 403$"):
+                runners._complete_api("test-api", "ping", 5, root=self.root)
+            self.assertTrue(error_body.closed)
 
     def test_api_chat_redacts_secret_over_loopback(self) -> None:
         secret_key = "BearerLoopbackSecretToken98765"

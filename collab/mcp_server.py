@@ -8,11 +8,16 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
+import math
 import os
 import re
+import stat
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +28,10 @@ SERVER_VERSION = "0.1.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MAX_RPC_BYTES = 2 * 1024 * 1024
+MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_JSON_DEPTH = 64
+MAX_HEADER_BYTES = 8 * 1024
+MAX_HEADER_LINES = 32
 DEFAULT_OUTPUT_PREVIEW_CHARS = 8_000
 MAX_OUTPUT_PREVIEW_CHARS = 32_000
 DEFAULT_LIST_LIMIT = 30
@@ -31,7 +40,10 @@ DEFAULT_API_TIMEOUT_SEC = 120
 MAX_API_TIMEOUT_SEC = 600
 
 _AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_HEADER_RE = re.compile(rb"^[A-Za-z][A-Za-z0-9-]*[ \t]*:")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_EOF = object()
+_BACKGROUND_TOOLS = ("collab_run", "collab_api_chat")
 
 
 class RpcFrameError(Exception):
@@ -47,62 +59,120 @@ class RpcFrameError(Exception):
 
 def redact_multiline(text: str, *, limit: int = DEFAULT_OUTPUT_PREVIEW_CHARS) -> tuple[str, bool]:
     """保留换行并对环境变量密钥与常见 token 模式脱敏。"""
-    cleaned = text or ""
-    for env_k, env_v in os.environ.items():
-        if env_k.upper().endswith(runners._SECRET_ENV_SUFFIXES) and isinstance(env_v, str) and len(env_v) >= 8:
-            if env_v in cleaned:
-                cleaned = cleaned.replace(env_v, "***")
-    cleaned = runners._URL_AUTH_RE.sub(r"\1***:***@", cleaned)
-    cleaned = runners._BEARER_RE.sub(r"\1***", cleaned)
-    cleaned = runners._KV_SECRET_RE.sub(r"\1***", cleaned)
-    cleaned = runners._OPENAI_KEY_RE.sub("sk-***", cleaned)
-    cleaned = runners._GOOGLE_KEY_RE.sub("AIza***", cleaned)
-    cleaned = runners._GH_TOKEN_RE.sub("gh_***", cleaned)
-    cleaned = runners._AWS_KEY_RE.sub("AKIA***", cleaned)
-    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
+    cleaned = runners._redact_text(text)
     if limit > 0 and len(cleaned) > limit:
         return cleaned[:limit].rstrip() + "\n...[truncated]", True
     return cleaned, False
+
+
+def _redact_obj(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_multiline(value, limit=0)[0]
+    if isinstance(value, dict):
+        return {
+            _redact_obj(key): "***" if isinstance(key, str) and runners._SECRET_FIELD_RE.fullmatch(key)
+            else _redact_obj(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_obj(item) for item in value]
+    return value
 
 
 def _read_safe_output(root: Path, raw_path: Any, *, limit: int = DEFAULT_OUTPUT_PREVIEW_CHARS) -> dict[str, Any]:
     """安全预览协作目录内的常规文本输出；符号链接、二进制或目录外路径一律拒绝预览。"""
     if not isinstance(raw_path, str) or not raw_path.strip():
         return {"available": False, "reason": "missing_path"}
-    path = Path(raw_path.strip()).expanduser()
-    if path.is_symlink():
-        return {"available": False, "path": str(path), "reason": "symlink_blocked"}
-    if not path.is_file():
-        return {"available": False, "path": str(path), "reason": "not_found"}
-    resolved_root = root.resolve()
-    resolved = path.resolve()
-    if resolved != resolved_root and resolved_root not in resolved.parents:
-        return {"available": False, "path": str(path), "reason": "outside_workspace"}
+    root = root.absolute()
+    path = root / Path(raw_path.strip()).expanduser()
+    failure = {"available": False, "path": str(path)}
+    if not path.is_relative_to(root) or ".." in path.parts:
+        return {**failure, "reason": "outside_workspace"}
+    parts = path.relative_to(root).parts
+    if not parts:
+        return {**failure, "reason": "not_found"}
+    private_dir = (os.environ.get("COLLAB_PRIVATE_DIR") or "").strip()
+    private = Path(private_dir).expanduser() if private_dir else Path.home() / ".local/share/collab"
+    if path.is_relative_to(private.absolute()) or path.is_relative_to(private.resolve()):
+        return {**failure, "reason": "private_path"}
 
     byte_cap = max(1024, limit * 4 + 64)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        with registry.public_file(resolved, "rb") as stream:
-            raw = stream.read(byte_cap + 1)
+        parent_fd = os.open(root, dir_flags)
+        try:
+            for part in parts[:-1]:
+                try:
+                    child_fd = os.open(part, dir_flags, dir_fd=parent_fd)
+                except OSError as exc:
+                    # Some systems report ENOTDIR for O_DIRECTORY on a symlink.
+                    if exc.errno == errno.ENOTDIR and stat.S_ISLNK(
+                        os.stat(part, dir_fd=parent_fd, follow_symlinks=False).st_mode
+                    ):
+                        return {**failure, "reason": "symlink_blocked"}
+                    raise
+                os.close(parent_fd)
+                parent_fd = child_fd
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return {**failure, "reason": "not_regular_file"}
+                raw = stream.read(byte_cap + 1)
+        finally:
+            os.close(parent_fd)
+    except FileNotFoundError:
+        return {**failure, "reason": "not_found"}
     except OSError as exc:
-        return {"available": False, "path": str(path), "reason": f"read_error:{exc}"}
-    if b"\x00" in raw[:512]:
-        return {"available": False, "path": str(path), "reason": "binary_file"}
-    text = raw[:byte_cap].decode("utf-8", errors="replace")
+        reason = "symlink_blocked" if exc.errno == errno.ELOOP else "read_error"
+        return {**failure, "reason": reason}
+    if b"\x00" in raw:
+        return {**failure, "reason": "binary_file"}
+    truncated = len(raw) > byte_cap
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if not truncated or exc.reason != "unexpected end of data" or exc.end != len(raw):
+            return {**failure, "reason": "binary_file"}
+        text = raw[:exc.start].decode("utf-8")
+    else:
+        if truncated:
+            # Remove the character that contains the lookahead byte.
+            text = text[:-1]
     redacted, text_truncated = redact_multiline(text, limit=limit)
     return {
         "available": True,
         "path": str(path),
         "text": redacted,
-        "truncated": bool(text_truncated or len(raw) > byte_cap),
+        "truncated": text_truncated or truncated,
     }
 
 
-def _clamp_int(value: Any, *, default: int, minimum: int, maximum: int, label: str) -> int:
-    if value is None:
-        return default
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{label} 必须是整数")
-    return max(minimum, min(maximum, value))
+def _validate_tool_args(args: dict[str, Any], input_schema: dict[str, Any]) -> None:
+    properties = input_schema["properties"]
+    for key in input_schema.get("required", []):
+        if key not in args:
+            raise ValueError(f"缺少必填参数：{key}")
+    for key, value in args.items():
+        if key not in properties:
+            if input_schema.get("additionalProperties") is False:
+                raise ValueError(f"未知工具参数：{key}")
+            continue
+        rule = properties[key]
+        kind = rule["type"]
+        if kind == "integer":
+            if type(value) is not int:
+                raise ValueError(f"{key} 必须是整数")
+            if not rule["minimum"] <= value <= rule["maximum"]:
+                raise ValueError(f"{key} 必须在 [{rule['minimum']}, {rule['maximum']}] 范围内")
+        elif kind == "boolean" and not isinstance(value, bool):
+            raise ValueError(f"{key} 必须是布尔值")
+        elif kind == "string" and not isinstance(value, str):
+            raise ValueError(f"{key} 必须是字符串")
+        elif kind == "array" and not (isinstance(value, list) and all(isinstance(item, str) for item in value)):
+            raise ValueError(f"{key} 必须是字符串数组")
+        if "enum" in rule and value not in rule["enum"]:
+            raise ValueError(f"{key} 必须是以下值之一：{', '.join(rule['enum'])}")
 
 
 def _require_str(args: dict[str, Any], key: str) -> str:
@@ -140,63 +210,139 @@ def _optional_str_list(args: dict[str, Any], key: str) -> list[str] | None:
     return [item.strip() for item in val if item.strip()]
 
 
+def _finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON 数值超出范围")
+    return number
+
+
+def _check_json_depth(value: Any, depth: int = 0) -> None:
+    if isinstance(value, (dict, list)):
+        if depth >= MAX_JSON_DEPTH:
+            raise RpcFrameError(-32600, "JSON 嵌套超过最大深度")
+        for child in value.values() if isinstance(value, dict) else value:
+            _check_json_depth(child, depth + 1)
+
+
+def _decode_json(raw: bytes, mode: str) -> Any:
+    try:
+        value = json.loads(
+            raw.decode("utf-8"), parse_constant=runners._reject_json_constant, parse_float=_finite_json_float,
+        )
+        _check_json_depth(value)
+    except RpcFrameError as exc:
+        raise RpcFrameError(exc.code, exc.message, mode=mode) from None
+    except RecursionError:
+        raise RpcFrameError(-32600, "JSON 嵌套超过最大深度", mode=mode) from None
+    except ValueError:
+        # Includes invalid UTF-8, JSON syntax and Python's integer digit limit.
+        raise RpcFrameError(-32700, "无效的 JSON 负载", mode=mode) from None
+    return value
+
+
+def _read_content_length(stream: io.BufferedIOBase, first_line: bytes) -> bytes:
+    mode = "content-length"
+    raw_len = None
+    header_bytes = header_lines = 0
+    line = first_line
+    while True:
+        if not line:
+            raise RpcFrameError(-32700, "Content-Length 头部未完整结束", mode=mode, fatal=True)
+        header_bytes += len(line)
+        if header_bytes > MAX_HEADER_BYTES:
+            raise RpcFrameError(-32600, "请求头超过最大字节限制", mode=mode, fatal=True)
+        if line in (b"\r\n", b"\n"):
+            break
+        header_lines += 1
+        if header_lines > MAX_HEADER_LINES:
+            raise RpcFrameError(-32600, "请求头超过最大行数限制", mode=mode, fatal=True)
+        if not _HEADER_RE.match(line):
+            raise RpcFrameError(-32600, "无效的 Content-Length 帧头部", mode=mode, fatal=True)
+        key, _, value = line.partition(b":")
+        if key.rstrip().lower() == b"content-length":
+            if raw_len is not None:
+                raise RpcFrameError(-32600, "重复的 Content-Length 头", mode=mode, fatal=True)
+            raw_len = value.strip()
+        line = stream.readline(MAX_HEADER_BYTES - header_bytes + 1)
+
+    if raw_len is None or not raw_len.isdigit():
+        raise RpcFrameError(-32600, "缺少合法的 Content-Length 头", mode=mode, fatal=True)
+    digits = raw_len.lstrip(b"0")
+    ceiling = str(MAX_RPC_BYTES).encode("ascii")
+    if not digits or len(digits) > len(ceiling) or len(digits) == len(ceiling) and digits > ceiling:
+        raise RpcFrameError(-32600, "Content-Length 超出允许范围", mode=mode, fatal=True)
+
+    length = int(digits)
+    body = bytearray()
+    while len(body) < length:
+        piece = stream.read(length - len(body))
+        if not piece:
+            raise RpcFrameError(-32700, "消息体提前遇到 EOF", mode=mode, fatal=True)
+        body.extend(piece)
+    return bytes(body)
+
+
 def read_message(stream: io.BufferedIOBase) -> tuple[Any, str]:
     """从二进制流读取一帧 JSON-RPC 消息，自动识别 NDJSON 与 Content-Length 帧。"""
     while True:
-        first_line = stream.readline(MAX_RPC_BYTES + 1)
+        first_line = stream.readline(MAX_RPC_BYTES + 2)
         if not first_line:
-            return None, "ndjson"
-        if len(first_line) > MAX_RPC_BYTES:
+            return _EOF, "ndjson"
+        if _HEADER_RE.match(first_line):
+            mode = "content-length"
+            return _decode_json(_read_content_length(stream, first_line), mode), mode
+        raw = first_line
+        if raw.endswith(b"\n"):
+            raw = raw[:-1]
+            if raw.endswith(b"\r"):
+                raw = raw[:-1]
+        if len(raw) > MAX_RPC_BYTES:
+            while first_line and not first_line.endswith(b"\n"):
+                first_line = stream.readline(8192)
             raise RpcFrameError(-32600, "请求帧超过最大字节限制")
-        stripped = first_line.strip()
-        if stripped:
-            break
+        if raw.strip(b" \t\r\n"):
+            return _decode_json(raw, "ndjson"), "ndjson"
 
-    if stripped.startswith((b"{", b"[")) or b":" not in stripped:
-        try:
-            return json.loads(stripped.decode("utf-8")), "ndjson"
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RpcFrameError(-32700, f"无效的 JSON 负载：{exc}") from None
 
-    headers: dict[str, str] = {}
-    line = first_line
-    while True:
-        decoded = line.decode("ascii", errors="replace").strip()
-        if not decoded:
-            break
-        if ":" in decoded:
-            k, v = decoded.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
-        line = stream.readline(4096)
-        if not line:
-            raise RpcFrameError(-32700, "Content-Length 头部未完整结束", mode="content-length", fatal=True)
-        if line in (b"\r\n", b"\n"):
-            break
+def _encode_response(payload: dict[str, Any]) -> bytes:
+    text = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    # Any lone surrogates in tool data are inside JSON strings. Escape them on the wire.
+    return text.encode("utf-8", errors="backslashreplace")
 
-    raw_len = headers.get("content-length")
-    if raw_len is None or not raw_len.isdigit():
-        raise RpcFrameError(-32600, "缺少合法的 Content-Length 头", mode="content-length", fatal=True)
-    length = int(raw_len)
-    if length <= 0 or length > MAX_RPC_BYTES:
-        raise RpcFrameError(-32600, "Content-Length 超出允许范围", mode="content-length", fatal=True)
 
-    chunks: list[bytes] = []
-    remaining = length
-    while remaining > 0:
-        piece = stream.read(remaining)
-        if not piece:
-            raise RpcFrameError(-32700, "消息体提前遇到 EOF", mode="content-length", fatal=True)
-        chunks.append(piece)
-        remaining -= len(piece)
-    try:
-        return json.loads(b"".join(chunks).decode("utf-8")), "content-length"
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RpcFrameError(-32700, f"无效的 JSON 负载：{exc}", mode="content-length") from None
+def _truncate_tool_result(payload: dict[str, Any]) -> bytes | None:
+    result = payload.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("isError"), bool):
+        return None
+    text = result["content"][0]["text"]
+    preview = text[:DEFAULT_OUTPUT_PREVIEW_CHARS] + "\n...[truncated]"
+    reduced = _tool_err(preview) if result["isError"] else _tool_ok(preview)
+    if "structuredContent" in result:
+        reduced["structuredContent"] = result["structuredContent"]
+        encoded = _encode_response(_rpc_result(payload["id"], reduced))
+        if len(encoded) <= MAX_RESPONSE_BYTES:
+            return encoded
+        reduced["structuredContent"] = {"truncated": True}
+    return _encode_response(_rpc_result(payload["id"], reduced))
 
 
 def write_message(stream: io.BufferedIOBase, payload: dict[str, Any], *, mode: str = "ndjson") -> None:
     """按匹配的帧格式向二进制输出流写入单条 JSON-RPC 响应并立即 flush。"""
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    try:
+        encoded = _encode_response(payload)
+        if len(encoded) > MAX_RESPONSE_BYTES:
+            encoded = _truncate_tool_result(payload) or b""
+    except (TypeError, ValueError, RecursionError, KeyError, IndexError):
+        encoded = b""
+    if not encoded or len(encoded) > MAX_RESPONSE_BYTES:
+        error = _rpc_error(payload.get("id"), -32603, "无法在允许范围内编码响应")
+        try:
+            encoded = _encode_response(error)
+        except (TypeError, ValueError, RecursionError):
+            encoded = b""
+        if not encoded or len(encoded) > MAX_RESPONSE_BYTES:
+            encoded = _encode_response(_rpc_error(None, -32603, "无法在允许范围内编码响应"))
     if mode == "content-length":
         header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
         stream.write(header + encoded)
@@ -211,6 +357,10 @@ def _rpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
 
 def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _valid_id(value: Any) -> bool:
+    return value is None or type(value) is int or isinstance(value, str) and not _SURROGATE_RE.search(value)
 
 
 def _tool_ok(text: str, structured: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -262,6 +412,7 @@ class CollabMCPServer:
             self.default_agent = None
 
         self._tools: list[dict[str, Any]] = self._build_tool_definitions()
+        self._input_schemas = {tool["name"]: tool["inputSchema"] for tool in self._tools}
         self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "collab_guide": self._tool_guide,
             "collab_context": self._tool_context,
@@ -540,13 +691,7 @@ class CollabMCPServer:
         project = _optional_str(args, "project") or projects.DEFAULT_ID
         agent = self._resolve_sender(args, "agent")
         load_ids = _optional_str_list(args, "load")
-        limit = _clamp_int(
-            args.get("limit"),
-            default=mail.DEFAULT_LIMIT,
-            minimum=1,
-            maximum=mail.MAX_LIMIT,
-            label="limit",
-        )
+        limit = args.get("limit", mail.DEFAULT_LIMIT)
         payload = mail.build_context(
             self.root,
             project,
@@ -561,13 +706,7 @@ class CollabMCPServer:
         return _tool_ok(payload["digest"], payload)
 
     def _tool_list_messages(self, args: dict[str, Any]) -> dict[str, Any]:
-        limit = _clamp_int(
-            args.get("limit"),
-            default=DEFAULT_LIST_LIMIT,
-            minimum=1,
-            maximum=MAX_LIST_LIMIT,
-            label="limit",
-        )
+        limit = args.get("limit", DEFAULT_LIST_LIMIT)
         rows = schema.list_messages(
             self.root,
             to=_optional_str(args, "to"),
@@ -589,13 +728,7 @@ class CollabMCPServer:
     def _tool_show_message(self, args: dict[str, Any]) -> dict[str, Any]:
         msg_id = _require_str(args, "id")
         include_output = _optional_bool(args, "include_output", default=False)
-        max_chars = _clamp_int(
-            args.get("max_output_chars"),
-            default=DEFAULT_OUTPUT_PREVIEW_CHARS,
-            minimum=200,
-            maximum=MAX_OUTPUT_PREVIEW_CHARS,
-            label="max_output_chars",
-        )
+        max_chars = args.get("max_output_chars", DEFAULT_OUTPUT_PREVIEW_CHARS)
         path, message = schema.find_message(self.root, msg_id)
         data: dict[str, Any] = {"path": str(path), "message": message}
         if include_output:
@@ -606,7 +739,7 @@ class CollabMCPServer:
                 out_path = message["report"].get("output_path")
             if out_path is not None:
                 data["output_preview"] = _read_safe_output(self.root, out_path, limit=max_chars)
-        return _tool_ok(json.dumps(data, ensure_ascii=False, indent=2), data)
+        return _tool_ok(json.dumps(_redact_obj(data), ensure_ascii=False, allow_nan=False, indent=2), data)
 
     def _tool_post_call(self, args: dict[str, Any]) -> dict[str, Any]:
         sender = self._resolve_sender(args)
@@ -622,13 +755,7 @@ class CollabMCPServer:
             raise ValueError("prompt 必须是字符串")
         body = _optional_str(args, "body") or ""
         force = _optional_bool(args, "force", default=False)
-        timeout_sec = _clamp_int(
-            args.get("timeout_sec"),
-            default=schema.DEFAULT_TIMEOUT,
-            minimum=schema.TIMEOUT_MIN,
-            maximum=schema.TIMEOUT_MAX,
-            label="timeout_sec",
-        )
+        timeout_sec = args.get("timeout_sec", schema.DEFAULT_TIMEOUT)
         call_block: dict[str, Any] = {
             "cli": cli,
             "timeout_sec": timeout_sec,
@@ -723,13 +850,7 @@ class CollabMCPServer:
         msg_id = _require_str(args, "id")
         force = _optional_bool(args, "force", default=False)
         no_feedback = _optional_bool(args, "no_feedback", default=False)
-        max_chars = _clamp_int(
-            args.get("max_output_chars"),
-            default=DEFAULT_OUTPUT_PREVIEW_CHARS,
-            minimum=200,
-            maximum=MAX_OUTPUT_PREVIEW_CHARS,
-            label="max_output_chars",
-        )
+        max_chars = args.get("max_output_chars", DEFAULT_OUTPUT_PREVIEW_CHARS)
         message = runners.run_saved(self.root, msg_id, force=force, no_feedback=no_feedback)
         out_path = message.get("call", {}).get("output_path")
         preview = _read_safe_output(self.root, out_path, limit=max_chars)
@@ -763,52 +884,44 @@ class CollabMCPServer:
     def _tool_api_chat(self, args: dict[str, Any]) -> dict[str, Any]:
         model = _require_str(args, "model")
         prompt = _require_str(args, "prompt")
-        timeout_sec = _clamp_int(
-            args.get("timeout_sec"),
-            default=DEFAULT_API_TIMEOUT_SEC,
-            minimum=5,
-            maximum=MAX_API_TIMEOUT_SEC,
-            label="timeout_sec",
-        )
+        timeout_sec = args.get("timeout_sec", DEFAULT_API_TIMEOUT_SEC)
         reply = runners._complete_api(model, prompt, timeout_sec, root=self.root)
         redacted, _ = redact_multiline(reply, limit=MAX_OUTPUT_PREVIEW_CHARS)
         return _tool_ok(redacted, {"model": model, "text": redacted})
 
     def call_tool(self, name: str, arguments: Any) -> dict[str, Any]:
-        handler = self._handlers.get(name)
-        if handler is None:
-            return _tool_err(f"未知 MCP 工具：{name}")
-        if arguments is None:
-            args: dict[str, Any] = {}
-        elif isinstance(arguments, dict):
-            args = arguments
-        else:
-            return _tool_err("tools/call 的 arguments 必须是 JSON 对象")
-
         try:
-            with contextlib.redirect_stdout(sys.stderr):
-                return handler(args)
-        except (ValueError, RuntimeError, OSError, FileNotFoundError) as exc:
-            return _tool_err(str(exc))
+            handler = self._handlers.get(name)
+            if handler is None:
+                raise ValueError(f"未知 MCP 工具：{name}")
+            if not isinstance(arguments, dict):
+                raise ValueError("tools/call 的 arguments 必须是 JSON 对象")
+            _validate_tool_args(arguments, self._input_schemas[name])
+            return _redact_obj(handler(arguments))
+        except Exception as exc:
+            try:
+                return _redact_obj(_tool_err(str(exc) or "MCP 工具执行失败"))
+            except Exception:
+                return _tool_err("MCP 工具执行失败")
 
     def handle_request(self, msg: Any) -> dict[str, Any] | None:
+        req_id = msg.get("id") if isinstance(msg, dict) else None
+        if not _valid_id(req_id):
+            return _rpc_error(None, -32600, "无效的 JSON-RPC id")
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
-            req_id = msg.get("id") if isinstance(msg, dict) else None
             return _rpc_error(req_id, -32600, "请求必须是合法的 JSON-RPC 2.0 对象")
 
         method = msg.get("method")
         if not isinstance(method, str) or not method:
-            return _rpc_error(msg.get("id"), -32600, "缺少 method 字段")
+            return _rpc_error(req_id, -32600, "缺少 method 字段")
 
         # 通知没有 id：静默处理且绝不返回响应
         if "id" not in msg:
             return None
 
-        req_id = msg["id"]
-        params = msg.get("params")
-        if params is not None and not isinstance(params, dict):
+        params_dict = msg.get("params", {})
+        if not isinstance(params_dict, dict):
             return _rpc_error(req_id, -32602, "params 必须是 JSON 对象")
-        params_dict = params or {}
 
         if method == "initialize":
             client_proto = params_dict.get("protocolVersion")
@@ -834,27 +947,61 @@ class CollabMCPServer:
             tool_name = params_dict.get("name")
             if not isinstance(tool_name, str) or not tool_name.strip():
                 return _rpc_error(req_id, -32602, "tools/call 缺少 name 参数")
-            return _rpc_result(req_id, self.call_tool(tool_name.strip(), params_dict.get("arguments")))
+            return _rpc_result(req_id, self.call_tool(tool_name.strip(), params_dict.get("arguments", {})))
 
-        return _rpc_error(req_id, -32601, f"不支持的方法：{method}")
+        return _rpc_error(req_id, -32601, "不支持的 JSON-RPC 方法")
 
     def serve_stdio(self, stdin: io.BufferedIOBase | None = None, stdout: io.BufferedIOBase | None = None) -> int:
         in_stream = stdin if stdin is not None else sys.stdin.buffer
         out_stream = stdout if stdout is not None else sys.stdout.buffer
-        last_mode = "ndjson"
-        while True:
+        write_lock = threading.Lock()
+
+        def send(response: dict[str, Any], mode: str) -> None:
+            with write_lock:
+                write_message(out_stream, response, mode=mode)
+
+        def respond(msg: Any, mode: str) -> None:
             try:
-                msg, mode = read_message(in_stream)
-                if mode:
-                    last_mode = mode
-            except RpcFrameError as exc:
-                last_mode = exc.mode or last_mode
-                write_message(out_stream, _rpc_error(None, exc.code, exc.message), mode=last_mode)
-                if exc.fatal:
-                    return 0
-                continue
-            if msg is None:
-                return 0
-            response = self.handle_request(msg)
+                response = self.handle_request(msg)
+            except Exception:
+                if isinstance(msg, dict) and "id" not in msg:
+                    return
+                req_id = msg.get("id") if isinstance(msg, dict) else None
+                response = _rpc_error(req_id if _valid_id(req_id) else None, -32603, "JSON-RPC 请求处理失败")
             if response is not None:
-                write_message(out_stream, response, mode=last_mode)
+                send(response, mode)
+
+        with contextlib.ExitStack() as session:
+            # The CLI owns this process. Keep downstream schema path checks and
+            # child runners on the explicit workspace throughout the session.
+            if stdin is None and stdout is None:
+                prior_root = os.environ.get("COLLAB_ROOT")
+                if prior_root is None:
+                    session.callback(os.environ.pop, "COLLAB_ROOT", None)
+                else:
+                    session.callback(os.environ.__setitem__, "COLLAB_ROOT", prior_root)
+                os.environ["COLLAB_ROOT"] = str(self.root)
+            # Per-call stdout redirects would race between workers.
+            session.enter_context(contextlib.redirect_stdout(sys.stderr))
+            executor = ThreadPoolExecutor(max_workers=4)
+            try:
+                while True:
+                    try:
+                        msg, mode = read_message(in_stream)
+                    except RpcFrameError as exc:
+                        send(_rpc_error(None, exc.code, exc.message), exc.mode)
+                        if exc.fatal:
+                            break
+                        continue
+                    if msg is _EOF:
+                        break
+                    params = msg.get("params") if isinstance(msg, dict) else None
+                    name = params.get("name") if isinstance(params, dict) else None
+                    if (isinstance(name, str) and name.strip() in _BACKGROUND_TOOLS
+                            and msg.get("method") == "tools/call" and "id" in msg):
+                        executor.submit(respond, msg, mode)
+                    else:
+                        respond(msg, mode)
+            finally:
+                executor.shutdown(wait=True)
+        return 0
