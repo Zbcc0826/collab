@@ -9,7 +9,20 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from collab import adapters, api_channel, availability, mail, mcp_server, projects, pulse, registry, runners, schema, watch
+from collab import (
+    adapters,
+    api_channel,
+    availability,
+    mail,
+    mcp_server,
+    projects,
+    pulse,
+    registry,
+    runners,
+    schema,
+    setup_client,
+    watch,
+)
 from collab.overlay import server as overlay_server
 
 
@@ -367,6 +380,28 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return server.serve_stdio()
 
 
+def cmd_setup(args: argparse.Namespace) -> int:
+    """预览或安装客户端全局 Skill 与本地 stdio MCP 接入配置。"""
+    root = Path(args.root).expanduser().resolve() if args.root else _root()
+    home = Path(args.home).expanduser().resolve() if args.home else None
+    report = setup_client.run_setup(
+        root,
+        clients=args.client,
+        agent=args.agent,
+        mode=args.mode,
+        server_name=args.server_name,
+        cli_path=args.cli_path,
+        home=home,
+        apply=args.apply,
+        remove=args.remove,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(setup_client.format_setup_report(report))
+    return 0
+
+
 def cmd_overlay(args: argparse.Namespace) -> int:
     """管理协作台群聊浮层服务。"""
     root = Path(args.root).expanduser().resolve() if getattr(args, "root", None) else _root()
@@ -570,6 +605,24 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_parser.add_argument("--root", type=Path, help="协作目录路径（默认 COLLAB_ROOT 或工作区根目录）")
     mcp_parser.add_argument("--agent", help="当前客户端默认身份（如 agy / codex / cursor-cli；也可用 COLLAB_AGENT）")
 
+    setup_parser = sub.add_parser("setup", help="预览或安装各 Agent 客户端的全局 Skill 与本地 stdio MCP 接入")
+    setup_parser.add_argument(
+        "--client",
+        action="append",
+        required=True,
+        choices=setup_client.SUPPORTED_CLIENT_CHOICES,
+        help="目标客户端（可重复，或传 all 一次配置 antigravity/codex/cursor）",
+    )
+    setup_parser.add_argument("--agent", help="绑定默认 Agent 身份（单客户端时可选覆盖默认映射）")
+    setup_parser.add_argument("--mode", choices=setup_client.MODES, default="both", help="配置内容：both、skill 或 mcp")
+    setup_parser.add_argument("--server-name", default="collab", help="MCP 服务名（默认 collab）")
+    setup_parser.add_argument("--root", type=Path, help="协作目录路径（默认 COLLAB_ROOT 或工作区根目录）")
+    setup_parser.add_argument("--cli-path", help="显式指定 MCP 启动用的 collab 可执行路径")
+    setup_parser.add_argument("--home", type=Path, help="覆盖主目录根路径（用于测试或隔离环境）")
+    setup_parser.add_argument("--apply", action="store_true", help="真正写入/修改配置文件（省略时仅安全预览）")
+    setup_parser.add_argument("--remove", action="store_true", help="预览或移除已安装的 Skill 与 MCP 条目")
+    setup_parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
+
     sub.add_parser("path", help="打印协作目录")
     return parser
 
@@ -671,6 +724,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_guide(args)
         if args.command == "mcp":
             return cmd_mcp(args)
+        if args.command == "setup":
+            return cmd_setup(args)
         if args.command == "post" and args.post_command == "file":
             return cmd_post_file(args.path)
         if args.command == "post" and args.post_command == "call":
