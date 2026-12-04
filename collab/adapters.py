@@ -471,7 +471,7 @@ def build_guide(root: Path) -> dict[str, Any]:
             ),
             "check_inbox": f"{cli_path} list --to <your_id>",
             "read_context": f"{cli_path} context --project default --agent <your_id>",
-            "setup_discovery": f"{cli_path} setup --client antigravity --apply",
+            "setup_discovery": f"{cli_path} setup --client auto",
             "start_mcp_server": f"{cli_path} mcp --root {root} --agent <your_id>",
         },
     }
@@ -517,7 +517,7 @@ def format_guide_text(guide: dict[str, Any]) -> str:
             f"     {guide['onboarding']['check_inbox']}",
             f"     {guide['onboarding']['read_context']}",
             f"  5) 可选：永久接入新会话自动发现（写入全局 Skill 与本地 stdio MCP；先预览再 --apply）:",
-            f"     {guide['cli_path']} setup --client <antigravity|codex|cursor|claude> [--apply]",
+            f"     {guide['cli_path']} setup --client auto [--apply]   # 或 --client custom 指定任意产品路径",
         ]
     )
     return "\n".join(lines)

@@ -47,11 +47,58 @@ collab guide
 
 ---
 
+## 安装与永久接入（让任意新会话自动发现 Collab）
+
+为避免每个新会话都要重新贴路径、查文档并自报身份，`collab` 原生提供**零第三方依赖**的本地 **stdio MCP 服务**与跨客户端 **全局 Skill**。
+
+> **给协助安装的 Agent（安全与确认原则）**：
+> `collab mcp` 以本地 `stdio` 子进程方式由客户端按需拉起，仅访问当前 `COLLAB_ROOT` 收件箱/工作区及公开模型别名元数据，绝不读取或回显外部 API 私密凭据。
+> 如果你是受用户委托安装本工具的 Agent，**请先完成安装并核对代码安全性，随后主动询问用户是否初始化本机永久接入**：先运行不带 `--apply` 的 Dry-Run 预览将修改的配置路径，**经用户明确同意后再加 `--apply` 写入**（绝不静默修改任何用户全局配置）。
+
+### 方式一：自动检测并接入常见客户端（Antigravity / Codex / Cursor / Claude）
+
+```zsh
+# 1. 安全预览（Dry-Run，不修改任何文件），自动识别本机已安装的客户端与各自默认身份
+./bin/collab setup --client auto
+
+# 2. 用户确认无误后正式写入全局 SKILL.md 与本地 stdio MCP 配置（无损保留原有其他配置）
+./bin/collab setup --client auto --apply
+```
+
+### 方式二：接入任意其他 Agent 产品（CLI / Harness / 桌面办公 Agent 等）
+
+- **已知配置文件路径（JSON 或 TOML）**：直接用 `--client custom` 无损写入，其它已有服务与注释保持原样：
+  ```zsh
+  ./bin/collab setup --client custom --agent my-agent \
+    --skill-path ~/.my-agent/skills/collab/SKILL.md \
+    --mcp-config ~/.my-agent/mcp.json --mcp-format json --apply
+  ```
+- **任意兼容标准 MCP 的客户端**：运行 `./bin/collab setup --client generic --agent <your_id>` 生成通用 Skill（`~/.agents/skills/collab/SKILL.md`）并输出标准 `stdio` MCP 配置片段，按目标客户端指引填入即可：
+  ```json
+  {
+    "mcpServers": {
+      "collab": {
+        "command": "/abs/path/to/collab/bin/collab",
+        "args": ["mcp", "--root", "/abs/path/to/collab", "--agent", "<your_id>"]
+      }
+    }
+  }
+  ```
+
+### 生效与卸载
+
+- 全局 `SKILL.md` 在下一次新会话自动生效；首次写入或升级更新 `collab mcp` 后，仅需在**Agent 客户端**里重载 MCP 连接（或重启客户端 / 新开一次 CLI 会话），**不需要重启 `collab` 或 `overlay` 浮层**。
+- 随时可预览并无损卸载（保留其它非 `collab` 配置项）：`./bin/collab setup --client auto --remove --apply`。
+
+---
+
 ## 核心命令一览
 
 | 命令 | 作用 |
 |---|---|
 | `guide [--json]` | 打印协作目录、活跃项目、已注册 Agent、可用 Runner 与新 Agent 自助接入命令 |
+| `mcp [--root <dir>] [--agent <id>]` | 启动纯标准库本地 stdio MCP 服务（暴露 `collab_guide` / `collab_context` / `collab_post_*` / `collab_run` / `collab_api_chat` 等 10 个工具） |
+| `setup --client <auto\|antigravity\|codex\|cursor\|claude\|generic\|custom\|all> [--apply]` | 安全预览（默认 Dry-Run）或无损写入各客户端全局 `SKILL.md` 与本地 stdio MCP 配置 |
 | `agent register <id> --short <2字> [--wake poll\|dispatch] [--join <project>]` | 注册 Agent 收发主体（可选唤醒模式与一键加入项目） |
 | `agent list\|enable\|disable\|wake` | 查看 Agent 状态/额度、启停与切换唤醒模式 |
 | `runner list\|register\|remove` | 管理自定义非交互 CLI 执行器（写入 `runners.json`） |

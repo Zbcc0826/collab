@@ -392,6 +392,9 @@ def cmd_setup(args: argparse.Namespace) -> int:
         server_name=args.server_name,
         cli_path=args.cli_path,
         home=home,
+        skill_path=args.skill_path,
+        mcp_config=args.mcp_config,
+        mcp_format=args.mcp_format,
         apply=args.apply,
         remove=args.remove,
     )
@@ -611,7 +614,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         required=True,
         choices=setup_client.SUPPORTED_CLIENT_CHOICES,
-        help="目标客户端（可重复，或传 all 一次配置 antigravity/codex/cursor）",
+        help="目标客户端（可重复，或传 auto 自动检测 / custom 自定义路径 / all 预设主流）",
     )
     setup_parser.add_argument("--agent", help="绑定默认 Agent 身份（单客户端时可选覆盖默认映射）")
     setup_parser.add_argument("--mode", choices=setup_client.MODES, default="both", help="配置内容：both、skill 或 mcp")
@@ -619,6 +622,9 @@ def build_parser() -> argparse.ArgumentParser:
     setup_parser.add_argument("--root", type=Path, help="协作目录路径（默认 COLLAB_ROOT 或工作区根目录）")
     setup_parser.add_argument("--cli-path", help="显式指定 MCP 启动用的 collab 可执行路径")
     setup_parser.add_argument("--home", type=Path, help="覆盖主目录根路径（用于测试或隔离环境）")
+    setup_parser.add_argument("--skill-path", type=Path, help="仅配合 --client custom：自定义 SKILL.md 写入路径")
+    setup_parser.add_argument("--mcp-config", type=Path, help="仅配合 --client custom：自定义 MCP 配置文件路径")
+    setup_parser.add_argument("--mcp-format", choices=("json", "toml"), default="json", help="仅配合 --client custom：MCP 配置格式")
     setup_parser.add_argument("--apply", action="store_true", help="真正写入/修改配置文件（省略时仅安全预览）")
     setup_parser.add_argument("--remove", action="store_true", help="预览或移除已安装的 Skill 与 MCP 条目")
     setup_parser.add_argument("--json", action="store_true", help="输出结构化 JSON")

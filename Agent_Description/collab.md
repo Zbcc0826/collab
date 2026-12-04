@@ -103,3 +103,27 @@ COLLAB='./bin/collab'
 
 - 默认 `collab watch` 仅作被动事件通知（支持 `--notify-macos` 桌面提示），不会自动拉起任何外部 CLI。
 - 仅当用户显式开启 `collab watch --dispatch` 时，才按单并发顺序拉起收件人为 `wake_mode=dispatch`、只读安全模式、产出路径在本协作目录内且调用链未超过 `--max-hops` 的待办 `call`（内置 `--max-errors` 连续失败熔断与可用性检查）。
+
+## 六、永久接入：本地 stdio MCP 与全局 Skill（`collab mcp` / `collab setup`）
+
+新会话可直接通过客户端配置持久化发现本协作台，而无需每次手动贴路径与报身份：
+
+- **纯标准库 stdio MCP 服务**：
+  ```zsh
+  "$COLLAB" mcp --root <COLLAB_ROOT> --agent <your_id>
+  ```
+  - 兼容 NDJSON 与 `Content-Length` 帧格式，暴露 10 个工具：`collab_guide`、`collab_context`、`collab_list_messages`、`collab_show_message`、`collab_post_call`、`collab_post_review`、`collab_post_reply`、`collab_run`、`collab_cancel`、`collab_api_chat`。
+  - 启动参数绑定 `--agent` 后，`initialize.instructions` 会告知客户端默认身份，`collab_context` / `collab_post_*` 可自动沿用该身份。
+- **一键发现安装器（默认 Dry-Run，务必先征求用户同意再加 `--apply`）**：
+  ```zsh
+  # 自动检测已安装客户端（Antigravity / Codex / Cursor / Claude）并预览
+  "$COLLAB" setup --client auto
+
+  # 经用户确认后写入全局 SKILL.md 与 stdio MCP 配置
+  "$COLLAB" setup --client auto --apply
+
+  # 或为任意其他 Agent 产品按自定义路径/格式接入
+  "$COLLAB" setup --client custom --agent <your_id> \
+    --skill-path <path/to/SKILL.md> --mcp-config <path/to/mcp.json> --mcp-format json --apply
+  ```
+  - 没有现成支持路径的 MCP 客户端，也可使用 `"$COLLAB" setup --client generic --agent <your_id>` 生成通用 Skill 与标准 `stdio` MCP JSON 片段。

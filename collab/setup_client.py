@@ -69,10 +69,25 @@ CLIENT_ALIASES: dict[str, str] = {
 }
 
 ALL_CLIENT_TARGETS = ("antigravity", "codex", "cursor")
-SUPPORTED_CLIENT_CHOICES = tuple(list(CLIENT_ALIASES.keys()) + ["all"])
+SUPPORTED_CLIENT_CHOICES = tuple(list(CLIENT_ALIASES.keys()) + ["all", "auto", "custom"])
+_MCP_FORMATS = ("json", "toml")
 
 
-def normalize_clients(raw_clients: list[str]) -> list[str]:
+def detect_installed_clients(home_dir: Path) -> list[str]:
+    """按常见全局目录自动识别本机已安装的 Agent 客户端；未命中时回退 generic。"""
+    detected: list[str] = []
+    if (home_dir / ".gemini" / "config").exists():
+        detected.append("antigravity")
+    if (home_dir / ".codex").exists():
+        detected.append("codex")
+    if (home_dir / ".cursor").exists():
+        detected.append("cursor")
+    if (home_dir / ".claude").exists() or (home_dir / ".claude.json").exists():
+        detected.append("claude")
+    return detected or ["generic"]
+
+
+def normalize_clients(raw_clients: list[str], *, home_dir: Path | None = None) -> list[str]:
     if not raw_clients:
         raise ValueError("必须至少指定一个 --client")
     out: list[str] = []
@@ -82,6 +97,15 @@ def normalize_clients(raw_clients: list[str]) -> list[str]:
             for cid in ALL_CLIENT_TARGETS:
                 if cid not in out:
                     out.append(cid)
+            continue
+        if key == "auto":
+            for cid in detect_installed_clients(home_dir or Path.home().resolve()):
+                if cid not in out:
+                    out.append(cid)
+            continue
+        if key == "custom":
+            if "custom" not in out:
+                out.append("custom")
             continue
         canonical = CLIENT_ALIASES.get(key)
         if canonical is None:
@@ -412,27 +436,62 @@ def run_setup(
     server_name: str = "collab",
     cli_path: str | None = None,
     home: Path | None = None,
+    skill_path: Path | None = None,
+    mcp_config: Path | None = None,
+    mcp_format: str = "json",
     apply: bool = False,
     remove: bool = False,
 ) -> dict[str, Any]:
     """规划或应用各客户端的全局 Skill 与本地 stdio MCP 接入配置。默认仅预览（apply=False）。"""
     resolved_root = Path(root).expanduser().resolve()
     home_dir = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
-    targets_list = normalize_clients(clients)
+    if mcp_format not in _MCP_FORMATS:
+        raise ValueError(f"mcp_format 只能是 {', '.join(_MCP_FORMATS)}")
+    targets_list = normalize_clients(clients, home_dir=home_dir)
     if mode not in MODES:
         raise ValueError(f"mode 只能是 {', '.join(MODES)}")
     srv_name = validate_server_name(server_name)
     explicit_agent = validate_agent_id(agent)
     if explicit_agent is not None and len(targets_list) > 1:
         raise ValueError("同时设置多个客户端时请省略 --agent，让各客户端使用各自的默认身份")
+    if (skill_path is not None or mcp_config is not None) and targets_list != ["custom"]:
+        raise ValueError("--skill-path 和 --mcp-config 仅能与单个 --client custom 一起使用")
 
     command, base_args, display_cli = resolve_mcp_command(resolved_root, cli_path=cli_path)
     want_skill = mode in ("both", "skill")
     want_mcp = mode in ("both", "mcp")
 
+    def _custom_target(raw: Path | None) -> Path | None:
+        if raw is None:
+            return None
+        expanded = Path(raw).expanduser()
+        return expanded if expanded.is_absolute() else home_dir / expanded
+
+    custom_skill_target = _custom_target(skill_path)
+    custom_mcp_target = _custom_target(mcp_config)
+    if "custom" in targets_list:
+        if custom_skill_target is None and custom_mcp_target is None:
+            raise ValueError("--client custom 至少需要指定 --skill-path 或 --mcp-config 之一")
+        if mode == "skill" and custom_skill_target is None:
+            raise ValueError("--client custom 在 --mode skill 下必须提供 --skill-path")
+        if mode == "mcp" and custom_mcp_target is None:
+            raise ValueError("--client custom 在 --mode mcp 下必须提供 --mcp-config")
+
     target_reports: list[dict[str, Any]] = []
     for client_id in targets_list:
-        spec = CLIENT_SPECS[client_id]
+        if client_id == "custom":
+            spec = {
+                "default_agent": None,
+                "mcp_format": mcp_format,
+                "reload_hint": "已按自定义路径生成/更新 Skill 与 MCP 配置；请在该 Agent 客户端内刷新配置或新开会话生效。",
+            }
+            skill_target_path: Path | None = custom_skill_target
+            mcp_target_path: Path | None = custom_mcp_target
+        else:
+            spec = CLIENT_SPECS[client_id]
+            skill_target_path = home_dir / spec["skill_rel"]
+            mcp_target_path = (home_dir / spec["mcp_rel"]) if spec["mcp_rel"] is not None else None
+
         bound_agent = explicit_agent if explicit_agent is not None else spec["default_agent"]
         mcp_args = [*base_args, "mcp", "--root", str(resolved_root)]
         if bound_agent:
@@ -447,18 +506,17 @@ def run_setup(
 
         actions: list[dict[str, Any]] = []
 
-        if want_skill:
-            skill_path = home_dir / spec["skill_rel"]
-            existing_skill = _read_existing(skill_path)
+        if want_skill and skill_target_path is not None:
+            existing_skill = _read_existing(skill_target_path)
             if remove:
                 if existing_skill is None:
-                    actions.append({"kind": "skill", "path": str(skill_path), "status": "not_found"})
+                    actions.append({"kind": "skill", "path": str(skill_target_path), "status": "not_found"})
                 elif apply:
-                    skill_path.unlink()
-                    _cleanup_empty_skill_dirs(skill_path, home_dir)
-                    actions.append({"kind": "skill", "path": str(skill_path), "status": "removed"})
+                    skill_target_path.unlink()
+                    _cleanup_empty_skill_dirs(skill_target_path, home_dir)
+                    actions.append({"kind": "skill", "path": str(skill_target_path), "status": "removed"})
                 else:
-                    actions.append({"kind": "skill", "path": str(skill_path), "status": "would_remove"})
+                    actions.append({"kind": "skill", "path": str(skill_target_path), "status": "would_remove"})
             else:
                 new_skill = render_skill_md(
                     resolved_root,
@@ -471,26 +529,24 @@ def run_setup(
                 if not changed:
                     status = "unchanged"
                 elif apply:
-                    _atomic_write_text(skill_path, new_skill)
+                    _atomic_write_text(skill_target_path, new_skill)
                     status = "written"
                 else:
                     status = "would_write"
-                actions.append({"kind": "skill", "path": str(skill_path), "status": status})
+                actions.append({"kind": "skill", "path": str(skill_target_path), "status": status})
 
         if want_mcp:
-            mcp_rel = spec["mcp_rel"]
-            if mcp_rel is None:
+            if mcp_target_path is None:
                 actions.append(
                     {
                         "kind": "mcp",
                         "path": None,
                         "status": "snippet_only",
-                        "format": "json",
+                        "format": spec["mcp_format"],
                     }
                 )
             else:
-                mcp_path = home_dir / mcp_rel
-                existing_cfg = _read_existing(mcp_path)
+                existing_cfg = _read_existing(mcp_target_path)
                 fmt = spec["mcp_format"]
                 if remove:
                     if fmt == "toml":
@@ -501,11 +557,11 @@ def run_setup(
                         status = "not_found"
                     elif apply:
                         assert new_cfg is not None
-                        _atomic_write_text(mcp_path, new_cfg)
+                        _atomic_write_text(mcp_target_path, new_cfg)
                         status = "removed"
                     else:
                         status = "would_remove"
-                    actions.append({"kind": "mcp", "path": str(mcp_path), "status": status, "format": fmt})
+                    actions.append({"kind": "mcp", "path": str(mcp_target_path), "status": status, "format": fmt})
                 else:
                     if fmt == "toml":
                         new_cfg, changed = upsert_toml_mcp_server(existing_cfg, srv_name, mcp_entry)
@@ -514,11 +570,11 @@ def run_setup(
                     if not changed:
                         status = "unchanged"
                     elif apply:
-                        _atomic_write_text(mcp_path, new_cfg)
+                        _atomic_write_text(mcp_target_path, new_cfg)
                         status = "written"
                     else:
                         status = "would_write"
-                    actions.append({"kind": "mcp", "path": str(mcp_path), "status": status, "format": fmt})
+                    actions.append({"kind": "mcp", "path": str(mcp_target_path), "status": status, "format": fmt})
 
         target_reports.append(
             {

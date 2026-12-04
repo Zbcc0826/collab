@@ -222,6 +222,69 @@ class SetupClientTests(unittest.TestCase):
         self.assertIn("collab", payload["targets"][0]["mcp_snippet"]["mcpServers"])
         self.assertTrue((self.home / ".agents/skills/collab/SKILL.md").is_file())
 
+    def test_auto_detect_installed_clients_and_generic_fallback(self) -> None:
+        # 空主目录 -> 回退 generic
+        r_empty = setup_client.run_setup(self.root, clients=["auto"], home=self.home, apply=True)
+        self.assertEqual([t["client"] for t in r_empty["targets"]], ["generic"])
+        self.assertTrue((self.home / ".agents/skills/collab/SKILL.md").is_file())
+
+        # 存在 .gemini/config 与 .codex -> 仅识别这两个，不擅自创建 .cursor 或 .claude
+        (self.home / ".gemini/config").mkdir(parents=True, exist_ok=True)
+        (self.home / ".codex").mkdir(parents=True, exist_ok=True)
+        r_det = setup_client.run_setup(self.root, clients=["auto"], home=self.home, apply=True)
+        self.assertEqual([t["client"] for t in r_det["targets"]], ["antigravity", "codex"])
+        self.assertEqual([t["agent"] for t in r_det["targets"]], ["agy", "codex"])
+        self.assertFalse((self.home / ".cursor").exists())
+        self.assertFalse((self.home / ".claude").exists())
+
+    def test_custom_client_json_and_toml_install_and_remove(self) -> None:
+        custom_skill = self.home / ".my-agent/skills/collab/SKILL.md"
+        custom_mcp_json = self.home / ".my-agent/mcp.json"
+        r1 = setup_client.run_setup(
+            self.root,
+            clients=["custom"],
+            agent="my-agent",
+            home=self.home,
+            skill_path=custom_skill,
+            mcp_config=custom_mcp_json,
+            mcp_format="json",
+            apply=True,
+        )
+        self.assertEqual(r1["targets"][0]["agent"], "my-agent")
+        self.assertTrue(custom_skill.is_file())
+        cfg_json = json.loads(custom_mcp_json.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_json["mcpServers"]["collab"]["args"][-1], "my-agent")
+
+        # TOML 自定义路径也可用且可无损卸载
+        custom_toml = self.home / ".my-toml-agent/config.toml"
+        setup_client.run_setup(
+            self.root,
+            clients=["custom"],
+            agent="toml-bot",
+            mode="mcp",
+            home=self.home,
+            mcp_config=custom_toml,
+            mcp_format="toml",
+            apply=True,
+        )
+        self.assertIn("[mcp_servers.collab]", custom_toml.read_text(encoding="utf-8"))
+        setup_client.run_setup(
+            self.root,
+            clients=["custom"],
+            home=self.home,
+            skill_path=custom_skill,
+            mcp_config=custom_mcp_json,
+            mcp_format="json",
+            apply=True,
+            remove=True,
+        )
+        self.assertFalse(custom_skill.exists())
+        self.assertNotIn("collab", json.loads(custom_mcp_json.read_text(encoding="utf-8"))["mcpServers"])
+
+        # 非 custom 客户端拒绝 --skill-path / --mcp-config
+        with self.assertRaises(ValueError):
+            setup_client.run_setup(self.root, clients=["codex"], home=self.home, skill_path=custom_skill)
+
 
 if __name__ == "__main__":
     unittest.main()
