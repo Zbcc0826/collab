@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import math
 import os
 import re
+import shlex
 import shutil
+import stat
 import sys
-import tempfile
+import uuid
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from datetime import date, time
 from pathlib import Path
 from typing import Any
 
 SERVER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 MODES = ("both", "skill", "mcp")
-_TOML_HEADER_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+_SKILL_MARKER = "<!-- collab setup: managed skill -->"
 
 CLIENT_SPECS: dict[str, dict[str, Any]] = {
     "antigravity": {
@@ -75,14 +82,17 @@ _MCP_FORMATS = ("json", "toml")
 
 def detect_installed_clients(home_dir: Path) -> list[str]:
     """按常见全局目录自动识别本机已安装的 Agent 客户端；未命中时回退 generic。"""
+    files = _SetupFiles(home_dir.resolve())
     detected: list[str] = []
-    if (home_dir / ".gemini" / "config").exists():
-        detected.append("antigravity")
-    if (home_dir / ".codex").exists():
-        detected.append("codex")
-    if (home_dir / ".cursor").exists():
-        detected.append("cursor")
-    if (home_dir / ".claude").exists() or (home_dir / ".claude.json").exists():
+    for client, directory in (
+        ("antigravity", ".gemini/config"), ("codex", ".codex"), ("cursor", ".cursor"), ("claude", ".claude"),
+    ):
+        try:
+            with files.directory(files.home / directory):
+                detected.append(client)
+        except FileNotFoundError:
+            continue
+    if "claude" not in detected and files.read(files.home / ".claude.json", contents=False).info is not None:
         detected.append("claude")
     return detected or ["generic"]
 
@@ -136,24 +146,43 @@ def validate_agent_id(agent: str | None) -> str | None:
 def resolve_mcp_command(root: Path, *, cli_path: str | None = None) -> tuple[str, list[str], str]:
     """解析用于启动 stdio MCP 的命令与基础参数，返回 (command, base_args, display_cli)。"""
     if cli_path is not None:
-        cleaned = cli_path.strip()
-        if not cleaned or "\x00" in cleaned or any(ch in cleaned for ch in "\r\n"):
+        if not cli_path.strip() or any(ch in cli_path for ch in "\x00\r\n"):
             raise ValueError("cli_path 不能为空或包含换行/空字节")
-        return cleaned, [], cleaned
+        path = Path(cli_path).expanduser()
+        if "/" not in cli_path and not path.exists():
+            path = Path(shutil.which(cli_path) or path)
+        command = str(_resolve_setup_path(path))
+        return command, [], shlex.quote(command)
 
     local_bin = (root / "bin" / "collab").resolve()
     if local_bin.is_file() and os.access(local_bin, os.X_OK):
-        return str(local_bin), [], str(local_bin)
+        return str(local_bin), [], shlex.quote(str(local_bin))
 
     pkg_bin = (Path(__file__).resolve().parents[1] / "bin" / "collab").resolve()
     if pkg_bin.is_file() and os.access(pkg_bin, os.X_OK):
-        return str(pkg_bin), [], str(pkg_bin)
+        return str(pkg_bin), [], shlex.quote(str(pkg_bin))
 
     which_bin = shutil.which("collab")
     if which_bin:
-        return which_bin, [], which_bin
+        command = str(_resolve_setup_path(Path(which_bin)))
+        return command, [], shlex.quote(command)
 
-    return sys.executable, ["-m", "collab"], f"{sys.executable} -m collab"
+    return sys.executable, ["-m", "collab"], shlex.join([sys.executable, "-m", "collab"])
+
+
+def _resolve_setup_path(path: Path) -> Path:
+    try:
+        resolved = path.expanduser().resolve()
+    except RuntimeError as exc:
+        raise ValueError(f"无法解析路径：{path}") from exc
+    if any(ch in str(resolved) for ch in "\x00\r\n"):
+        raise ValueError(f"路径不能包含换行或空字节：{path!r}")
+    return resolved
+
+
+def _inline_code(text: str) -> str:
+    fence = "`" * (1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
+    return f"{fence} {text} {fence}" if len(fence) > 1 else f"{fence}{text}{fence}"
 
 
 def render_skill_md(
@@ -177,6 +206,12 @@ def render_skill_md(
         else ""
     )
     agent_flag = agent or "<your_agent_id>"
+    workspace_cli = f"COLLAB_ROOT={shlex.quote(str(root))} {display_cli}"
+    dispatch_cli = (
+        f"{workspace_cli} post call --from {agent_flag} --to <peer> --cli <runner> "
+        "--subject '<title>' --body-file <file>"
+    )
+    api_cli = f"{workspace_cli} api chat <alias> '<prompt>'"
     return (
         "---\n"
         "name: collab\n"
@@ -185,21 +220,23 @@ def render_skill_md(
         "(codex, cursor-cli, agy, gemini), checking collab inbox/context, reviewing agent "
         "outputs, or querying external helper API models registered in collab.\n"
         "---\n\n"
+        f"{_SKILL_MARKER}\n\n"
         "# Collab Local Multi-Agent Mailbox\n\n"
-        f"- **Workspace Root (`COLLAB_ROOT`)**: `{root.resolve()}`\n"
+        f"- **Workspace Root (`COLLAB_ROOT`)**: {_inline_code(str(root))}\n"
         f"{identity_line}\n"
-        f"- **CLI Entrypoint**: `{display_cli}`\n"
+        f"- **CLI Entrypoint**: {_inline_code(display_cli)}\n"
         f"{mcp_note}\n"
         "## Quick Workflow\n\n"
-        f"1. **Inspect peers & context**: run `{display_cli} guide` or "
-        f"`{display_cli} context --project default --agent {agent_flag}` "
+        f"1. **Inspect peers & context**: run {_inline_code(workspace_cli + ' guide')} or "
+        f"{_inline_code(workspace_cli + ' context --project default --agent ' + agent_flag)} "
         "(or call `collab_guide` / `collab_context` via MCP).\n"
         "2. **Dispatch peer work**: call `collab_post_call` -> `collab_run` "
-        f"(CLI: `{display_cli} post call --from {agent_flag} --to <peer> --cli <runner> "
-        "--subject '<title>' --body-file <file>` then `run <id>`).\n"
+        f"(CLI: {_inline_code(dispatch_cli)} "
+        f"then {_inline_code(workspace_cli + ' run <id>')}).\n"
         "3. **Review or reply**: call `collab_post_review` / `collab_post_reply` referencing the target ID.\n"
         "4. **External helper API**: use `collab_api_chat` or "
-        f"`{display_cli} api chat <alias> '<prompt>'` for read-only helper model queries.\n\n"
+        f"{_inline_code(api_cli)} "
+        "for read-only helper model queries.\n\n"
         "## Guardrails\n\n"
         "- Never inspect, echo, or commit external API private credential files.\n"
         "- Keep `--sandbox read-only` / `--mode plan` unless workspace writes are explicitly requested.\n"
@@ -207,224 +244,657 @@ def render_skill_md(
     )
 
 
-def upsert_json_mcp_server(existing_text: str | None, server_name: str, entry: dict[str, Any]) -> tuple[str, bool]:
-    if existing_text is None or not existing_text.strip():
-        data: dict[str, Any] = {}
-    else:
-        try:
-            loaded = json.loads(existing_text)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"现有 JSON 配置损坏，拒绝覆盖：{exc}") from None
-        if not isinstance(loaded, dict):
-            raise ValueError("现有 JSON 配置根节点必须是对象")
-        data = loaded
+def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("JSON 对象包含重复键")
+        result[key] = value
+    return result
 
-    servers = data.get("mcpServers")
-    if servers is None:
-        servers_dict: dict[str, Any] = {}
-        data["mcpServers"] = servers_dict
-    elif not isinstance(servers, dict):
+
+def _json_constant(value: str) -> None:
+    raise ValueError(f"非法 JSON 常量：{value}")
+
+
+def _json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON 数值超出范围")
+    return number
+
+
+def _load_json_config(existing_text: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        data = json.loads(
+            existing_text,
+            object_pairs_hook=_json_object,
+            parse_constant=_json_constant,
+            parse_float=_json_float,
+        ) if existing_text and existing_text.strip() else {}
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"现有 JSON 配置损坏，拒绝修改：{exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError("现有 JSON 配置根节点必须是对象")
+    servers = data.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
         raise ValueError("现有 JSON 配置中的 mcpServers 必须是对象")
-    else:
-        servers_dict = dict(servers)
-        data["mcpServers"] = servers_dict
+    return data, servers
 
-    if servers_dict.get(server_name) == entry and existing_text is not None:
+
+def upsert_json_mcp_server(existing_text: str | None, server_name: str, entry: dict[str, Any]) -> tuple[str, bool]:
+    data, servers = _load_json_config(existing_text)
+    old = servers.get(server_name, {})
+    if not isinstance(old, dict):
+        raise ValueError("现有 JSON MCP 服务必须是对象")
+    updated = {**old, "command": entry["command"], "args": entry["args"]}
+    if updated == old and existing_text is not None:
         return existing_text, False
-
-    servers_dict[server_name] = entry
-    new_text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    changed = existing_text is None or new_text != existing_text
-    return new_text, changed
+    servers[server_name] = updated
+    return json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", True
 
 
 def remove_json_mcp_server(existing_text: str | None, server_name: str) -> tuple[str | None, bool]:
-    if existing_text is None or not existing_text.strip():
+    data, servers = _load_json_config(existing_text)
+    if server_name not in servers:
         return existing_text, False
-    try:
-        loaded = json.loads(existing_text)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"现有 JSON 配置损坏，无法安全移除：{exc}") from None
-    if not isinstance(loaded, dict):
-        raise ValueError("现有 JSON 配置根节点必须是对象")
-    servers = loaded.get("mcpServers")
-    if not isinstance(servers, dict) or server_name not in servers:
-        return existing_text, False
-    updated_servers = dict(servers)
-    updated_servers.pop(server_name, None)
-    loaded["mcpServers"] = updated_servers
-    return json.dumps(loaded, ensure_ascii=False, indent=2) + "\n", True
+    del servers[server_name]
+    return json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", True
 
 
-def _split_toml_table_path(inner: str) -> list[str]:
-    parts: list[str] = []
-    buf: list[str] = []
-    quote: str | None = None
-    escape = False
-    for ch in inner:
-        if escape:
-            buf.append(ch)
-            escape = False
-            continue
-        if quote == '"' and ch == "\\":
-            buf.append(ch)
-            escape = True
-            continue
-        if quote is not None:
-            if ch == quote:
-                quote = None
+_TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+_TOML_SPACE = re.compile(r"[ \t]*")
+_TOML_LINE = re.compile(r"[^\r\n]*")
+_TOML_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+_TOML_ESCAPES = {'"': '"', "\\": "\\", "b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r"}
+_TOML_SCALAR = re.compile(r"[^,\]}\r\n#]*")
+_TOML_NUMBER = re.compile(
+    r"[+-]?(?:inf|nan|(?:0|[1-9](?:_?[0-9])*)(?:\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?)"
+    r"|0(?:x[0-9a-fA-F](?:_?[0-9a-fA-F])*|o[0-7](?:_?[0-7])*|b[01](?:_?[01])*)"
+)
+_TOML_DATE = r"(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})"
+_TOML_TIME = r"(?P<time>[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]+)?"
+_TOML_DATETIME = re.compile(
+    rf"(?:{_TOML_DATE}(?:[Tt ]{_TOML_TIME}(?:[Zz]|[+-](?P<offset>[0-9]{{2}}:[0-9]{{2}}))?)?)"
+    rf"|{_TOML_TIME.replace('?P<time>', '?P<local_time>')}"
+)
+
+
+@dataclass
+class _TomlAssignment:
+    key: tuple[str, ...]
+    start: int
+    value_start: int
+    value_end: int
+    value: Any
+
+
+@dataclass
+class _TomlTable:
+    entries: dict[str, Any] = field(default_factory=dict)
+    header_end: int | None = None
+    dotted_anchor: tuple[int, tuple[str, ...]] | None = None
+
+
+@dataclass
+class _TomlInline:
+    table: _TomlTable
+    start: int
+    pairs: list[_TomlAssignment]
+
+
+class _TomlScanner:
+    """TOML 1.0 的语句扫描器，所有位置都是未转换换行的源字符串索引。"""
+
+    def __init__(self, text: str):
+        self.text = text
+        self.pos = 0
+        self.root = _TomlTable()
+        self.statements: list[tuple[tuple[str, ...], int, int]] = []
+        self._scan()
+
+    def _invalid(self) -> ValueError:
+        line = self.text.count("\n", 0, self.pos) + 1
+        return ValueError(f"现有 TOML 配置损坏或定义冲突（第 {line} 行）")
+
+    def _take(self, token: str) -> bool:
+        if self.text.startswith(token, self.pos):
+            self.pos += len(token)
+            return True
+        return False
+
+    def _expect(self, token: str) -> None:
+        if not self._take(token):
+            raise self._invalid()
+
+    def _space(self) -> None:
+        self.pos = _TOML_SPACE.match(self.text, self.pos).end()
+
+    def _line_tail(self) -> None:
+        self._space()
+        if self._take("#"):
+            comment = _TOML_LINE.match(self.text, self.pos)
+            if _TOML_CONTROL.search(comment[0]):
+                raise self._invalid()
+            self.pos = comment.end()
+
+    def _newline(self) -> bool:
+        return self._take("\r\n") or self._take("\n")
+
+    def _string(self, *, multiline: bool) -> str:
+        quote = self.text[self.pos]
+        self.pos += 1
+        multi = multiline and self._take(quote * 2)
+        if multi:
+            self._newline()
+        parts: list[str] = []
+        while self.pos < len(self.text):
+            if self._take(quote * (3 if multi else 1)):
+                if multi:
+                    for _ in range(2):
+                        if self._take(quote):
+                            parts.append(quote)
+                return "".join(parts)
+            if multi and self._newline():
+                parts.append("\n")
+                continue
+            char = self.text[self.pos]
+            self.pos += 1
+            if quote == '"' and char == "\\":
+                if multi and self.text[self.pos:self.pos + 1] in (" ", "\t", "\r", "\n"):
+                    self._space()
+                    if not self._newline():
+                        raise self._invalid()
+                    self._space()
+                    while self._newline():
+                        self._space()
+                    continue
+                escape = self.text[self.pos:self.pos + 1]
+                self.pos += 1
+                if escape in _TOML_ESCAPES:
+                    char = _TOML_ESCAPES[escape]
+                elif escape in ("u", "U"):
+                    size = 4 if escape == "u" else 8
+                    digits = self.text[self.pos:self.pos + size]
+                    if len(digits) != size or not re.fullmatch(r"[0-9a-fA-F]+", digits):
+                        raise self._invalid()
+                    codepoint = int(digits, 16)
+                    if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+                        raise self._invalid()
+                    char = chr(codepoint)
+                    self.pos += size
+                else:
+                    raise self._invalid()
+            elif _TOML_CONTROL.fullmatch(char):
+                raise self._invalid()
+            parts.append(char)
+        raise self._invalid()
+
+    def _key(self) -> tuple[str, ...]:
+        parts: list[str] = []
+        while True:
+            self._space()
+            if self.text[self.pos:self.pos + 1] in ('"', "'"):
+                parts.append(self._string(multiline=False))
             else:
-                buf.append(ch)
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-            continue
-        if ch == ".":
-            parts.append("".join(buf).strip())
-            buf = []
-            continue
-        buf.append(ch)
-    parts.append("".join(buf).strip())
-    return [p for p in parts if p]
+                match = _TOML_BARE_KEY.match(self.text, self.pos)
+                if not match:
+                    raise self._invalid()
+                parts.append(match[0])
+                self.pos = match.end()
+            self._space()
+            if not self._take("."):
+                return tuple(parts)
+
+    def _array_gap(self) -> None:
+        self._line_tail()
+        while self._newline():
+            self._line_tail()
+
+    def _value(self) -> Any:
+        if self.text[self.pos:self.pos + 1] in ('"', "'"):
+            return self._string(multiline=True)
+        if self._take("["):
+            values = []
+            self._array_gap()
+            while not self._take("]"):
+                values.append(self._value())
+                self._array_gap()
+                if self._take("]"):
+                    break
+                self._expect(",")
+                self._array_gap()
+            return values
+        if self._take("{"):
+            inline = _TomlInline(_TomlTable(), self.pos, [])
+            self._space()
+            if not self._take("}"):
+                while True:
+                    pair = self._assignment(self.pos)
+                    self._assign(inline.table, pair, pair.value_end)
+                    inline.pairs.append(pair)
+                    self._space()
+                    if self._take("}"):
+                        break
+                    self._expect(",")
+            return inline
+
+        # A space can separate the date and time in a local or offset datetime.
+        end = _TOML_SCALAR.match(self.text, self.pos).end()
+        token = self.text[self.pos:end].rstrip(" \t")
+        self.pos += len(token)
+        if token in ("true", "false") or _TOML_NUMBER.fullmatch(token):
+            return None  # Managed values are strings or arrays of strings.
+        match = _TOML_DATETIME.fullmatch(token)
+        if match:
+            try:
+                if match["date"]:
+                    date.fromisoformat(match["date"])
+                for fmt in ("time", "local_time", "offset"):
+                    if match[fmt]:
+                        time.fromisoformat(match[fmt])
+            except ValueError:
+                raise self._invalid() from None
+            return None
+        raise self._invalid()
+
+    def _assignment(self, start: int) -> _TomlAssignment:
+        key = self._key()
+        self._expect("=")
+        self._space()
+        value_start = self.pos
+        value = self._value()
+        return _TomlAssignment(key, start, value_start, self.pos, value)
+
+    def _assign(self, table: _TomlTable, pair: _TomlAssignment, end: int) -> None:
+        for index, part in enumerate(pair.key[:-1], 1):
+            item = table.entries.setdefault(part, _TomlTable())
+            if not isinstance(item, _TomlTable) or item.header_end is not None:
+                raise self._invalid()
+            if item.dotted_anchor is None:
+                item.dotted_anchor = (end, pair.key[:index])
+            table = item
+        leaf = pair.key[-1]
+        if leaf in table.entries:
+            raise self._invalid()
+        table.entries[leaf] = pair
+
+    def _header(self, key: tuple[str, ...], array: bool) -> _TomlTable:
+        table = self.root
+        for part in key[:-1]:
+            item = table.entries.setdefault(part, _TomlTable())
+            if isinstance(item, list):
+                item = item[-1]
+            if not isinstance(item, _TomlTable):
+                raise self._invalid()
+            table = item
+        leaf = key[-1]
+        if array:
+            tables = table.entries.setdefault(leaf, [])
+            if not isinstance(tables, list):
+                raise self._invalid()
+            item = _TomlTable()
+            tables.append(item)
+        else:
+            item = table.entries.setdefault(leaf, _TomlTable())
+            if not isinstance(item, _TomlTable) or item.header_end is not None or item.dotted_anchor is not None:
+                raise self._invalid()
+        item.header_end = self.pos
+        return item
+
+    def _end_line(self) -> None:
+        self._line_tail()
+        if self.pos != len(self.text) and not self._newline():
+            raise self._invalid()
+
+    def _scan(self) -> None:
+        table = self.root
+        path: tuple[str, ...] = ()
+        while self.pos < len(self.text):
+            start = self.pos
+            self._line_tail()
+            if self._newline() or self.pos == len(self.text):
+                continue
+            if self._take("["):
+                array = self._take("[")
+                path = self._key()
+                self._expect("]]" if array else "]")
+                self._end_line()
+                table = self._header(path, array)
+                key = path
+            else:
+                pair = self._assignment(start)
+                self._end_line()
+                self._assign(table, pair, self.pos)
+                key = path + pair.key
+            self.statements.append((key, start, self.pos))
 
 
-def _is_target_toml_section(header_inner: str, server_name: str) -> bool:
-    parts = _split_toml_table_path(header_inner)
-    return len(parts) >= 2 and parts[0] == "mcp_servers" and parts[1] == server_name
+def _toml_value(value: str | list[str]) -> str:
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
 
 
 def _render_toml_section_lines(server_name: str, entry: dict[str, Any]) -> list[str]:
-    args_rendered = ", ".join(json.dumps(item, ensure_ascii=False) for item in entry["args"])
     return [
         f"[mcp_servers.{server_name}]",
-        f"command = {json.dumps(entry['command'], ensure_ascii=False)}",
-        f"args = [{args_rendered}]",
+        f"command = {_toml_value(entry['command'])}",
+        f"args = {_toml_value(entry['args'])}",
     ]
 
 
+def _scan_toml(text: str) -> _TomlScanner:
+    try:
+        return _TomlScanner(text)
+    except RecursionError:
+        raise ValueError("现有 TOML 配置嵌套过深，拒绝修改") from None
+
+
+def _toml_table(item: Any, inline: _TomlInline | None) -> tuple[_TomlTable, _TomlInline | None]:
+    if isinstance(item, _TomlTable):
+        return item, inline
+    if isinstance(item, _TomlAssignment) and isinstance(item.value, _TomlInline):
+        return item.value.table, item.value
+    raise ValueError("现有 TOML MCP 服务配置必须使用普通表")
+
+
+def _edit_toml(text: str, edits: list[tuple[int, int, str]]) -> str:
+    parts = []
+    pos = 0
+    for start, end, replacement in sorted(edits):
+        parts.extend((text[pos:start], replacement))
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 def upsert_toml_mcp_server(existing_text: str | None, server_name: str, entry: dict[str, Any]) -> tuple[str, bool]:
-    section_lines = _render_toml_section_lines(server_name, entry)
-    if existing_text is None or not existing_text.strip():
-        return "\n".join(section_lines) + "\n", True
+    text = existing_text or ""
+    scanned = _scan_toml(text)
+    servers, inline = _toml_table(scanned.root.entries.get("mcp_servers", _TomlTable()), None)
+    server, inline = _toml_table(servers.entries.get(server_name, _TomlTable()), inline)
+    edits = []
+    missing = []
+    for key in ("command", "args"):
+        old = server.entries.get(key)
+        rendered = _toml_value(entry[key])
+        if old is None:
+            missing.append((key, rendered))
+        elif not isinstance(old, _TomlAssignment):
+            raise ValueError(f"现有 TOML MCP 服务的 {key} 与子表冲突")
+        elif old.value != entry[key]:
+            edits.append((old.value_start, old.value_end, rendered))
 
-    lines = existing_text.splitlines()
-    out: list[str] = []
-    in_target = False
-    replaced = False
+    if missing:
+        if inline is not None:
+            prefix = (server_name,) if server_name not in servers.entries else ()
+            if server.dotted_anchor is not None:
+                _, prefix = server.dotted_anchor
+            pos = inline.pairs[-1].value_end if inline.pairs else inline.start
+            values = [_toml_assignment_line(prefix, key, value) for key, value in missing]
+            edits.append((pos, pos, (", " if inline.pairs else "") + ", ".join(values)))
+        else:
+            pos = server.header_end if server.header_end is not None else len(text)
+            prefix = ()
+            lines = []
+            if server.dotted_anchor is not None:
+                pos, prefix = server.dotted_anchor
+            elif server.header_end is None:
+                lines.append(f"[mcp_servers.{server_name}]")
+            lines.extend(_toml_assignment_line(prefix, key, value) for key, value in missing)
+            nearby_lf = text.rfind("\n", 0, pos)
+            if nearby_lf < 0:
+                nearby_lf = text.find("\n", pos)
+            newline = "\r\n" if nearby_lf > 0 and text[nearby_lf - 1] == "\r" else "\n"
+            separator = newline if pos and text[pos - 1] != "\n" else ""
+            edits.append((pos, pos, separator + newline.join(lines) + newline))
+    return _edit_toml(text, edits), bool(edits)
 
-    for line in lines:
-        match = _TOML_HEADER_RE.match(line)
-        if match:
-            is_target = _is_target_toml_section(match.group(1), server_name)
-            if is_target:
-                if not replaced:
-                    out.extend(section_lines)
-                    replaced = True
-                in_target = True
-                continue
-            if in_target:
-                in_target = False
-                if out and out[-1].strip() != "":
-                    out.append("")
-        if not in_target:
-            out.append(line)
 
-    if not replaced:
-        while out and out[-1].strip() == "":
-            out.pop()
-        if out:
-            out.append("")
-        out.extend(section_lines)
+def _toml_key(key: str) -> str:
+    return key if _TOML_BARE_KEY.fullmatch(key) else _toml_value(key)
 
-    new_text = "\n".join(out).rstrip("\n") + "\n"
-    return new_text, new_text != existing_text
+
+def _toml_assignment_line(prefix: tuple[str, ...], key: str, value: str) -> str:
+    name = ".".join(_toml_key(part) for part in (*prefix, key))
+    return f"{name} = {value}"
+
+
+def _remove_toml_inline(inline: _TomlInline, server_name: str) -> list[tuple[int, int, str]]:
+    edits = []
+    group_start = None
+    previous = None
+    for pair in inline.pairs:
+        if pair.key[0] == server_name:
+            if group_start is None:
+                group_start = pair.start
+        else:
+            if group_start is not None:
+                edits.append((group_start, pair.start, ""))
+                group_start = None
+            previous = pair
+    if group_start is not None:
+        start = previous.value_end if previous else group_start
+        edits.append((start, inline.pairs[-1].value_end, ""))
+    return edits
 
 
 def remove_toml_mcp_server(existing_text: str | None, server_name: str) -> tuple[str | None, bool]:
-    if existing_text is None or not existing_text.strip():
-        return existing_text, False
-    lines = existing_text.splitlines()
-    out: list[str] = []
-    in_target = False
-    removed = False
-
-    for line in lines:
-        match = _TOML_HEADER_RE.match(line)
-        if match:
-            is_target = _is_target_toml_section(match.group(1), server_name)
-            if is_target:
-                in_target = True
-                removed = True
-                continue
-            in_target = False
-        if not in_target:
-            out.append(line)
-
-    if not removed:
-        return existing_text, False
-    while out and out[-1].strip() == "":
-        out.pop()
-    if not out:
-        return "", True
-    # 折叠因删除留下的连续双空行
-    cleaned: list[str] = []
-    for line in out:
-        if line.strip() == "" and (not cleaned or cleaned[-1].strip() == ""):
-            continue
-        cleaned.append(line)
-    return "\n".join(cleaned) + "\n", True
+    if existing_text is None:
+        return None, False
+    scanned = _scan_toml(existing_text)
+    prefix = ("mcp_servers", server_name)
+    edits = [(start, end, "") for key, start, end in scanned.statements if key[:2] == prefix]
+    servers = scanned.root.entries.get("mcp_servers")
+    if isinstance(servers, _TomlAssignment) and isinstance(servers.value, _TomlInline):
+        edits = _remove_toml_inline(servers.value, server_name)
+    return _edit_toml(existing_text, edits), bool(edits)
 
 
-def _reject_symlink(path: Path) -> None:
-    if path.is_symlink():
-        raise ValueError(f"拒绝操作符号链接目标：{path}")
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    _reject_symlink(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = handle.name
-            handle.write(content)
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+@dataclass
+class _Snapshot:
+    text: str | None = None
+    info: os.stat_result | None = None
 
 
-def _read_existing(path: Path) -> str | None:
-    _reject_symlink(path)
-    if not path.exists():
+@dataclass
+class _Change:
+    path: Path
+    original: _Snapshot
+    content: bytes | None
+
+
+def _file_version(info: os.stat_result | None) -> tuple[int, ...] | None:
+    if info is None:
         return None
-    if not path.is_file():
-        raise ValueError(f"目标路径不是常规文件：{path}")
-    return path.read_text(encoding="utf-8")
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _cleanup_empty_skill_dirs(skill_path: Path, home_dir: Path) -> None:
-    cur = skill_path.parent
-    for _ in range(2):
-        if cur == home_dir or not cur.exists():
-            break
+class _SetupFiles:
+    """Open every path component by directory fd and keep writes relative to verified parents."""
+
+    def __init__(self, home: Path):
+        self.home = home
+        self.directories: dict[Path, tuple[int, int]] = {}
+        self.created: list[Path] = []
+
+    @contextmanager
+    def directory(self, path: Path, *, create: bool = False):
+        # Walking the canonical home from the filesystem root also allows an
+        # isolation home that doesn't exist yet, without following any links.
+        current = Path(path.anchor)
+        fd = os.open(current, _DIRECTORY_FLAGS)
         try:
-            cur.rmdir()
-        except OSError:
-            break
-        cur = cur.parent
+            for name in path.parts[1:]:
+                current /= name
+                try:
+                    try:
+                        child = os.open(name, _DIRECTORY_FLAGS, dir_fd=fd)
+                    except FileNotFoundError:
+                        if current in self.directories:
+                            raise ValueError(f"父目录在配置期间发生变化：{current}") from None
+                        if not create:
+                            raise
+                        try:
+                            os.mkdir(name, dir_fd=fd)
+                        except FileExistsError:
+                            pass  # Open and verify the entry created by the other process.
+                        else:
+                            self.created.append(current)
+                        child = os.open(name, _DIRECTORY_FLAGS, dir_fd=fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError(f"拒绝操作符号链接或非目录父路径：{current}") from None
+                    raise
+                os.close(fd)
+                fd = child
+                info = os.fstat(fd)
+                identity = (info.st_dev, info.st_ino)
+                if self.directories.setdefault(current, identity) != identity:
+                    raise ValueError(f"父目录在配置期间发生变化：{current}")
+            yield fd
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _file_info(parent: int, path: Path) -> os.stat_result | None:
+        try:
+            info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"拒绝操作符号链接或非常规文件：{path}")
+        return info
+
+    def read(self, path: Path, *, contents: bool = True) -> _Snapshot:
+        try:
+            with self.directory(path.parent) as parent:
+                info = self._file_info(parent, path)
+                if info is None or not contents:
+                    return _Snapshot(info=info)
+                try:
+                    fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise ValueError(f"拒绝操作符号链接目标：{path}") from None
+                    if exc.errno == errno.ENOENT:
+                        raise ValueError(f"目标文件在配置期间发生变化：{path}") from None
+                    raise
+                with os.fdopen(fd, "rb") as handle:
+                    if _file_version(os.fstat(fd)) != _file_version(info):
+                        raise ValueError(f"目标文件在配置期间发生变化：{path}")
+                    try:
+                        content = handle.read().decode("utf-8")
+                    except UnicodeDecodeError:
+                        raise ValueError(f"目标文件必须使用 UTF-8：{path}") from None
+                    if _file_version(os.fstat(fd)) != _file_version(info):
+                        raise ValueError(f"目标文件在读取期间发生变化：{path}")
+                    return _Snapshot(content, info)
+        except FileNotFoundError:
+            return _Snapshot()
+
+    def _verify(self, parent: int, change: _Change) -> None:
+        if _file_version(self._file_info(parent, change.path)) != _file_version(change.original.info):
+            raise ValueError(f"目标文件在配置期间发生变化：{change.path}")
+
+    @staticmethod
+    def _stage(parent: int, content: bytes, mode: int, stack: ExitStack) -> str:
+        name = f".collab-setup-{uuid.uuid4().hex}.tmp"
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        stack.callback(_unlink_staged, parent, name)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fchmod(fd, mode)
+        return name
+
+    def apply(self, changes: list[_Change]) -> None:
+        staged = []
+        applied = []
+        try:
+            with ExitStack() as stack:
+                for change in changes:
+                    parent = stack.enter_context(self.directory(change.path.parent, create=change.content is not None))
+                    self._verify(parent, change)
+                    mode = change.original.info.st_mode & 0o777 if change.original.info else 0o644
+                    new = self._stage(parent, change.content, mode, stack) if change.content is not None else None
+                    old = change.original.text
+                    backup = self._stage(parent, old.encode("utf-8"), mode, stack) if old is not None else None
+                    staged.append((change, parent, new, backup))
+                try:
+                    for change, parent, new, backup in staged:
+                        with self.directory(change.path.parent):
+                            self._verify(parent, change)
+                            if new is None:
+                                os.unlink(change.path.name, dir_fd=parent)
+                            elif change.original.info is None:
+                                os.link(new, change.path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                            else:
+                                os.replace(new, change.path.name, src_dir_fd=parent, dst_dir_fd=parent)
+                            applied.append((change.path, parent, backup))
+                except (OSError, ValueError):
+                    failures = []
+                    for path, parent, backup in reversed(applied):
+                        try:
+                            if backup is None:
+                                os.unlink(path.name, dir_fd=parent)
+                            else:
+                                os.replace(backup, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+                        except OSError:
+                            failures.append(str(path))
+                    if failures:
+                        raise RuntimeError(f"配置失败且无法恢复以下目标：{', '.join(failures)}") from None
+                    raise
+        except (OSError, ValueError, RuntimeError):
+            for path in reversed(self.created):
+                self.rmdir(path)
+            raise
+
+    def rmdir(self, path: Path) -> bool:
+        try:
+            with self.directory(path), self.directory(path.parent) as parent:
+                os.rmdir(path.name, dir_fd=parent)
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def cleanup_skill(self, path: Path) -> None:
+        parent = path.parent
+        for _ in range(2):
+            if parent == self.home or not self.rmdir(parent):
+                break
+            parent = parent.parent
+
+
+def _unlink_staged(parent: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=parent)
+    except FileNotFoundError:
+        pass
+
+
+def _custom_target(raw: Path | None, input_home: Path, home: Path) -> Path | None:
+    if raw is None:
+        return None
+    raw = Path(raw)
+    if raw.parts[:1] == ("~",):
+        relative = Path(*raw.parts[1:])
+    else:
+        expanded = raw.expanduser()
+        if expanded.is_absolute():
+            for base in (input_home, home):
+                if expanded.is_relative_to(base):
+                    relative = expanded.relative_to(base)
+                    break
+            else:
+                raise ValueError(f"自定义目标路径必须在主目录 {home} 下：{raw}")
+        else:
+            relative = expanded
+    if not relative.parts or ".." in relative.parts:
+        raise ValueError(f"自定义目标必须是主目录 {home} 内的文件，路径不能包含 ..：{raw}")
+    return home / relative
 
 
 def run_setup(
@@ -443,8 +913,18 @@ def run_setup(
     remove: bool = False,
 ) -> dict[str, Any]:
     """规划或应用各客户端的全局 Skill 与本地 stdio MCP 接入配置。默认仅预览（apply=False）。"""
-    resolved_root = Path(root).expanduser().resolve()
-    home_dir = Path(home).expanduser().resolve() if home is not None else Path.home().resolve()
+    resolved_root = _resolve_setup_path(Path(root))
+    try:
+        info = resolved_root.stat()
+    except FileNotFoundError:
+        pass  # Planning is also supported before the workspace exists.
+    except NotADirectoryError:
+        raise ValueError(f"协作目录的父路径必须是目录：{resolved_root}") from None
+    else:
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"协作目录必须是目录：{resolved_root}")
+    input_home = Path.cwd() / (Path(home).expanduser() if home is not None else Path.home())
+    home_dir = _resolve_setup_path(input_home)
     if mcp_format not in _MCP_FORMATS:
         raise ValueError(f"mcp_format 只能是 {', '.join(_MCP_FORMATS)}")
     targets_list = normalize_clients(clients, home_dir=home_dir)
@@ -461,14 +941,8 @@ def run_setup(
     want_skill = mode in ("both", "skill")
     want_mcp = mode in ("both", "mcp")
 
-    def _custom_target(raw: Path | None) -> Path | None:
-        if raw is None:
-            return None
-        expanded = Path(raw).expanduser()
-        return expanded if expanded.is_absolute() else home_dir / expanded
-
-    custom_skill_target = _custom_target(skill_path)
-    custom_mcp_target = _custom_target(mcp_config)
+    custom_skill_target = _custom_target(skill_path, input_home, home_dir)
+    custom_mcp_target = _custom_target(mcp_config, input_home, home_dir)
     if "custom" in targets_list:
         if custom_skill_target is None and custom_mcp_target is None:
             raise ValueError("--client custom 至少需要指定 --skill-path 或 --mcp-config 之一")
@@ -476,6 +950,24 @@ def run_setup(
             raise ValueError("--client custom 在 --mode skill 下必须提供 --skill-path")
         if mode == "mcp" and custom_mcp_target is None:
             raise ValueError("--client custom 在 --mode mcp 下必须提供 --mcp-config")
+
+    files = _SetupFiles(home_dir)
+    for target, active in ((custom_skill_target, want_skill), (custom_mcp_target, want_mcp)):
+        if target is not None and not active:
+            files.read(target, contents=False)
+
+    changes: list[_Change] = []
+    removed_skills: list[Path] = []
+    planned: set[Path] = set()
+
+    def inspect(path: Path) -> _Snapshot:
+        if any(path == other or path in other.parents or other in path.parents for other in planned):
+            raise ValueError(f"配置目标路径重叠：{path}")
+        planned.add(path)
+        return files.read(path)
+
+    def plan(path: Path, original: _Snapshot, content: str | None) -> None:
+        changes.append(_Change(path, original, content.encode("utf-8") if content is not None else None))
 
     target_reports: list[dict[str, Any]] = []
     for client_id in targets_list:
@@ -507,16 +999,16 @@ def run_setup(
         actions: list[dict[str, Any]] = []
 
         if want_skill and skill_target_path is not None:
-            existing_skill = _read_existing(skill_target_path)
+            original = inspect(skill_target_path)
             if remove:
-                if existing_skill is None:
-                    actions.append({"kind": "skill", "path": str(skill_target_path), "status": "not_found"})
-                elif apply:
-                    skill_target_path.unlink()
-                    _cleanup_empty_skill_dirs(skill_target_path, home_dir)
-                    actions.append({"kind": "skill", "path": str(skill_target_path), "status": "removed"})
+                if original.text is None:
+                    status = "not_found"
                 else:
-                    actions.append({"kind": "skill", "path": str(skill_target_path), "status": "would_remove"})
+                    if _SKILL_MARKER not in original.text.splitlines():
+                        raise ValueError(f"Skill 缺少受管归属标记，拒绝删除：{skill_target_path}")
+                    plan(skill_target_path, original, None)
+                    removed_skills.append(skill_target_path)
+                    status = "removed" if apply else "would_remove"
             else:
                 new_skill = render_skill_md(
                     resolved_root,
@@ -525,15 +1017,12 @@ def run_setup(
                     server_name=srv_name,
                     include_mcp=want_mcp,
                 )
-                changed = existing_skill != new_skill
-                if not changed:
+                if original.text == new_skill:
                     status = "unchanged"
-                elif apply:
-                    _atomic_write_text(skill_target_path, new_skill)
-                    status = "written"
                 else:
-                    status = "would_write"
-                actions.append({"kind": "skill", "path": str(skill_target_path), "status": status})
+                    plan(skill_target_path, original, new_skill)
+                    status = "written" if apply else "would_write"
+            actions.append({"kind": "skill", "path": str(skill_target_path), "status": status})
 
         if want_mcp:
             if mcp_target_path is None:
@@ -546,35 +1035,26 @@ def run_setup(
                     }
                 )
             else:
-                existing_cfg = _read_existing(mcp_target_path)
+                original = inspect(mcp_target_path)
                 fmt = spec["mcp_format"]
                 if remove:
-                    if fmt == "toml":
-                        new_cfg, changed = remove_toml_mcp_server(existing_cfg, srv_name)
-                    else:
-                        new_cfg, changed = remove_json_mcp_server(existing_cfg, srv_name)
+                    editor = remove_toml_mcp_server if fmt == "toml" else remove_json_mcp_server
+                    new_cfg, changed = editor(original.text, srv_name)
                     if not changed:
                         status = "not_found"
-                    elif apply:
+                    else:
                         assert new_cfg is not None
-                        _atomic_write_text(mcp_target_path, new_cfg)
-                        status = "removed"
-                    else:
-                        status = "would_remove"
-                    actions.append({"kind": "mcp", "path": str(mcp_target_path), "status": status, "format": fmt})
+                        plan(mcp_target_path, original, new_cfg)
+                        status = "removed" if apply else "would_remove"
                 else:
-                    if fmt == "toml":
-                        new_cfg, changed = upsert_toml_mcp_server(existing_cfg, srv_name, mcp_entry)
-                    else:
-                        new_cfg, changed = upsert_json_mcp_server(existing_cfg, srv_name, mcp_entry)
+                    editor = upsert_toml_mcp_server if fmt == "toml" else upsert_json_mcp_server
+                    new_cfg, changed = editor(original.text, srv_name, mcp_entry)
                     if not changed:
                         status = "unchanged"
-                    elif apply:
-                        _atomic_write_text(mcp_target_path, new_cfg)
-                        status = "written"
                     else:
-                        status = "would_write"
-                    actions.append({"kind": "mcp", "path": str(mcp_target_path), "status": status, "format": fmt})
+                        plan(mcp_target_path, original, new_cfg)
+                        status = "written" if apply else "would_write"
+                actions.append({"kind": "mcp", "path": str(mcp_target_path), "status": status, "format": fmt})
 
         target_reports.append(
             {
@@ -585,6 +1065,11 @@ def run_setup(
                 "reload_hint": spec["reload_hint"],
             }
         )
+
+    if apply:
+        files.apply(changes)
+        for path in removed_skills:
+            files.cleanup_skill(path)
 
     return {
         "applied": bool(apply),

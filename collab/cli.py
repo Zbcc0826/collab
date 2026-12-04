@@ -382,8 +382,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
 def cmd_setup(args: argparse.Namespace) -> int:
     """预览或安装客户端全局 Skill 与本地 stdio MCP 接入配置。"""
-    root = Path(args.root).expanduser().resolve() if args.root else _root()
-    home = Path(args.home).expanduser().resolve() if args.home else None
+    root = args.root if args.root is not None else _root()
     report = setup_client.run_setup(
         root,
         clients=args.client,
@@ -391,7 +390,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         mode=args.mode,
         server_name=args.server_name,
         cli_path=args.cli_path,
-        home=home,
+        home=args.home,
         skill_path=args.skill_path,
         mcp_config=args.mcp_config,
         mcp_format=args.mcp_format,
@@ -430,7 +429,7 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--project", help="项目 id，省略则写入默认项目")
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     """命令行参数。"""
     parser = argparse.ArgumentParser(
         prog="collab",
@@ -461,7 +460,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     call = post_sub.add_parser("call", help="声明调用某个 CLI")
     _add_common(call)
-    call.add_argument("--cli", required=True, choices=adapters.all_runnable_clis(_root()))
+    available_clis = adapters.all_runnable_clis(_root()) if load_custom_clis else adapters.BUILTIN_CLIS
+    call.add_argument("--cli", required=True, choices=available_clis)
     call.add_argument("--input", help="任务文件绝对路径（省略时使用 --prompt 或 --body 托管写入）")
     call.add_argument("--output", help="标准输出写入的绝对路径（省略时自动分配到项目托管目录）")
     call.add_argument("--prompt", help="内联任务内容（省略 --input 时写入项目托管附件）")
@@ -638,7 +638,8 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw[:1] == ["api"]:
         return api_channel.main(raw[2:] if raw[1:2] == ["--"] else raw[1:])
-    args = build_parser().parse_args(raw)
+    # Setup does not read the default workspace's runner registry or take its lock.
+    args = build_parser(load_custom_clis=raw[:1] != ["setup"]).parse_args(raw)
     try:
         if args.command == "agent":
             root = _root()

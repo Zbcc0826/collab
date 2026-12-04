@@ -48,14 +48,13 @@ _ID_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.
 
 
 def workspace_root() -> Path:
-    """协作目录。测试可设 COLLAB_ROOT；pip 只读安装时回退到用户可写目录。"""
+    """解析协作目录，不创建目录。可用 COLLAB_ROOT 覆盖默认位置。"""
     override = (os.environ.get("COLLAB_ROOT") or "").strip()
     if override:
         return Path(override).expanduser().resolve()
     if DEFAULT_WORKSPACE.is_dir() and os.access(DEFAULT_WORKSPACE, os.W_OK):
         return DEFAULT_WORKSPACE
     fallback = Path.home() / ".local" / "share" / "collab" / "workspace"
-    fallback.mkdir(parents=True, exist_ok=True)
     return fallback.resolve()
 
 

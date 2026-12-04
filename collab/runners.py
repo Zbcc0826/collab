@@ -33,6 +33,7 @@ AGY_MODEL = "gemini-4-hydrogen-high"
 MAX_PROMPT_CHARS = 100_000
 MAX_OUTPUT_CHARS = 2_000_000
 MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_API_JSON_DEPTH = 64
 RELAY_MAX_PROMPT_CHARS = 200_000
 RELAY_POLL_INTERVAL_SEC = 0.25
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
@@ -527,6 +528,28 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"非法 JSON 常量：{value}")
 
 
+def _check_api_json_depth(raw: bytes) -> None:
+    # Bound nesting before the version-dependent JSON decoder sees it.
+    in_string = False
+    escaped = -1
+    depth = 0
+    for token in re.finditer(rb'["\\{}\[\]]', raw):
+        char = token[0]
+        if token.start() == escaped:
+            continue
+        if char == b'"':
+            in_string = not in_string
+        elif in_string:
+            if char == b"\\":
+                escaped = token.end()
+        elif char in (b"{", b"["):
+            depth += 1
+            if depth > MAX_API_JSON_DEPTH:
+                raise ValueError("JSON 嵌套超过最大深度")
+        else:
+            depth -= 1
+
+
 def _complete_api(model: str | None, prompt: str, timeout: int, *, root: Path | None = None) -> str:
     """按独立绑定的 (key, base_url, model) 或默认 API 环境变量调用 OpenAI 兼容接口，只返回正文。"""
     ws_root = root or schema.workspace_root()
@@ -564,6 +587,7 @@ def _complete_api(model: str | None, prompt: str, timeout: int, *, root: Path | 
     if len(raw) > MAX_API_RESPONSE_BYTES:
         raise RuntimeError("API 通道响应超过最大字节限制")
     try:
+        _check_api_json_depth(raw)
         payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except (ValueError, RecursionError):
         raise RuntimeError("API 通道响应不是有效的 JSON") from None

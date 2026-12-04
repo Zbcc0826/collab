@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from collab import setup_client
+from collab import schema, setup_client
 
 
 class SetupClientTests(unittest.TestCase):
@@ -284,6 +286,236 @@ class SetupClientTests(unittest.TestCase):
         # 非 custom 客户端拒绝 --skill-path / --mcp-config
         with self.assertRaises(ValueError):
             setup_client.run_setup(self.root, clients=["codex"], home=self.home, skill_path=custom_skill)
+
+    def test_toml_edits_only_managed_values_and_preserves_crlf_bytes(self) -> None:
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        original = (
+            '# 现有配置\r\n'
+            'basic = """first line \\  \r\n'
+            '[mcp_servers.collab]\r\n'
+            'args = [false]\r\n'
+            'ends with a quote""""\r\n'
+            "literal = '''\r\n"
+            '[mcp_servers.collab]\r\n'
+            "command = 'fake'\r\n"
+            "ends with a quote''''\r\n"
+            '["foo[bar]"] # quoted header\r\n'
+            'keep = "untouched"\r\n'
+            '[mcp_servers."a[b]"]\r\n'
+            'command = "untouched"\r\n'
+            '[ "mcp_servers" . "c\\u006fllab" ] # managed table\r\n'
+            '  "comm\\u0061nd" = "old"  # command comment\r\n'
+            "args = [\r\n  'old',\r\n] # args comment\r\n"
+            'env = { PLUGIN = "custom" }\r\n'
+            'timeout = 6\r\n'
+            'disabled = true\r\n'
+            '[[mcp_servers.collab.hooks]] # nested array table\r\n'
+            "command = 'preserve hook'\r\n"
+            '[mcp_servers.collab.extra.env]\r\n'
+            'TOKEN_NAME = "preserve me"\r\n'
+            '[[other.entries]] # unrelated array table\r\n'
+            "entry = 'keep'\r\n"
+            '# final comment without newline'
+        )
+        path.write_bytes(original.encode())
+        report = setup_client.run_setup(self.root, clients=["codex"], home=self.home, mode="mcp", apply=True)
+        snippet = report["targets"][0]["mcp_snippet"]["toml"]
+        command, args = (line.split(" = ", 1)[1] for line in snippet.splitlines()[1:])
+        expected = original.replace('"old"  # command comment', f'{command}  # command comment')
+        expected = expected.replace("[\r\n  'old',\r\n] # args comment", f"{args} # args comment")
+        self.assertEqual(path.read_bytes(), expected.encode())
+        second = setup_client.run_setup(self.root, clients=["codex"], home=self.home, mode="mcp", apply=True)
+        self.assertEqual(second["targets"][0]["actions"][0]["status"], "unchanged")
+        setup_client.run_setup(self.root, clients=["codex"], home=self.home, mode="mcp", apply=True, remove=True)
+        removed = path.read_bytes()
+        start = original.index('[ "mcp_servers"')
+        end = original.index('[[other.entries]]')
+        self.assertEqual(removed, (original[:start] + original[end:]).encode())
+
+    def test_toml_inserts_missing_fields_without_rewriting_user_config(self) -> None:
+        entry = {"command": "/a b/collab", "args": ["--root", "/root path"]}
+        cases = (
+            (
+                '[mcp_servers.collab.env]\nKEY = "value"\n',
+                '[mcp_servers.collab]\ncommand = "/a b/collab"\nargs = ["--root", "/root path"]\n',
+            ),
+            (
+                'mcp_servers.collab.env.KEY = "value"\n',
+                'mcp_servers.collab.command = "/a b/collab"\nmcp_servers.collab.args = ["--root", "/root path"]\n',
+            ),
+            (
+                '[mcp_servers.collab] # eof',
+                '\ncommand = "/a b/collab"\nargs = ["--root", "/root path"]\n',
+            ),
+        )
+        for before, added in cases:
+            with self.subTest(before=before):
+                self.assertEqual(setup_client.upsert_toml_mcp_server(before, "collab", entry), (before + added, True))
+        inline = 'mcp_servers = { other = {}, collab = { env = { X = "y" }, command = "old" } }\n'
+        updated, _ = setup_client.upsert_toml_mcp_server(inline, "collab", entry)
+        self.assertEqual(updated, inline.replace('"old"', '"/a b/collab", args = ["--root", "/root path"]'))
+        self.assertEqual(
+            setup_client.remove_toml_mcp_server(updated, "collab"),
+            ('mcp_servers = { other = {} }\n', True),
+        )
+
+    def test_json_updates_only_managed_fields_and_rejects_ambiguous_config(self) -> None:
+        old = {"command": "old", "args": [], "env": {"X": "y"}, "timeout": 7, "disabled": True}
+        entry = {"command": "new", "args": ["new"]}
+        updated, changed = setup_client.upsert_json_mcp_server(json.dumps({"mcpServers": {"collab": old}}), "collab", entry)
+        self.assertTrue(changed)
+        self.assertEqual(json.loads(updated)["mcpServers"]["collab"], {**old, **entry})
+        self.assertEqual(setup_client.upsert_json_mcp_server(updated, "collab", entry), (updated, False))
+        invalid = (
+            '{"mcpServers": null}', '{"mcpServers": []}', '{"x": 1, "x": 2}',
+            '{"mcpServers": {"collab": {"env": {"X": 1, "X": 2}}}}',
+            '{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}', '{"x": 1e400}',
+        )
+        for config in invalid:
+            with self.subTest(config=config):
+                with self.assertRaises(ValueError):
+                    setup_client.upsert_json_mcp_server(config, "collab", entry)
+                with self.assertRaises(ValueError):
+                    setup_client.remove_json_mcp_server(config, "collab")
+        with self.assertRaises(ValueError):
+            setup_client.upsert_json_mcp_server('{"mcpServers": {"collab": null}}', "collab", entry)
+
+    def test_owned_skill_required_for_removal_and_preflight_preserves_other_client(self) -> None:
+        setup_client.run_setup(self.root, clients=["agy", "cursor"], home=self.home, apply=True)
+        handwritten = self.home / ".cursor/skills/collab/SKILL.md"
+        handwritten.write_text("# My own Skill\n", encoding="utf-8")
+        before = {p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
+        for apply in (False, True):
+            with self.subTest(apply=apply), self.assertRaisesRegex(ValueError, "归属标记"):
+                setup_client.run_setup(self.root, clients=["agy", "cursor"], home=self.home, apply=apply, remove=True)
+            self.assertEqual({p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()}, before)
+
+    def test_invalid_last_client_leaves_earlier_clients_and_directories_untouched(self) -> None:
+        broken = self.home / ".codex/config.toml"
+        broken.parent.mkdir()
+        for config in ('[x]\nvalue = """unterminated', '[x]\nvalue = [1,', '[x]\nvalue=1\nvalue=2\n'):
+            with self.subTest(config=config):
+                broken.write_text(config, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "TOML"):
+                    setup_client.run_setup(self.root, clients=["agy", "codex"], home=self.home, apply=True)
+                self.assertEqual(set(self.home.rglob("*")), {broken.parent, broken})
+                self.assertEqual(broken.read_text(encoding="utf-8"), config)
+
+    def test_custom_targets_stay_under_home_and_reject_any_symlink(self) -> None:
+        outside = self.base / "other"
+        outside.mkdir()
+        inside = self.home / "inside"
+        inside.mkdir()
+        (self.home / "out-link").symlink_to(outside, target_is_directory=True)
+        (inside / "in-link").symlink_to(inside, target_is_directory=True)
+        (inside / "file-link").symlink_to(outside / "not-yet-created")
+        cases = (
+            outside / "mcp.json", Path("../other/mcp.json"), Path("out-link/sub/mcp.json"),
+            Path("inside/in-link/mcp.json"), Path("inside/file-link"), self.home,
+        )
+        for target in cases:
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                setup_client.run_setup(self.root, clients=["custom"], mode="mcp", home=self.home, mcp_config=target)
+        with self.assertRaises(ValueError):
+            setup_client.run_setup(
+                self.root, clients=["custom"], mode="skill", home=self.home, apply=True,
+                skill_path=Path("inside/SKILL.md"), mcp_config=outside / "mcp.json",
+            )
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((inside / "SKILL.md").exists())
+
+    def test_parent_swapped_after_preflight_cannot_redirect_write(self) -> None:
+        cursor = self.home / ".cursor"
+        cursor.mkdir()
+        cfg = cursor / "mcp.json"
+        cfg.write_bytes(b'{"mcpServers":{}}')
+        outside = self.base / "outside"
+        outside.mkdir()
+        sentinel = outside / cfg.name
+        sentinel.write_bytes(b"outside")
+        original_apply = setup_client._SetupFiles.apply
+
+        def swap_and_apply(files, changes):
+            cursor.rename(self.home / ".moved")
+            cursor.symlink_to(outside, target_is_directory=True)
+            original_apply(files, changes)
+
+        with patch.object(setup_client._SetupFiles, "apply", swap_and_apply):
+            with self.assertRaisesRegex(ValueError, "符号链接"):
+                setup_client.run_setup(self.root, clients=["agy", "cursor"], home=self.home, apply=True)
+        self.assertEqual(sentinel.read_bytes(), b"outside")
+        self.assertEqual((self.home / ".moved/mcp.json").read_bytes(), b'{"mcpServers":{}}')
+        self.assertFalse((self.home / ".gemini").exists())
+
+    def test_late_publish_failure_restores_earlier_changes(self) -> None:
+        cursor = self.home / ".cursor/mcp.json"
+        cursor.parent.mkdir()
+        cursor.write_bytes(b'{"mcpServers":{}}')
+        skill = self.home / ".gemini/config/skills/collab/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(b"existing skill\r\n")
+        before = {p: p.read_bytes() if p.is_file() else None for p in self.home.rglob("*")}
+        original_replace = os.replace
+
+        def fail_cursor(src, dst, **kwargs):
+            if dst == "mcp.json":
+                raise OSError("synthetic publication failure")
+            return original_replace(src, dst, **kwargs)
+
+        with patch.object(setup_client.os, "replace", fail_cursor):
+            with self.assertRaisesRegex(OSError, "synthetic publication failure"):
+                setup_client.run_setup(self.root, clients=["agy", "cursor"], home=self.home, apply=True)
+        self.assertEqual({p: p.read_bytes() if p.is_file() else None for p in self.home.rglob("*")}, before)
+
+    def test_cli_dry_run_honors_explicit_root_and_has_no_lock_side_effects(self) -> None:
+        future = self.base / "missing parent/workspace"
+        env = dict(os.environ, COLLAB_ROOT=str(self.root), PYTHONPATH=str(self._repo))
+        cli_args = [sys.executable, "-m", "collab", "setup", "--client", "codex", "--home", str(self.home), "--json"]
+        for options, expected in (([], self.root), (["--root", str(future)], future)):
+            proc = subprocess.run(cli_args + options, cwd=self.base, env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["workspace_root"], str(expected))
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertFalse(future.parent.exists())
+        self.assertEqual(list(self.home.iterdir()), [])
+
+        bad = self.base / "file"
+        bad.touch()
+        env["COLLAB_ROOT"] = str(bad)
+        proc = subprocess.run(cli_args + ["--root", str(self.root)], cwd=self.base, env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for options in ([], ["--root", str(bad)], ["--root", str(bad / "child")]):
+            proc = subprocess.run(cli_args + options, cwd=self.base, env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("协作目录", proc.stderr)
+
+    def test_schema_workspace_fallback_does_not_create_directories(self) -> None:
+        with patch.object(schema, "DEFAULT_WORKSPACE", self.base / "unavailable"), patch.dict(
+            os.environ, {"HOME": str(self.home), "COLLAB_ROOT": ""},
+        ):
+            self.assertEqual(schema.workspace_root(), self.home / ".local/share/collab/workspace")
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_relative_cli_and_workspace_with_spaces_are_quoted(self) -> None:
+        root = self.base / "team's workspace"
+        launcher = self.base / "my cli"
+        launcher.touch(mode=0o755)
+        env = dict(os.environ, PYTHONPATH=str(self._repo))
+        proc = subprocess.run(
+            [sys.executable, "-m", "collab", "setup", "--client", "cursor", "--apply", "--home", str(self.home),
+             "--root", root.name, "--cli-path", "./my cli", "--json"],
+            cwd=self.base, env=env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cfg = json.loads((self.home / ".cursor/mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["mcpServers"]["collab"], {
+            "command": str(launcher), "args": ["mcp", "--root", str(root), "--agent", "cursor-cli"],
+        })
+        skill = (self.home / ".cursor/skills/collab/SKILL.md").read_text(encoding="utf-8")
+        guide = next(command for command in skill.split("`") if command.endswith(" guide"))
+        self.assertEqual(shlex.split(guide), [f"COLLAB_ROOT={root}", str(launcher), "guide"])
+        self.assertFalse(root.exists())
 
 
 if __name__ == "__main__":
