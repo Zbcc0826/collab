@@ -192,5 +192,5 @@ COLLAB_API_MODEL="fast-chat-v1" \
 3. **浮层与回环服务**：浮层 HTTP 绑定 `127.0.0.1` 并校验证书头 Host/Origin，同时包含项目中止、新建/管理项目等状态写操作接口。`overlay` 仅在无外部敏感资产时通过首字母彩色角标兜底渲染头像，不包含任何个人图片资源。
 4. **单元测试运行**：
    ```zsh
-   python3 -m unittest discover -s collab -t . -v
+   python3 -m unittest discover -s src/collab -t src -v
    ```

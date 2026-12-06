@@ -399,9 +399,11 @@ def _resolve_cli_path(root: Path) -> str:
     installed = shutil.which("collab")
     if installed:
         return installed
-    pkg_bin = Path(__file__).resolve().parents[1] / "bin" / "collab"
-    if pkg_bin.is_file():
-        return str(pkg_bin)
+    pkg_parent = Path(__file__).resolve().parents[1]
+    if pkg_parent.name == "src":
+        pkg_bin = pkg_parent.parent / "bin" / "collab"
+        if pkg_bin.is_file():
+            return str(pkg_bin)
     return "collab"
 
 

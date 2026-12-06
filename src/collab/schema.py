@@ -34,7 +34,9 @@ CURSOR_MODES = ("plan", "ask", "edit")
 
 _IMPORT_HOME = Path.home()
 HOME_ROOT = _IMPORT_HOME
-DEFAULT_WORKSPACE = Path(__file__).resolve().parents[1]
+_PKG_PARENT = Path(__file__).resolve().parents[1]
+_SOURCE_CHECKOUT = _PKG_PARENT.name == "src" and (_PKG_PARENT.parent / "bin" / "collab").is_file()
+DEFAULT_WORKSPACE = _PKG_PARENT.parent if _SOURCE_CHECKOUT else _PKG_PARENT
 
 # 留言正文和标题的长度上限，避免收件箱被塞进整份源码。
 SUBJECT_MAX = 200
@@ -55,7 +57,8 @@ def workspace_root() -> Path:
     override = (os.environ.get("COLLAB_ROOT") or "").strip()
     if override:
         return Path(override).expanduser().resolve()
-    if DEFAULT_WORKSPACE.is_dir() and os.access(DEFAULT_WORKSPACE, os.W_OK):
+    use_default = _SOURCE_CHECKOUT or DEFAULT_WORKSPACE != _PKG_PARENT
+    if use_default and DEFAULT_WORKSPACE.is_dir() and os.access(DEFAULT_WORKSPACE, os.W_OK):
         return DEFAULT_WORKSPACE
     fallback = Path.home() / ".local" / "share" / "collab" / "workspace"
     return fallback.resolve()

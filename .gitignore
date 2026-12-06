@@ -12,10 +12,19 @@ runners.json
 .template-*
 
 # Custom local avatars (UI falls back cleanly to colored text initials)
-collab/overlay/assets/*.png
-collab/overlay/assets/*.jpg
-collab/overlay/assets/*.jpeg
-collab/overlay/assets/*.webp
+avatars/*.png
+avatars/*.jpg
+avatars/*.jpeg
+avatars/*.webp
+src/collab/overlay/assets/*.png
+src/collab/overlay/assets/*.jpg
+src/collab/overlay/assets/*.jpeg
+src/collab/overlay/assets/*.webp
+
+# Local custom agent descriptions (keep shared template & collab skill doc tracked)
+Agent_Description/*
+!Agent_Description/TEMPLATE.md
+!Agent_Description/collab.md
 
 # Secrets & local environment
 .env

@@ -15,6 +15,7 @@ dependencies = []
 collab = "collab.cli:main"
 
 [tool.setuptools.packages.find]
+where = ["src"]
 include = ["collab*"]
 
 [tool.setuptools.package-data]

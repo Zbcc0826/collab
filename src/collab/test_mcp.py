@@ -50,7 +50,7 @@ _PONG = {"jsonrpc": "2.0", "id": 99, "result": {}}
 
 class McpServerTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._repo = Path(__file__).resolve().parents[1]
+        self._repo = Path(__file__).resolve().parents[2]
         self._tmp = tempfile.TemporaryDirectory(dir=self._repo)
         self.root = Path(self._tmp.name)
         self._old_env = {
@@ -295,7 +295,7 @@ class McpServerTests(unittest.TestCase):
             + "\n"
         )
         env = dict(os.environ)
-        env["PYTHONPATH"] = str(self._repo)
+        env["PYTHONPATH"] = str(self._repo / "src")
         env["HOME"] = str(fake_home)
         env["COLLAB_ROOT"] = str(fake_home / "other-workspace")
         proc = subprocess.run(

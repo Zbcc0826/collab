@@ -60,11 +60,73 @@ def _check_host_and_origin(host_hdr: str | None, origin_hdr: str | None, port: i
     return True, ""
 
 
+def _read_safe_asset_from_dir(
+    name: str,
+    content_type: str,
+    base_dir: Path,
+) -> tuple[int, str | None, bytes | str]:
+    """使用 dir_fd + O_NOFOLLOW 从单一目录安全读取普通静态资源文件。"""
+    try:
+        dir_st = os.lstat(base_dir)
+    except FileNotFoundError:
+        return 404, None, "静态资源不存在"
+    except OSError:
+        return 403, None, "无法访问静态资源"
+
+    if stat.S_ISLNK(dir_st.st_mode):
+        return 403, None, "禁止访问符号链接"
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return 403, None, "非法静态资源目录"
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(base_dir, dir_flags)
+    except FileNotFoundError:
+        return 404, None, "静态资源不存在"
+    except OSError:
+        return 403, None, "无法访问静态资源"
+
+    try:
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return 404, None, "静态资源不存在"
+        except OSError:
+            return 403, None, "无法访问静态资源"
+
+        if stat.S_ISLNK(st.st_mode):
+            return 403, None, "禁止访问符号链接"
+        if not stat.S_ISREG(st.st_mode):
+            return 403, None, "仅允许访问普通文件"
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(name, flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return 404, None, "静态资源不存在"
+        except OSError:
+            return 403, None, "禁止访问该静态资源"
+
+        try:
+            with os.fdopen(fd, "rb") as fh:
+                fst = os.fstat(fh.fileno())
+                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+                    return 403, None, "仅允许访问普通文件"
+                body = fh.read()
+        except OSError:
+            return 500, None, "读取静态资源失败"
+        return 200, content_type, body
+    finally:
+        os.close(dir_fd)
+
+
 def _read_safe_asset(
     raw_name: str,
     assets_dir: Path | None = None,
+    *,
+    root: Path | None = None,
 ) -> tuple[int, str | None, bytes | str]:
-    """只读读取 collab/overlay/assets/ 下的普通非符号链接 .png/.webp 文件，禁止目录穿越。"""
+    """优先从 <COLLAB_ROOT>/avatars/、其次从内置 src/collab/overlay/assets/ 读取 .png/.webp 文件。"""
     name = unquote(raw_name)
     if not name:
         return 404, None, "静态资源不存在"
@@ -81,45 +143,18 @@ def _read_safe_asset(
     if content_type is None:
         return 403, None, "仅允许访问 .png 或 .webp 图片"
 
-    base_dir = assets_dir if assets_dir is not None else ASSETS_DIR
-    if base_dir.is_symlink() or not base_dir.is_dir():
-        return 404, None, "静态资源不存在"
+    search_dirs: list[Path] = []
+    if root is not None:
+        search_dirs.append(root.resolve() / "avatars")
+    fallback_dir = assets_dir if assets_dir is not None else ASSETS_DIR
+    if fallback_dir not in search_dirs:
+        search_dirs.append(fallback_dir)
 
-    resolved_base = base_dir.resolve()
-    candidate = base_dir / name
-    try:
-        st = os.lstat(candidate)
-    except FileNotFoundError:
-        return 404, None, "静态资源不存在"
-    except OSError:
-        return 403, None, "无法访问静态资源"
-
-    if stat.S_ISLNK(st.st_mode):
-        return 403, None, "禁止访问符号链接"
-    if not stat.S_ISREG(st.st_mode):
-        return 403, None, "仅允许访问普通文件"
-
-    resolved_target = candidate.resolve()
-    if resolved_target.parent != resolved_base:
-        return 403, None, "非法静态资源路径"
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(candidate, flags)
-    except FileNotFoundError:
-        return 404, None, "静态资源不存在"
-    except OSError:
-        return 403, None, "禁止访问该静态资源"
-
-    try:
-        with os.fdopen(fd, "rb") as fh:
-            fst = os.fstat(fh.fileno())
-            if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
-                return 403, None, "仅允许访问普通文件"
-            body = fh.read()
-    except OSError:
-        return 500, None, "读取静态资源失败"
-    return 200, content_type, body
+    for base_dir in search_dirs:
+        status_code, ct, result = _read_safe_asset_from_dir(name, content_type, base_dir)
+        if status_code != 404:
+            return status_code, ct, result
+    return 404, None, "静态资源不存在"
 
 
 def make_handler_class(
@@ -267,6 +302,7 @@ def make_handler_class(
                     status_code, content_type, result = _read_safe_asset(
                         path[len("/assets/"):],
                         assets_dir=assets_dir,
+                        root=root,
                     )
                     if status_code == 200 and content_type is not None and isinstance(result, bytes):
                         self._send_bytes(200, content_type, result)
@@ -470,7 +506,7 @@ def start_overlay_daemon(root: Path, port: int | None = None) -> int:
     log_path = _log_file(resolved_root)
     env = os.environ.copy()
     env["COLLAB_ROOT"] = str(resolved_root)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])  # 指向包含 collab/ 包的目录（源码布局为 src/）
     with open(log_path, "a", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(
             [

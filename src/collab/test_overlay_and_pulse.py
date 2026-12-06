@@ -26,7 +26,7 @@ from collab.overlay import server as overlay_server
 
 class OverlayAndPulseCase(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
+        self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
         self.root = Path(self._tmp.name)
         self.task = self.root / "task.md"
         self.task.write_text("测试任务正文\n", encoding="utf-8")
@@ -385,6 +385,69 @@ class OverlayHttpTests(OverlayAndPulseCase):
                 with patch.object(runners, "cancel_call", side_effect=failure("token=/private/secret")):
                     self.assertEqual(self._post_cancel({"id": "call-id"}),
                                      (code, {"ok": False, "error": "请求处理失败"}))
+
+    def test_overlay_asset_lookup_prefers_workspace_avatars_and_blocks_symlinks(self) -> None:
+        fallback_dir = self.root / "builtin_assets"
+        fallback_dir.mkdir()
+        fallback_bytes = b"\x89PNG\r\n\x1a\nfallback"
+        workspace_bytes = b"\x89PNG\r\n\x1a\nworkspace"
+        (fallback_dir / "demo.png").write_bytes(fallback_bytes)
+
+        def fetch(asset_path: str) -> tuple[int, str | None, bytes]:
+            lines = [
+                f"GET {asset_path} HTTP/1.1",
+                "Host: 127.0.0.1:18790",
+                "Origin: http://127.0.0.1:18790",
+                "",
+                "",
+            ]
+            client, peer = socket.socketpair()
+            with client, peer:
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+                client.settimeout(5)
+                client.sendall("\r\n".join(lines).encode())
+                client.shutdown(socket.SHUT_WR)
+                handler = overlay_server.make_handler_class(self.root, assets_dir=fallback_dir, quiet=True)
+                handler(peer, ("127.0.0.1", 1), SimpleNamespace(server_address=("127.0.0.1", 18790)))
+                response = http.client.HTTPResponse(client)
+                response.begin()
+                return response.status, response.getheader("Content-Type"), response.read()
+
+        # 1) <COLLAB_ROOT>/avatars 不存在时回退到内置 assets_dir
+        self.assertEqual(fetch("/assets/demo.png"), (200, "image/png", fallback_bytes))
+        self.assertEqual(fetch("/assets/missing.png")[0], 404)
+
+        # 2) <COLLAB_ROOT>/avatars 存在同名文件时优先返回工作区头像
+        avatars_dir = self.root / "avatars"
+        avatars_dir.mkdir()
+        (avatars_dir / "demo.png").write_bytes(workspace_bytes)
+        self.assertEqual(fetch("/assets/demo.png"), (200, "image/png", workspace_bytes))
+
+        # 3) avatars 中的符号链接和硬链接必须直接 403，禁止静默回退到内置目录
+        secret = self.root / "secret.png"
+        secret.write_bytes(b"SECRET")
+        (avatars_dir / "demo.png").unlink()
+        (avatars_dir / "demo.png").symlink_to(secret)
+        self.assertEqual(fetch("/assets/demo.png")[0], 403)
+        (avatars_dir / "demo.png").unlink()
+
+        os.link(secret, avatars_dir / "hard.png")
+        self.assertEqual(fetch("/assets/hard.png")[0], 403)
+
+        # 4) 目录穿越与非 .png/.webp 扩展名返回 403
+        for bad_path in ("/assets/../secret.png", "/assets/%2e%2e%2fsecret.png", "/assets/demo.jpg"):
+            with self.subTest(bad_path=bad_path):
+                self.assertEqual(fetch(bad_path)[0], 403)
+
+        # 5) <COLLAB_ROOT>/avatars 本身为符号链接目录时也必须直接 403
+        for item in list(avatars_dir.iterdir()):
+            item.unlink()
+        avatars_dir.rmdir()
+        ext_dir = self.root / "ext_avatars"
+        ext_dir.mkdir()
+        (ext_dir / "demo.png").write_bytes(b"ESCAPED")
+        avatars_dir.symlink_to(ext_dir)
+        self.assertEqual(fetch("/assets/demo.png")[0], 403)
 
     def test_http_endpoints_host_origin_and_400_404(self) -> None:
         self._post_call(subject="HTTP冒烟")

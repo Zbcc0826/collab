@@ -24,7 +24,7 @@ from collab import availability, cli, runners, schema
 
 class CollabCase(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
+        self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
         self.root = Path(self._tmp.name)
         self.task = self.root / "task.md"
         self.task.write_text("只回复两个字：成功\n", encoding="utf-8")
@@ -337,7 +337,7 @@ class CancelTests(CollabCase):
                 self.assertEqual(record["runner_stage"], "spawning")
                 self.assertNotIn("runner_pid", record)
                 # A separate CLI process must see the live claim before PID registration.
-                with popen([str(Path(__file__).resolve().parents[1] / "bin/collab"), "cancel", msg["id"], "--reason", "中止"],
+                with popen([str(Path(__file__).resolve().parents[2] / "bin/collab"), "cancel", msg["id"], "--reason", "中止"],
                            stdout=subprocess.PIPE, text=True) as cli_proc:
                     stdout, _ = cli_proc.communicate(timeout=5)
                 self.assertEqual(cli_proc.returncode, 0)
@@ -1107,7 +1107,7 @@ class RunnerTests(CollabCase):
 
 class RegistryTests(CollabCase):
     def test_concurrent_processes_and_duplicate(self):
-        binary = str(Path(__file__).resolve().parents[1] / "bin/collab")
+        binary = str(Path(__file__).resolve().parents[2] / "bin/collab")
         names = ["alpha", "beta", "alpha", "gamma"]
         processes = [subprocess.Popen([binary, "agent", "register", name, "--short", name[:2]],
                                       stderr=subprocess.PIPE) for name in names]

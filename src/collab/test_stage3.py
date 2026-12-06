@@ -18,7 +18,7 @@ from collab.overlay import server as overlay_server
 
 class Stage3Case(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
+        self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
         self.root = Path(self._tmp.name)
         self.task = self.root / "task.md"
         self.task.write_text("只读检查。\n", encoding="utf-8")

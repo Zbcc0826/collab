@@ -18,7 +18,7 @@ from collab.overlay import data as overlay_data
 
 class Stage4Case(unittest.TestCase):
     def setUp(self) -> None:
-        self._repo = Path(__file__).resolve().parents[1]
+        self._repo = Path(__file__).resolve().parents[2]
         self._tmp = tempfile.TemporaryDirectory(dir=self._repo)
         self.root = Path(self._tmp.name)
         self._old_env = {
@@ -390,7 +390,14 @@ class Stage4Case(unittest.TestCase):
             )
             tracked_paths = [self._repo / rel for rel in ls_res.stdout.splitlines() if rel.strip()]
             self.assertEqual(
-                [p for p in tracked_paths if "collab/overlay/assets/" in p.as_posix() and p.suffix.lower() == ".png"],
+                [
+                    p for p in tracked_paths
+                    if (
+                        "collab/overlay/assets/" in p.as_posix()
+                        or p.relative_to(self._repo).parts[:1] == ("avatars",)
+                    )
+                    and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+                ],
                 [],
             )
             candidates = tracked_paths
@@ -402,7 +409,7 @@ class Stage4Case(unittest.TestCase):
                 self._repo / "pyproject.toml",
                 self._repo / "Agent_Description" / "TEMPLATE.md",
                 self._repo / "Agent_Description" / "collab.md",
-                *(p for p in (self._repo / "collab").rglob("*") if "__pycache__" not in p.parts),
+                *(p for p in (self._repo / "src" / "collab").rglob("*") if "__pycache__" not in p.parts),
                 *(self._repo / "macos" / "Sources").rglob("*"),
             ]
         for path in candidates:

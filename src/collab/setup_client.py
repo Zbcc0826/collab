@@ -158,9 +158,11 @@ def resolve_mcp_command(root: Path, *, cli_path: str | None = None) -> tuple[str
     if local_bin.is_file() and os.access(local_bin, os.X_OK):
         return str(local_bin), [], shlex.quote(str(local_bin))
 
-    pkg_bin = (Path(__file__).resolve().parents[1] / "bin" / "collab").resolve()
-    if pkg_bin.is_file() and os.access(pkg_bin, os.X_OK):
-        return str(pkg_bin), [], shlex.quote(str(pkg_bin))
+    pkg_parent = Path(__file__).resolve().parents[1]
+    if pkg_parent.name == "src":
+        pkg_bin = (pkg_parent.parent / "bin" / "collab").resolve()
+        if pkg_bin.is_file() and os.access(pkg_bin, os.X_OK):
+            return str(pkg_bin), [], shlex.quote(str(pkg_bin))
 
     which_bin = shutil.which("collab")
     if which_bin:

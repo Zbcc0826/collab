@@ -17,7 +17,7 @@ from collab import schema, setup_client
 
 class SetupClientTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._repo = Path(__file__).resolve().parents[1]
+        self._repo = Path(__file__).resolve().parents[2]
         self._tmp = tempfile.TemporaryDirectory(dir=self._repo)
         self.base = Path(self._tmp.name)
         self.root = self.base / "ws"
@@ -192,7 +192,7 @@ class SetupClientTests(unittest.TestCase):
 
     def test_cli_subprocess_setup_json_and_generic_client(self) -> None:
         env = dict(os.environ)
-        env["PYTHONPATH"] = str(self._repo)
+        env["PYTHONPATH"] = str(self._repo / "src")
         env["COLLAB_ROOT"] = str(self.root)
         proc = subprocess.run(
             [
@@ -470,7 +470,7 @@ class SetupClientTests(unittest.TestCase):
 
     def test_cli_dry_run_honors_explicit_root_and_has_no_lock_side_effects(self) -> None:
         future = self.base / "missing parent/workspace"
-        env = dict(os.environ, COLLAB_ROOT=str(self.root), PYTHONPATH=str(self._repo))
+        env = dict(os.environ, COLLAB_ROOT=str(self.root), PYTHONPATH=str(self._repo / "src"))
         cli_args = [sys.executable, "-m", "collab", "setup", "--client", "codex", "--home", str(self.home), "--json"]
         for options, expected in (([], self.root), (["--root", str(future)], future)):
             proc = subprocess.run(cli_args + options, cwd=self.base, env=env, capture_output=True, text=True, timeout=20)
@@ -491,9 +491,15 @@ class SetupClientTests(unittest.TestCase):
             self.assertIn("协作目录", proc.stderr)
 
     def test_schema_workspace_fallback_does_not_create_directories(self) -> None:
+        self.assertEqual(schema.DEFAULT_WORKSPACE, self._repo)
+        self.assertTrue(schema._SOURCE_CHECKOUT)
         with patch.object(schema, "DEFAULT_WORKSPACE", self.base / "unavailable"), patch.dict(
             os.environ, {"HOME": str(self.home), "COLLAB_ROOT": ""},
         ):
+            self.assertEqual(schema.workspace_root(), self.home / ".local/share/collab/workspace")
+        with patch.object(schema, "_SOURCE_CHECKOUT", False), patch.object(
+            schema, "DEFAULT_WORKSPACE", schema._PKG_PARENT
+        ), patch.dict(os.environ, {"HOME": str(self.home), "COLLAB_ROOT": ""}):
             self.assertEqual(schema.workspace_root(), self.home / ".local/share/collab/workspace")
         self.assertEqual(list(self.home.iterdir()), [])
 
@@ -501,7 +507,7 @@ class SetupClientTests(unittest.TestCase):
         root = self.base / "team's workspace"
         launcher = self.base / "my cli"
         launcher.touch(mode=0o755)
-        env = dict(os.environ, PYTHONPATH=str(self._repo))
+        env = dict(os.environ, PYTHONPATH=str(self._repo / "src"))
         proc = subprocess.run(
             [sys.executable, "-m", "collab", "setup", "--client", "cursor", "--apply", "--home", str(self.home),
              "--root", root.name, "--cli-path", "./my cli", "--json"],

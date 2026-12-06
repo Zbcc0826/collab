@@ -22,7 +22,7 @@ from collab.overlay import server as overlay_server
 
 class ProjectCase(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
+        self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
         self.root = Path(self._tmp.name)
         self.task = self.root / "task.md"
         self.task.write_text("任务正文不要整段进时间线。" + ("甲" * 400), encoding="utf-8")
@@ -492,7 +492,7 @@ class ProjectCase(unittest.TestCase):
 
 class CodexProbeCase(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1])
+        self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
         self.root = Path(self._tmp.name)
         self.now = datetime.now().astimezone().replace(microsecond=0)
         self._old_env = {
