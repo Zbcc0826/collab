@@ -814,4 +814,5 @@ def post_message(root: Path, raw: dict[str, Any]) -> dict[str, Any]:
                 except OSError:
                     pass
             raise
-        return message
+    mark_summary_dirty(root, message["project"])
+    return message

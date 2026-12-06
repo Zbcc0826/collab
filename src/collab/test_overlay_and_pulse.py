@@ -784,6 +784,150 @@ class OverlayHttpTests(OverlayAndPulseCase):
         self.assertIn("qtabs", ui_text)
         self.assertIn("helperModels", ui_text)
 
+    def _http_post_json(self, path: str, body: dict[str, Any], headers: list[str] | None = None) -> tuple[int, dict[str, Any]]:
+        if headers is None:
+            headers = ["Host: 127.0.0.1:18790", "Origin: http://127.0.0.1:18790"]
+        data = json.dumps(body).encode("utf-8")
+        lines = [
+            f"POST {path} HTTP/1.1",
+            *headers,
+            "Content-Type: application/json",
+            f"Content-Length: {len(data)}",
+            "",
+            "",
+        ]
+        client, peer = socket.socketpair()
+        with client, peer:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+            client.settimeout(5)
+            client.sendall("\r\n".join(lines).encode("utf-8") + data)
+            client.shutdown(socket.SHUT_WR)
+            handler = overlay_server.make_handler_class(self.root, quiet=True)
+            handler(peer, ("127.0.0.1", 1), SimpleNamespace(server_address=("127.0.0.1", 18790)))
+            response = http.client.HTTPResponse(client)
+            response.begin()
+            return response.status, json.loads(response.read())
+
+    def _http_get_json(self, path: str) -> tuple[int, dict[str, Any]]:
+        lines = [f"GET {path} HTTP/1.1", "Host: 127.0.0.1:18790", "Origin: http://127.0.0.1:18790", "", ""]
+        client, peer = socket.socketpair()
+        with client, peer:
+            client.settimeout(5)
+            client.sendall("\r\n".join(lines).encode("utf-8"))
+            client.shutdown(socket.SHUT_WR)
+            handler = overlay_server.make_handler_class(self.root, quiet=True)
+            handler(peer, ("127.0.0.1", 1), SimpleNamespace(server_address=("127.0.0.1", 18790)))
+            response = http.client.HTTPResponse(client)
+            response.begin()
+            return response.status, json.loads(response.read())
+
+    def test_overlay_delivery_views_followup_endpoint_preview_summary_and_ui_isolation(self) -> None:
+        # 1) 受管已完成单 + 后续 review（验证 recent_deliveries 不被 review 隐藏） + manual 待推进单 + starting 单
+        c_done = self._post_call(subject="待查收交付")
+        pre1 = runners.preclaim_run(self.root, c_done["id"], managed=True)
+        runners.run_saved(
+            self.root,
+            c_done["id"],
+            claim_run_id=pre1["run_id"],
+            managed=True,
+            no_feedback=False,
+            runner=lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout="DELIVERY_OUT token=tok_secret_123\n", stderr=""),
+        )
+        schema.post_message(self.root, {
+            "v": 1, "kind": "review", "from": "codex", "to": "gemini",
+            "subject": "补充审阅", "review": {"target_id": c_done["id"], "verdict": "accept", "comment": "ok"},
+        })
+
+        c_manual = schema.post_message(self.root, {
+            "v": 1, "kind": "call", "from": "gemini", "to": "codex",
+            "subject": "人工确认任务",
+            "call": {"cli": "codex", "input_path": str(self.task), "output_path": str(self.root / "manual.txt"), "dispatch_mode": "manual"},
+        })
+        c_start = schema.post_message(self.root, {
+            "v": 1, "kind": "call", "from": "gemini", "to": "codex",
+            "subject": "刚预占位",
+            "call": {"cli": "codex", "input_path": str(self.task), "output_path": str(self.root / "start.txt")},
+        })
+        runners.preclaim_run(self.root, c_start["id"], managed=True)
+
+        payload = overlay_data.build_messages_payload(self.root)
+        self.assertEqual(payload["pickup_counts_by_from"].get("gemini"), 1)
+        self.assertEqual(payload["delivery_counts"]["awaiting_pickup"], 1)
+        self.assertEqual(payload["delivery_counts"]["running_async"], 1)
+        self.assertEqual(payload["delivery_counts"]["manual_pending"], 1)
+
+        by_id = {m["id"]: m for m in payload["messages"]}
+        self.assertEqual(by_id[c_start["id"]]["state_label"], "启动中")
+        self.assertEqual(by_id[c_manual["id"]]["dispatch_mode"], "manual")
+        self.assertEqual(by_id[c_done["id"]]["delivery_state"], "awaiting_pickup")
+        self.assertEqual(by_id[c_done["id"]]["followup_activity"]["reviews"], 1)
+        # 即使存在后续 review，recent_deliveries 依然保留该交付记录
+        self.assertEqual(len(payload["recent_deliveries"]), 1)
+        self.assertEqual(payload["recent_deliveries"][0]["followup_activity"]["reviews"], 1)
+
+        # 2) read_safe_preview 支持 snapshot 与 runner_log 并脱敏
+        snap_pv = overlay_data.read_safe_preview(self.root, c_done["id"], "snapshot", run_id=pre1["run_id"])
+        self.assertTrue(snap_pv["available"])
+        self.assertIn("DELIVERY_OUT", snap_pv["text"])
+        self.assertNotIn("tok_secret_123", snap_pv["text"])
+        log_pv = overlay_data.read_safe_preview(self.root, c_done["id"], "runner_log", run_id=pre1["run_id"])
+        self.assertTrue(log_pv["available"])
+        self.assertIn("finished", log_pv["text"])
+
+        # 3) POST /api/followup 同源校验与条件确认
+        self.assertEqual(
+            self._http_post_json("/api/followup", {"id": c_done["id"], "run_id": pre1["run_id"]}, ["Host: 127.0.0.1:18790"])[0],
+            403,
+        )
+        self.assertEqual(
+            self._http_post_json("/api/followup", {"id": c_done["id"], "run_id": pre1["run_id"], "snapshot_id": "snap_00000000"})[0],
+            409,
+        )
+        snap_id = by_id[c_done["id"]]["snapshot_id"]
+        ok_code, ok_body = self._http_post_json(
+            "/api/followup",
+            {"id": c_done["id"], "run_id": pre1["run_id"], "snapshot_id": snap_id},
+        )
+        self.assertEqual(ok_code, 200)
+        self.assertTrue(ok_body["ok"])
+        self.assertEqual(ok_body["acked_by"], "user")
+        self.assertEqual(ok_body["delivery_state"], "picked_up")
+        # 确认后 recent_deliveries 依然存在（不吞历史交付），pickup_counts_by_from 归零
+        after = overlay_data.build_messages_payload(self.root)
+        self.assertEqual(after["pickup_counts_by_from"], {})
+        self.assertEqual(len(after["recent_deliveries"]), 1)
+
+        # 4) 新开 --force 第 2 轮并完成：旧 run_id 确认不能误清第 2 轮提醒
+        pre2 = runners.preclaim_run(self.root, c_done["id"], force=True, expected_run_id=pre1["run_id"], managed=True)
+        runners.run_saved(
+            self.root,
+            c_done["id"],
+            force=True,
+            claim_run_id=pre2["run_id"],
+            managed=True,
+            no_feedback=True,
+            runner=lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout="ROUND2\n", stderr=""),
+        )
+        self._http_post_json("/api/followup", {"id": c_done["id"], "run_id": pre1["run_id"], "snapshot_id": snap_id})
+        after_r2 = overlay_data.build_messages_payload(self.root)
+        self.assertEqual(after_r2["delivery_counts"]["awaiting_pickup"], 1)
+
+        # 5) GET /api/summary 返回规则摘要
+        sum_code, sum_body = self._http_get_json("/api/summary?project=default&refresh=1")
+        self.assertEqual(sum_code, 200)
+        self.assertTrue(sum_body["ok"])
+        self.assertIn("## Action Required", sum_body["text"])
+
+        # 6) ui.html 视觉隔离与查收口令文案校验
+        ui_text = overlay_server.UI_HTML_PATH.read_text(encoding="utf-8")
+        self.assertIn(".pickup-badge", ui_text)
+        self.assertIn("bottom:-4px;right:-4px", ui_text)
+        self.assertIn("#pickup-bar", ui_text)
+        self.assertIn("#recent-bar", ui_text)
+        self.assertIn("/api/followup", ui_text)
+        self.assertIn("collab_pickup(", ui_text)
+        self.assertIn("客户端取消等待 ≠ 中止任务", ui_text)
+
 
 if __name__ == "__main__":
     unittest.main()

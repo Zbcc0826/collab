@@ -489,6 +489,123 @@ class ProjectCase(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(cli.main(["context", "--project", "default", "--agent", "codex"]), 0)
 
+    def test_project_summary_rules_crash_recovery_symlink_and_lock_ordering(self) -> None:
+        registry.read(self.root)
+        # 1) post_message 写入后应在业务锁外生成 .summary.dirty 脏标记
+        c_done = schema.post_message(self.root, {
+            "v": 1, "kind": "call", "from": "agy", "to": "codex",
+            "subject": "待查收交付 sk-proj-secretshouldredact999",
+            "call": {"cli": "codex", "prompt": "hi", "overwrite": True},
+        })
+        dirty_path = self.root / "projects" / "default" / projects.SUMMARY_DIRTY_FILENAME
+        self.assertTrue(dirty_path.is_file())
+
+        # 受管执行完成 -> awaiting_pickup
+        pre = runners.preclaim_run(self.root, c_done["id"], managed=True)
+        runners.run_saved(
+            self.root,
+            c_done["id"],
+            claim_run_id=pre["run_id"],
+            managed=True,
+            no_feedback=True,
+            runner=lambda *_a, **_kw: unittest.mock.Mock(returncode=0, stdout="SUMMARY_RESULT token=secret_xyz\n", stderr=""),
+        )
+
+        # 手动待推进工单
+        c_manual = schema.post_message(self.root, {
+            "v": 1, "kind": "call", "from": "agy", "to": "codex",
+            "subject": "手工门禁工单",
+            "call": {"cli": "codex", "prompt": "manual step", "dispatch_mode": "manual"},
+        })
+
+        # 2) 单向锁序断言：rebuild_project_summary 绝不反向申请 registry.transaction
+        with unittest.mock.patch.object(
+            registry, "transaction", side_effect=AssertionError("rebuild must not acquire registry lock"),
+        ):
+            first = projects.read_project_summary(self.root, "default")
+        self.assertTrue(first["rebuilt"])
+        self.assertFalse(dirty_path.exists())
+        self.assertLessEqual(first["bytes"], projects.SUMMARY_MAX_BYTES)
+        self.assertIn("## Action Required", first["text"])
+        self.assertIn("## Recent Deliveries", first["text"])
+        self.assertIn("## Active Threads", first["text"])
+        self.assertIn(c_done["id"], first["text"])
+        self.assertIn(c_manual["id"], first["text"])
+        self.assertIn("手动·待推进", first["text"])
+        self.assertNotIn("sk-proj-secretshouldredact999", first["text"])
+
+        # 无脏标记时再次读取直接命中磁盘缓存（rebuilt=False）
+        cached = projects.read_project_summary(self.root, "default")
+        self.assertFalse(cached["rebuilt"])
+
+        # 3) 崩溃兜底：提交新留言写入 .summary.dirty 后未刷新，下次读取自动重建
+        c_new = schema.post_message(self.root, {
+            "v": 1, "kind": "call", "from": "agy", "to": "codex",
+            "subject": "崩后恢复新增工单",
+            "call": {"cli": "codex", "prompt": "recover"},
+        })
+        self.assertTrue(dirty_path.is_file())
+        recovered = projects.read_project_summary(self.root, "default")
+        self.assertTrue(recovered["rebuilt"])
+        self.assertFalse(dirty_path.exists())
+        self.assertIn(c_new["id"], recovered["text"])
+
+        # 4) 大文本尺寸封顶 <= 16 KiB 与 CLI `project summary`
+        for idx in range(40):
+            schema.post_message(self.root, {
+                "v": 1, "kind": "call", "from": "agy", "to": "codex",
+                "subject": f"批量压测主题-{idx}-" + ("超长内容" * 18),
+                "call": {"cli": "codex", "prompt": "bulk"},
+            })
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.main(["project", "summary", "default", "--refresh", "--json"])
+        self.assertEqual(rc, 0)
+        cli_res = json.loads(buf.getvalue())
+        self.assertTrue(cli_res["rebuilt"])
+        self.assertLessEqual(cli_res["bytes"], projects.SUMMARY_MAX_BYTES)
+        self.assertLessEqual(len(Path(cli_res["path"]).read_bytes()), projects.SUMMARY_MAX_BYTES)
+
+        # 5) 并发压测：registry.read / post_message 与 read_project_summary(refresh=True) 并发零死锁
+        errors: list[Exception] = []
+
+        def writer_loop() -> None:
+            try:
+                for n in range(6):
+                    schema.post_message(self.root, {
+                        "v": 1, "kind": "call", "from": "agy", "to": "codex",
+                        "subject": f"并发写-{n}", "call": {"cli": "codex", "prompt": "w"},
+                    })
+            except Exception as exc:
+                errors.append(exc)
+
+        def reader_loop() -> None:
+            try:
+                for _ in range(8):
+                    res = projects.read_project_summary(self.root, "default", refresh=True)
+                    self.assertLessEqual(res["bytes"], projects.SUMMARY_MAX_BYTES)
+            except Exception as exc:
+                errors.append(exc)
+
+        t_w = threading.Thread(target=writer_loop)
+        t_r = threading.Thread(target=reader_loop)
+        t_w.start()
+        t_r.start()
+        t_w.join(timeout=8.0)
+        t_r.join(timeout=8.0)
+        self.assertFalse(t_w.is_alive())
+        self.assertFalse(t_r.is_alive())
+        self.assertEqual(errors, [])
+
+        # 6) 符号链接防御：summary.md 若被替换为 symlink，读取和刷新均拒绝
+        summary_file = self.root / "projects" / "default" / projects.SUMMARY_FILENAME
+        summary_file.unlink()
+        summary_file.symlink_to(self.task)
+        with self.assertRaises((PermissionError, ValueError, OSError, runners.RunConflict)):
+            projects.read_project_summary(self.root, "default")
+        with self.assertRaises((PermissionError, ValueError, OSError, runners.RunConflict)):
+            projects.read_project_summary(self.root, "default", refresh=True)
+
 
 class CodexProbeCase(unittest.TestCase):
     def setUp(self) -> None:

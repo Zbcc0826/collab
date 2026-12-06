@@ -431,6 +431,13 @@ def cmd_project(args: argparse.Namespace) -> int:
         updated = projects.update_project(root, args.id, archived=(args.project_command == "archive"))
         print(f"{updated['id']} archived={updated['archived']}")
         return 0
+    if args.project_command == "summary":
+        result = projects.read_project_summary(root, args.id, refresh=args.refresh)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(result["text"], end="" if result["text"].endswith("\n") else "\n")
+        return 0
     print(f"未知 project 子命令 {args.project_command}", file=sys.stderr)
     return 2
 
@@ -736,6 +743,10 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     for act, help_txt in (("archive", "归档项目（只读保留历史，禁止新投递）"), ("unarchive", "取消归档项目")):
         p_arch = project_sub.add_parser(act, help=help_txt)
         p_arch.add_argument("id")
+    project_summary = project_sub.add_parser("summary", help="读取或重算项目规则摘要 summary.md")
+    project_summary.add_argument("id", nargs="?", default=projects.DEFAULT_ID, help="项目 id（默认 default）")
+    project_summary.add_argument("--refresh", action="store_true", help="强制加锁重算 summary.md")
+    project_summary.add_argument("--json", action="store_true", help="输出 JSON 格式")
 
     context_parser = sub.add_parser("context", help="压缩查看某个项目里某个智能体能看到的往来")
     context_parser.add_argument("--project", default=projects.DEFAULT_ID)

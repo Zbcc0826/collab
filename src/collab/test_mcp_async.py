@@ -72,6 +72,12 @@ class McpAsyncWorkflowTests(unittest.TestCase):
         projects.ensure_default(self.root)
 
     def tearDown(self) -> None:
+        current = threading.current_thread()
+        for thread in list(threading.enumerate()):
+            if thread is current or not thread.is_alive():
+                continue
+            if thread.name.startswith(("collab-mcp-wait", "collab-mcp-api", "collab-mcp-writer")):
+                thread.join(timeout=3.0)
         with runners._DETACHED_LOCK:
             procs = list(runners._DETACHED_PROCS)
         for proc in procs:
@@ -414,7 +420,7 @@ class McpAsyncWorkflowTests(unittest.TestCase):
                 "collab_post_call",
                 {"to": "codex", "cli": "uni-cli", "subject": f"交付-{idx}", "prompt": f"p-{idx}", "force": True},
             )["structuredContent"]["id"]
-            ran = agy.call_tool("collab_run", {"id": cid, "no_feedback": idx != 0, "wait_sec": 10})
+            ran = agy.call_tool("collab_run", {"id": cid, "no_feedback": False, "wait_sec": 10})
             self.assertEqual(ran["structuredContent"]["status"], "done")
             call_ids.append(cid)
             run_ids.append(ran["structuredContent"]["run_id"])
@@ -446,7 +452,7 @@ class McpAsyncWorkflowTests(unittest.TestCase):
         self.assertTrue(agy.call_tool("collab_pickup", {"ack": True})["isError"])
 
         # 码点切片与末页不自动 ack（覆盖含 report_summary）
-        c0, r0 = call_ids[0], run_ids[0]
+        c0, r0 = next((cid, rid) for cid, rid in zip(call_ids, run_ids) if cid != first_item["id"])
         slc1 = agy.call_tool("collab_pickup", {"id": c0, "run_id": r0, "max_output_chars": 200})
         self.assertFalse(slc1["isError"], msg=slc1)
         s1 = slc1["structuredContent"]

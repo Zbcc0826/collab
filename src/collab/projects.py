@@ -6,8 +6,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
+import fcntl
 import hashlib
+import json
+import os
 import re
+import stat
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +27,11 @@ DEFAULT_ID = "default"
 DEFAULT_NAME = "默认项目"
 NAME_MAX = 40
 _ID_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+
+SUMMARY_FILENAME = "summary.md"
+SUMMARY_DIRTY_FILENAME = ".summary.dirty"
+SUMMARY_LOCK_FILENAME = ".summary.lock"
+SUMMARY_MAX_BYTES = 16_384
 
 
 def now_iso() -> str:
@@ -262,7 +273,9 @@ def update_project(
             else:
                 target.pop("archived", None)
         _save(root, data)
-        return _project_dict(target)
+        result = _project_dict(target)
+    _mark_summary_dirty_if_exists(root, project_id)
+    return result
 
 
 def add_collaborators(root, project_id: str, collaborators: list[str]) -> dict[str, Any]:
@@ -286,7 +299,9 @@ def add_collaborators(root, project_id: str, collaborators: list[str]) -> dict[s
                 current.append(agent)
         target["collaborators"] = current
         _save(root, data)
-        return _project_dict(target)
+        result = _project_dict(target)
+    _mark_summary_dirty_if_exists(root, project_id)
+    return result
 
 
 def remove_collaborators(root, project_id: str, collaborators: list[str]) -> dict[str, Any]:
@@ -312,7 +327,9 @@ def remove_collaborators(root, project_id: str, collaborators: list[str]) -> dic
             raise ValueError("至少保留一个协作者")
         target["collaborators"] = remaining
         _save(root, data)
-        return _project_dict(target)
+        result = _project_dict(target)
+    _mark_summary_dirty_if_exists(root, project_id)
+    return result
 
 
 def set_cwd(root, project_id: str, cwd: str | None) -> dict[str, Any]:
@@ -330,3 +347,413 @@ def require_collaborators(root, project_id: str, *agents: str, allow_archived: b
     if missing:
         raise ValueError(f"{'、'.join(missing)} 不是项目 {project['name']} 的协作者")
     return project
+
+
+def _validate_project_id(project_id: str) -> str:
+    if not isinstance(project_id, str) or not _ID_RE.fullmatch(project_id):
+        raise ValueError("项目 id 无效")
+    return project_id
+
+
+def _mark_summary_dirty_if_exists(root: Any, project_id: str) -> None:
+    """仅当 projects/<id>/summary.md 已存在时在业务锁外标记脏状态。"""
+    from collab import runners, schema
+
+    base = Path(root).resolve()
+    try:
+        with runners._walk_dir_fd(base, ("projects", project_id), create=False) as dir_fd:
+            os.lstat(SUMMARY_FILENAME, dir_fd=dir_fd)
+    except OSError:
+        return
+    schema.mark_summary_dirty(base, project_id)
+
+
+def _read_rel_bytes_optional(root: Path, rel_parts: tuple[str, ...], *, max_bytes: int = 2 * 1024 * 1024) -> bytes | None:
+    """经逐级 O_NOFOLLOW fd 链安全读取可选小文件；缺失或异常返回 None。"""
+    from collab import runners
+
+    if len(rel_parts) < 1:
+        return None
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        with runners._walk_dir_fd(root, rel_parts[:-1], create=False) as dir_fd:
+            fd = os.open(rel_parts[-1], os.O_RDONLY | no_follow, dir_fd=dir_fd)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
+                    os.close(fd)
+                    return None
+            except BaseException:
+                os.close(fd)
+                raise
+            with os.fdopen(fd, "rb") as fh:
+                raw = fh.read(max_bytes + 1)
+    except (FileNotFoundError, OSError, ValueError, PermissionError):
+        return None
+    if len(raw) > max_bytes:
+        return None
+    return raw
+
+
+def _read_json_rel_lockfree(root: Path, rel_parts: tuple[str, ...], *, max_bytes: int = 2 * 1024 * 1024) -> Any | None:
+    raw = _read_rel_bytes_optional(root, rel_parts, max_bytes=max_bytes)
+    if raw is None or b"\x00" in raw:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _open_summary_lock_raw(root: Path, project_id: str) -> int:
+    from collab import runners
+
+    _validate_project_id(project_id)
+    with runners._walk_dir_fd(root.resolve(), ("projects", project_id), create=True, mode=0o700) as dir_fd:
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(SUMMARY_LOCK_FILENAME, os.O_CREAT | os.O_RDWR | no_follow, 0o600, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
+                raise PermissionError("摘要锁文件安全校验失败")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+
+@contextmanager
+def _open_summary_lock(root: Path, project_id: str):
+    """按项目串行持有独立 .summary.lock；绝不反向申请 registry 或 .state 锁。"""
+    fd = _open_summary_lock_raw(root, project_id)
+    with os.fdopen(fd, "a+b") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield fh
+
+
+def _read_dirty_nonce(root: Path, project_id: str) -> tuple[bool, str | None]:
+    raw = _read_rel_bytes_optional(root, ("projects", project_id, SUMMARY_DIRTY_FILENAME), max_bytes=4096)
+    if raw is None:
+        return False, None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+        nonce = obj.get("nonce") if isinstance(obj, dict) else None
+        return True, str(nonce) if isinstance(nonce, str) and nonce else "__empty__"
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return True, "__corrupt__"
+
+
+def _unlink_dirty_if_nonce(root: Path, project_id: str, expected_nonce: str | None) -> None:
+    from collab import runners
+
+    has_dirty, cur_nonce = _read_dirty_nonce(root, project_id)
+    if not has_dirty:
+        return
+    if expected_nonce is not None and cur_nonce != expected_nonce:
+        return
+    try:
+        with runners._walk_dir_fd(root.resolve(), ("projects", project_id), create=False) as dir_fd:
+            os.unlink(SUMMARY_DIRTY_FILENAME, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def _load_project_meta_lockfree(root: Path, project_id: str) -> dict[str, Any]:
+    """严格无锁读取 projects.json 中的目标项目元数据（避免触碰 registry.transaction）。"""
+    _validate_project_id(project_id)
+    data = _read_json_rel_lockfree(root, (FILENAME,))
+    if isinstance(data, dict) and isinstance(data.get("projects"), list):
+        for row in data["projects"]:
+            if isinstance(row, dict) and row.get("id") == project_id:
+                return _project_dict(row)
+    if project_id == DEFAULT_ID:
+        agents_data = _read_json_rel_lockfree(root, ("agents.json",))
+        members: list[str] = []
+        if isinstance(agents_data, dict) and isinstance(agents_data.get("agents"), list):
+            for row in agents_data["agents"]:
+                if isinstance(row, dict) and row.get("enabled", True) and isinstance(row.get("id"), str):
+                    members.append(row["id"])
+        return {
+            "id": DEFAULT_ID,
+            "name": DEFAULT_NAME,
+            "collaborators": members,
+            "created_at": "",
+            "cwd": None,
+            "archived": False,
+        }
+    raise ValueError(f"找不到项目 {project_id}")
+
+
+def _scan_project_messages_lockfree(root: Path, project_id: str) -> list[dict[str, Any]]:
+    """无锁通过 O_NOFOLLOW 目录 fd 链扫描 inbox/*/*.json，过滤并排序属于目标项目的留言。"""
+    from collab import runners, schema
+
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | no_follow
+    trusted_root = root.resolve()
+    rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    try:
+        with runners._walk_dir_fd(trusted_root, ("inbox",), create=False) as in_fd:
+            agent_names = sorted(name for name in os.listdir(in_fd) if not name.startswith("."))
+            for agent_name in agent_names:
+                try:
+                    sub_fd = os.open(agent_name, dir_flags, dir_fd=in_fd)
+                except OSError:
+                    continue
+                try:
+                    msg_names = sorted(
+                        name for name in os.listdir(sub_fd) if name.endswith(".json") and not name.endswith(".tmp.json")
+                    )
+                    for fname in msg_names:
+                        try:
+                            fd = os.open(fname, os.O_RDONLY | no_follow, dir_fd=sub_fd)
+                        except OSError:
+                            continue
+                        try:
+                            st = os.fstat(fd)
+                            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 2 * 1024 * 1024:
+                                os.close(fd)
+                                continue
+                        except BaseException:
+                            os.close(fd)
+                            raise
+                        with os.fdopen(fd, "rb") as fh:
+                            raw = fh.read()
+                        if b"\x00" in raw:
+                            continue
+                        try:
+                            item = json.loads(raw.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                            continue
+                        if not isinstance(item, dict):
+                            continue
+                        msg_id = item.get("id")
+                        if not isinstance(msg_id, str) or not msg_id or item.get("kind") not in schema.KINDS:
+                            continue
+                        if project_of(item) != project_id or msg_id in seen_ids:
+                            continue
+                        seen_ids.add(msg_id)
+                        rows.append(item)
+                finally:
+                    os.close(sub_fd)
+    except (FileNotFoundError, OSError, ValueError, PermissionError):
+        return []
+
+    rows.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("id") or "")))
+    return rows
+
+
+def render_project_summary_md(
+    project: dict[str, Any],
+    messages: list[dict[str, Any]],
+    *,
+    generated_at: str,
+) -> str:
+    """规则驱动压缩生成 projects/<id>/summary.md（全量脱敏，总上限 <= 16 KiB）。"""
+    from collab import mail, runners, schema
+
+    by_id = {str(m["id"]): m for m in messages if m.get("id")}
+    reviews_by_call: dict[str, list[dict[str, Any]]] = {}
+    replies_by_review: dict[str, list[dict[str, Any]]] = {}
+    for m in messages:
+        kind = m.get("kind")
+        if kind == "review" and isinstance(m.get("review"), dict):
+            tid = str(m["review"].get("target_id") or "")
+            if tid:
+                reviews_by_call.setdefault(tid, []).append(m)
+        elif kind == "reply" and isinstance(m.get("reply"), dict):
+            tid = str(m["reply"].get("target_id") or "")
+            if tid:
+                replies_by_review.setdefault(tid, []).append(m)
+
+    awaiting_lines: list[str] = []
+    running_lines: list[str] = []
+    manual_lines: list[str] = []
+    review_action_lines: list[str] = []
+    recent_deliveries: list[tuple[tuple[str, str, str], str]] = []
+
+    calls = [m for m in messages if m.get("kind") == "call"]
+    for m in calls:
+        cid = str(m.get("id") or "")
+        subj = runners._redact_summary(str(m.get("subject") or cid))
+        frm = str(m.get("from") or "?")
+        to = str(m.get("to") or "?")
+        call_blk = m.get("call") if isinstance(m.get("call"), dict) else {}
+        dmode = schema.normalize_dispatch_mode(call_blk.get("dispatch_mode"))
+        st = str(m.get("status") or "pending")
+        runs = schema.get_call_runs(m)
+        managed_runs = [r for r in runs if r.get("managed")]
+
+        revs = reviews_by_call.get(cid, [])
+        rep_cnt = sum(len(replies_by_review.get(str(rv.get("id") or ""), [])) for rv in revs)
+        activity = f" [reviews={len(revs)}, replies={rep_cnt}]" if (revs or rep_cnt) else ""
+
+        if st in (None, "", "open", "pending") and dmode == "manual":
+            manual_lines.append(f"- `[手动·待推进]` `{cid}` ({frm} -> {to}) {subj} | 运行：`collab run {cid}`")
+
+        if managed_runs:
+            for run in managed_runs:
+                rid = str(run.get("run_id") or "")
+                dstate = schema.project_delivery_state(m, run)
+                rst = str(run.get("status") or st)
+                snap = str(run.get("snapshot_id") or "-")
+                rsummary = runners._redact_summary(str(run.get("summary") or ""))
+                fin = str(run.get("finished_at") or m.get("finished_at") or m.get("created_at") or "")
+                if dstate == "awaiting_pickup":
+                    awaiting_lines.append(
+                        f"- `[待 {frm} 查收 · {rst}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}"
+                        + (f" — {rsummary}" if rsummary else "")
+                    )
+                elif dstate == "running_async":
+                    running_lines.append(
+                        f"- `[后台异步运行中 · {rst}]` `{cid}` (run=`{rid}`) {frm} -> {to}: {subj}"
+                    )
+                if rst in schema.TERMINAL_STATUSES:
+                    tag = "已查收" if dstate == "picked_up" else "待查收"
+                    line = (
+                        f"- `[{tag} · {rst}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}"
+                        + activity
+                        + (f" — {rsummary}" if rsummary else "")
+                    )
+                    recent_deliveries.append(((fin, cid, rid), line))
+        elif st in schema.TERMINAL_STATUSES:
+            fin = str(m.get("finished_at") or m.get("created_at") or "")
+            recent_deliveries.append(
+                ((fin, cid, ""), f"- `[历史 · {st}]` `{cid}` {frm} -> {to}: {subj}{activity}")
+            )
+
+        if st == "done" and not revs:
+            review_action_lines.append(f"- `[待审阅]` `{cid}` ({frm} <- {to}) {subj}")
+        elif revs:
+            latest_rev = revs[-1]
+            rev_id = str(latest_rev.get("id") or "")
+            verdict = str((latest_rev.get("review") or {}).get("verdict") or "")
+            if verdict in ("revise", "reject") and not replies_by_review.get(rev_id):
+                review_action_lines.append(
+                    f"- `[需修订 · {verdict}]` `{cid}` 审阅 `{rev_id}` ({latest_rev.get('from')} -> {latest_rev.get('to')}): {subj}"
+                )
+
+    recent_deliveries.sort(key=lambda pair: pair[0], reverse=True)
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for m in messages:
+        tid = mail._thread_root(str(m.get("id") or ""), by_id)
+        grouped.setdefault(tid, []).append(m)
+    thread_rows: list[tuple[str, str]] = []
+    for tid, items in grouped.items():
+        latest = items[-1]
+        root_m = by_id.get(tid, items[0])
+        subj = runners._redact_summary(str(root_m.get("subject") or latest.get("subject") or tid))
+        kinds = "/".join(dict.fromkeys(str(x.get("kind") or "") for x in items))
+        latest_at = str(latest.get("created_at") or "")
+        latest_st = str(latest.get("status") or latest.get("kind") or "-")
+        thread_rows.append(
+            (latest_at, f"- `{tid}` {subj} ({len(items)} 封, {kinds}, 最新={latest_st}, {latest_at})")
+        )
+    thread_rows.sort(key=lambda pair: pair[0], reverse=True)
+
+    title = runners._redact_summary(str(project.get("name") or project["id"]))
+    collabs = ", ".join(project.get("collaborators") or []) or "无"
+    arch = " | 状态：已归档" if project.get("archived") else ""
+    parts = [
+        f"# 项目摘要：{title} (`{project['id']}`)",
+        "",
+        f"- 协作者：{collabs}{arch}",
+        f"- 更新时间：{generated_at} | 留言总数：{len(messages)}",
+        "",
+        "## Action Required",
+    ]
+    action_lines = awaiting_lines + running_lines + manual_lines + review_action_lines
+    if action_lines:
+        parts.extend(action_lines[:30])
+        if len(action_lines) > 30:
+            parts.append(f"- ...（另有 {len(action_lines) - 30} 条待办）")
+    else:
+        parts.append("- 当前无待查收、运行中或待处理线程。")
+
+    parts.extend(["", "## Recent Deliveries"])
+    if recent_deliveries:
+        parts.extend(line for _, line in recent_deliveries[:10])
+    else:
+        parts.append("- 暂无已到达终态的交付记录。")
+
+    parts.extend(["", "## Active Threads"])
+    if thread_rows:
+        parts.extend(line for _, line in thread_rows[:15])
+    else:
+        parts.append("- 暂无历史会话线程。")
+
+    raw_md = runners._redact_text("\n".join(parts) + "\n")
+    clipped, truncated = runners._truncate_utf8_codepoints(raw_md, SUMMARY_MAX_BYTES - 64)
+    if truncated:
+        clipped = clipped.rstrip() + "\n\n...[truncated to 16 KiB]\n"
+        clipped, _ = runners._truncate_utf8_codepoints(clipped, SUMMARY_MAX_BYTES)
+    return clipped
+
+
+def rebuild_project_summary(root: Path | str, project_id: str) -> dict[str, Any]:
+    """持独立 .summary.lock 从当前磁盘快照无锁重算并原子写入 projects/<id>/summary.md。"""
+    from collab import runners
+
+    base = Path(root).resolve()
+    _validate_project_id(project_id)
+    _load_project_meta_lockfree(base, project_id)
+
+    with _open_summary_lock(base, project_id):
+        _has_dirty, expected_nonce = _read_dirty_nonce(base, project_id)
+        project = _load_project_meta_lockfree(base, project_id)
+        messages = _scan_project_messages_lockfree(base, project_id)
+        generated_at = now_iso()
+        text = render_project_summary_md(project, messages, generated_at=generated_at)
+        raw_bytes = text.encode("utf-8")
+        out_path = runners._atomic_write_rel_bytes(
+            base,
+            ("projects", project_id),
+            SUMMARY_FILENAME,
+            raw_bytes,
+            dir_mode=0o700,
+            file_mode=0o600,
+        )
+        _unlink_dirty_if_nonce(base, project_id, expected_nonce)
+
+    return {
+        "project_id": project_id,
+        "path": str(out_path),
+        "rebuilt": True,
+        "bytes": len(raw_bytes),
+        "text": text,
+    }
+
+
+def read_project_summary(root: Path | str, project_id: str, *, refresh: bool = False) -> dict[str, Any]:
+    """读取项目摘要；若显式 refresh、不存在或存在 .summary.dirty 脏标记则自动重建兜底。"""
+    from collab import runners
+
+    base = Path(root).resolve()
+    _validate_project_id(project_id)
+    has_dirty, _nonce = _read_dirty_nonce(base, project_id)
+    rel_path = f"projects/{project_id}/{SUMMARY_FILENAME}"
+    if not refresh and not has_dirty:
+        try:
+            raw = runners._read_rel_bytes(base, rel_path, max_bytes=SUMMARY_MAX_BYTES)
+        except FileNotFoundError:
+            raw = None
+        except (OSError, PermissionError, ValueError) as exc:
+            if getattr(exc, "errno", None) == errno.ELOOP:
+                raise PermissionError("summary.md 检测到符号链接，拒绝读取") from exc
+            if isinstance(exc, PermissionError) or "非法" in str(exc) or "上限" in str(exc):
+                raise
+            raw = None
+        if raw is not None:
+            if b"\x00" in raw:
+                raise ValueError("summary.md 包含非法空字节")
+            text = runners._redact_text(raw.decode("utf-8"))
+            return {
+                "project_id": project_id,
+                "path": str((base / rel_path).resolve()),
+                "rebuilt": False,
+                "bytes": len(raw),
+                "text": text,
+            }
+    return rebuild_project_summary(base, project_id)

@@ -219,8 +219,13 @@ def make_handler_class(
             return body
 
         def _cancel_call(self, body: dict[str, Any]) -> None:
+            raw_run_id = body.get("run_id")
+            if raw_run_id is not None and not isinstance(raw_run_id, str):
+                self._send_json(400, {"ok": False, "error": "run_id 必须是字符串"})
+                return
+            run_id = raw_run_id.strip() if isinstance(raw_run_id, str) and raw_run_id.strip() else None
             try:
-                msg = runners.cancel_call(root, body.get("id"), body.get("reason", ""))
+                msg = runners.cancel_call(root, body.get("id"), body.get("reason", ""), run_id=run_id)
             except runners.RunConflict as exc:
                 self._send_json(409, {"ok": False, "error": str(exc)})
             except ValueError:
@@ -232,15 +237,65 @@ def make_handler_class(
             else:
                 self._send_json(200, {"ok": True, "id": msg["id"], "status": msg["status"]})
 
+        def _followup_call(self, body: dict[str, Any]) -> None:
+            msg_id = body.get("id")
+            if not isinstance(msg_id, str) or not msg_id.strip():
+                self._send_json(400, {"ok": False, "error": "缺少有效的 id 参数"})
+                return
+            raw_run_id = body.get("run_id")
+            if raw_run_id is not None and not isinstance(raw_run_id, str):
+                self._send_json(400, {"ok": False, "error": "run_id 必须是字符串"})
+                return
+            raw_snap_id = body.get("snapshot_id")
+            if raw_snap_id is not None and not isinstance(raw_snap_id, str):
+                self._send_json(400, {"ok": False, "error": "snapshot_id 必须是字符串"})
+                return
+            run_id = raw_run_id.strip() if isinstance(raw_run_id, str) and raw_run_id.strip() else None
+            snap_id = raw_snap_id.strip() if isinstance(raw_snap_id, str) and raw_snap_id.strip() else None
+            try:
+                res = runners.ack_delivery(
+                    root,
+                    msg_id.strip(),
+                    run_id=run_id,
+                    snapshot_id=snap_id,
+                    acked_by="user",
+                )
+            except runners.RunConflict as exc:
+                self._send_json(409, {"ok": False, "error": str(exc), "error_code": exc.code})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except RuntimeError:
+                self._send_json(409, {"ok": False, "error": "请求处理失败"})
+            except Exception:
+                self._send_json(500, {"ok": False, "error": "请求处理失败"})
+            else:
+                run_rec = res["run"]
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "id": res["id"],
+                        "run_id": res["run_id"],
+                        "snapshot_id": run_rec.get("snapshot_id"),
+                        "already_acked": bool(res["already_acked"]),
+                        "acked_at": run_rec.get("acked_at"),
+                        "acked_by": run_rec.get("acked_by"),
+                        "delivery_state": "picked_up",
+                    },
+                )
+
         def do_POST(self) -> None:
             path = urlparse(self.path or "/").path
-            if path not in ("/api/cancel", "/api/projects", "/api/projects/update"):
+            if path not in ("/api/cancel", "/api/followup", "/api/projects", "/api/projects/update"):
                 self._send_json(404, {"ok": False, "error": "未知路径"})
                 return
             try:
                 body = self._read_json_body()
                 if path == "/api/cancel":
                     self._cancel_call(body)
+                    return
+                if path == "/api/followup":
+                    self._followup_call(body)
                     return
                 if path == "/api/projects/update":
                     kwargs: dict[str, Any] = {}
@@ -363,8 +418,15 @@ def make_handler_class(
                     if not msg_id or not slot:
                         self._send_json(400, {"ok": False, "error": "缺少 id 或 slot 参数"})
                         return
-                    payload = overlay_data.read_safe_preview(root, msg_id, slot)
+                    payload = overlay_data.read_safe_preview(root, msg_id, slot, run_id=first("run_id"))
                     self._send_json(200, payload)
+                    return
+
+                if path == "/api/summary":
+                    proj_id = first("project") or projects.DEFAULT_ID
+                    refresh_flag = (first("refresh") or "").strip().lower() in ("1", "true", "yes")
+                    payload = projects.read_project_summary(root, proj_id, refresh=refresh_flag)
+                    self._send_json(200, {"ok": True, **payload})
                     return
 
                 if path == "/api/quota":

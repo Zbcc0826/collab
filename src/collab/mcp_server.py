@@ -1940,6 +1940,9 @@ class CollabMCPServer:
             cur_run = schema.get_run_record(cur_msg, run_id)
             return cur_msg, cur_run
 
+        if wait_handle is not None and wait_handle.is_cancelled():
+            return _tool_ok("等待已取消", {"delivery_mode": "cancelled_wait", "id": message_id, "run_id": run_id})
+
         cur_msg, cur_run = _read_snapshot()
         cur_status = str((cur_run or {}).get("status") or cur_msg.get("status") or "")
         if cur_status in schema.TERMINAL_STATUSES:

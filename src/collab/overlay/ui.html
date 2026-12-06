@@ -86,6 +86,17 @@ body:not(.collapsed) #hud.narrow-top .brand{display:none}
   display:flex;align-items:center;justify-content:center;pointer-events:none;box-shadow:0 1px 4px rgba(0,0,0,.45);
 }
 .ch-btn .usage-badge.has-usage{background:#0369a1;border-color:rgba(125,211,252,.72);color:#f0f9ff}
+.ch-btn .pickup-badge{
+  position:absolute;bottom:-4px;right:-4px;z-index:5;min-width:14px;height:14px;padding:0 3.5px;border-radius:999px;
+  background:#d97706;border:1.5px solid rgba(16,19,26,.96);color:#fffbeb;
+  font-family:var(--mono);font-size:8.5px;font-weight:800;line-height:11px;font-variant-numeric:tabular-nums;
+  display:flex;align-items:center;justify-content:center;pointer-events:none;box-shadow:0 1px 5px rgba(217,119,6,.65);
+}
+.qp-pickup{
+  font-size:11px;font-weight:600;color:#fde68a;background:rgba(217,119,6,.18);
+  border:1px solid rgba(251,191,36,.45);border-radius:7px;padding:5px 7px;margin-bottom:7px;line-height:1.4;
+  display:flex;align-items:center;justify-content:space-between;gap:6px;
+}
 /* Hover Codex-style Quota Popover */
 #qpop{
   position:absolute;top:50px;right:10px;width:226px;max-width:calc(100% - 20px);z-index:40;display:none;
@@ -198,10 +209,44 @@ body:not(.collapsed) #hud.narrow-bar #project{
 .tag.verdict{background:rgba(52,211,153,.15);border-color:rgba(52,211,153,.45);color:#a7f3d0;font-weight:600}
 .tag.sid{font-family:var(--mono);color:var(--fg3);border-color:transparent;background:rgba(255,255,255,.04)}
 .tag.st-pending{background:rgba(251,191,36,.15);border-color:rgba(251,191,36,.48);color:#fde68a;font-weight:600}
-.tag.st-running{background:rgba(56,189,248,.18);border-color:rgba(56,189,248,.58);color:#7dd3fc;font-weight:600}
+.tag.st-starting,.tag.st-running{background:rgba(56,189,248,.18);border-color:rgba(56,189,248,.58);color:#7dd3fc;font-weight:600}
 .tag.st-done{background:rgba(52,211,153,.15);border-color:rgba(52,211,153,.48);color:#6ee7b7;font-weight:600}
 .tag.st-error{background:rgba(248,113,113,.16);border-color:rgba(248,113,113,.5);color:#fca5a5;font-weight:600}
 .tag.st-cancelling,.tag.st-cancelled{background:rgba(148,163,184,.14);border-color:rgba(148,163,184,.36);color:#94a3b8;font-weight:600}
+.tag.dlv-running{background:rgba(34,211,238,.14);border-color:rgba(34,211,238,.52);color:#67e8f9;font-weight:600}
+.tag.dlv-pickup{background:rgba(217,119,6,.22);border-color:rgba(251,191,36,.62);color:#fef3c7;font-weight:600}
+.tag.dlv-acked{background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.32);color:#a7f3d0}
+.tag.manual-tag{background:rgba(148,163,184,.12);border-color:rgba(148,163,184,.38);color:#cbd5e1}
+.pickup-hint{font-size:10.5px;color:#fde68a;background:rgba(217,119,6,.12);border:1px solid rgba(251,191,36,.28);border-radius:6px;padding:3px 7px;line-height:1.4}
+.older-hint{font-size:10px;color:#cbd5e1;opacity:.85}
+#pickup-bar{
+  flex-shrink:0;display:none;align-items:center;gap:6px;padding:5px 10px;overflow-x:auto;scrollbar-width:none;
+  background:rgba(217,119,6,.11);border-bottom:1px solid rgba(251,191,36,.28);font-size:11px;color:#fef3c7;
+}
+#pickup-bar.open{display:flex}
+#pickup-bar::-webkit-scrollbar{display:none}
+.pbar-title{font-weight:600;white-space:nowrap;color:#fde68a;font-size:10.5px}
+.pill.amber.on{background:rgba(245,158,11,.28);border-color:rgba(251,191,36,.72);color:#fffbeb}
+#recent-bar{
+  flex-shrink:0;display:none;flex-direction:column;border-top:1px solid rgba(255,255,255,.08);
+  background:rgba(15,23,42,.55);font-size:11px;
+}
+#recent-bar.open{display:flex}
+.rbar-hd{
+  width:100%;border:0;background:transparent;color:var(--fg2);padding:5px 10px;display:flex;align-items:center;justify-content:space-between;
+  cursor:pointer;font-size:10.5px;font-weight:600;
+}
+.rbar-hd:hover{background:rgba(255,255,255,.04);color:var(--fg)}
+.rbar-list{display:none;flex-direction:column;gap:4px;max-height:132px;overflow-y:auto;padding:0 9px 7px}
+#recent-bar.expanded .rbar-list{display:flex}
+.rbar-item{
+  display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 7px;border-radius:7px;
+  background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);
+}
+.rbar-meta{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg2);font-size:10.5px}
+.rbar-acts{display:flex;align-items:center;gap:4px;flex-shrink:0}
+.drawer-note{font-size:10.5px;color:var(--fg3);margin-top:8px;line-height:1.45;border-top:1px solid rgba(255,255,255,.08);padding-top:7px}
+.drawer-ok{color:#6ee7b7;font-size:10.5px;margin-top:4px}
 .msg.kind-review,.msg.kind-reply,.msg.kind-report{margin-left:14px;border-radius:14px 14px 14px 4px;background:rgba(129,140,248,.08);border:1px solid rgba(129,140,248,.24);border-left:3px solid #818cf8}
 .msg.kind-report.st-done{background:rgba(52,211,153,.06);border-color:rgba(52,211,153,.24);border-left:3px solid var(--green)}
 .msg.kind-report.st-error{background:rgba(248,113,113,.07);border-color:rgba(248,113,113,.28);border-left:3px solid var(--red)}
@@ -240,6 +285,8 @@ body:not(.collapsed) #hud.narrow-foot .pulse-label{display:none}
 body.desktop-mode.collapsed #hud{height:38px;border-radius:999px;background:rgba(16,19,26,.9)}
 body.desktop-mode.collapsed #topbar{height:38px;border-bottom:0;padding:0 9px 0 11px}
 body.desktop-mode.collapsed #statbar,
+body.desktop-mode.collapsed #pickup-bar,
+body.desktop-mode.collapsed #recent-bar,
 body.desktop-mode.collapsed #feed,
 body.desktop-mode.collapsed #footer,
 body.desktop-mode.collapsed #qpop,
@@ -310,6 +357,9 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       </button>
     </div>
     <div class="acts">
+      <button id="btn-summary" class="ibtn" title="项目摘要" aria-label="项目摘要">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2.5h10v11H3z"/><path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3.5"/></svg>
+      </button>
       <button id="btn-filter" class="ibtn" title="筛选" aria-label="筛选">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h12l-4.5 5.2v4.3l-3 1.5V8.2L2 3z"/></svg>
       </button>
@@ -319,7 +369,9 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     </div>
   </div>
   <div id="fpop"></div>
+  <div id="pickup-bar"></div>
   <main id="feed"><div class="empty">加载中…</div></main>
+  <section id="recent-bar"></section>
   <footer id="footer" title="等待同步…">
     <span id="stats">待 0 · 跑 0 · 完 0 · 错 0</span>
     <span id="pulse-wrap"><span class="pulse-label">建议间隔</span><span id="pulse-backoff">--</span></span>
@@ -371,7 +423,44 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   const storeSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
   const storeDel = k => { try { localStorage.removeItem(k); } catch {} };
 
-  const state = { filters: { to: '', kind: '', status: '' }, channels: [], recipients: new Set(), confirmMap: new Map(), qHover: null, qTimer: null, project: storeGet('collab-project') || 'default', viewer: storeGet('collab-viewer') || '', projects: [], agents: [], projSig: '', msgSeq: 0, pulseSeq: 0, refreshing: false, refreshQueued: false, pollTimer: null };
+  const state = {
+    filters: { to: '', kind: '', status: '' }, pickupFromFilter: '',
+    channels: [], recipients: new Set(), confirmMap: new Map(),
+    qHover: null, qTimer: null, project: storeGet('collab-project') || 'default',
+    viewer: storeGet('collab-viewer') || '', projects: [], agents: [],
+    pickupCountsByFrom: {}, deliveryCounts: {}, recentDeliveries: [], recentExpanded: false,
+    allMessages: [], projSig: '', msgSeq: 0, pulseSeq: 0, refreshing: false, refreshQueued: false, pollTimer: null
+  };
+  const CANCEL_WAIT_NOTE = '客户端取消等待 ≠ 中止任务；如需强制中止后台执行请调用 collab_cancel(id, run_id) 或点击「中止」按钮。';
+  function copyText(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+    }
+    fallbackCopy(text);
+    return Promise.resolve();
+  }
+  function fallbackCopy(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch {}
+    ta.remove();
+  }
+  function pickupPromptFor(item) {
+    const fromId = item?.from || '<from>';
+    const runPart = item?.run_id ? `, run_id="${item.run_id}"` : '';
+    return `请切换到 ${fromId} 会话，先调用 collab_pickup(id="${item.id}"${runPart}) 查看交付成果，核对无误后再传 ack=true 确认查收。`;
+  }
+  function elapsedLabel(startedAt) {
+    if (!startedAt) return '';
+    const ms = Date.now() - Date.parse(startedAt);
+    if (!isFinite(ms) || ms < 0) return '';
+    const sec = Math.floor(ms / 1000);
+    return sec >= 60 ? `${Math.floor(sec / 60)}m${sec % 60}s` : `${sec}s`;
+  }
   const cancelRequests = new Set();
   const cancelErrors = new Map();
   const PALETTE = { agy: '#6366f1', codex: '#10b981', api: '#f59e0b', user: '#38bdf8' };
@@ -486,6 +575,12 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
         uBadge.setAttribute('aria-hidden', 'true');
         btn.append(uBadge);
       }
+      const pCount = Number(state.pickupCountsByFrom[ch.id] || 0);
+      if (pCount > 0) {
+        const pBadge = el('span', 'pickup-badge', pCount > 99 ? '99+' : String(pCount));
+        pBadge.title = `待 ${ch.id} 查收：${pCount}`;
+        btn.append(pBadge);
+      }
       btn.addEventListener('mouseenter', () => showQPop(ch, btn));
       btn.addEventListener('mouseleave', scheduleHideQPop);
       btn.addEventListener('click', () => { hideQPop(); openQuotaModal(ch.id); });
@@ -504,6 +599,23 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     if (ch.available === false) {
       const hhmm = formatRecoverHHMM(ch.availableAt);
       pop.append(el('div', 'qp-alert', `状态：额度已耗尽（暂不可用，预计 ${hhmm} 恢复）`));
+    }
+    const pCount = Number(state.pickupCountsByFrom[ch.id] || 0);
+    if (pCount > 0) {
+      const pNotice = el('div', 'qp-pickup');
+      pNotice.append(el('span', '', `待 ${ch.id} 查收：${pCount} 项`));
+      const pFilter = el('button', 'cbtn', '查看');
+      pFilter.type = 'button';
+      pFilter.addEventListener('click', e => {
+        e.stopPropagation();
+        hideQPop();
+        state.pickupFromFilter = ch.id;
+        updateFilterBtn();
+        renderPickupBar();
+        renderMessages(state.allMessages);
+      });
+      pNotice.append(pFilter);
+      pop.append(pNotice);
     }
     pop.append(el('div', 'qp-title', ch.label), el('div', 'qp-src', `额度来源：${ch.status}`), el('div', 'qp-div'));
     const addRow = (k, v) => { const r = el('div', 'qp-row'); r.append(el('span', '', k), el('span', '', v)); pop.append(r); };
@@ -665,7 +777,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     const groups = [
       ['@收件人', 'to', [['', '全部'], ...[...state.recipients].map(r => [r, `@${r}`])]],
       ['类型', 'kind', [['', '全部'], ['call', 'call'], ['review', 'review'], ['reply', 'reply'], ['report', 'report']]],
-      ['状态', 'status', [['', '全部'], ['pending', '待办'], ['running', '运行'], ['done', '完成'], ['error', '出错'], ['cancelling', '已请求中止'], ['cancelled', '已中止']]]
+      ['状态', 'status', [['', '全部'], ['pending', '待办'], ['starting', '启动中'], ['running', '运行'], ['done', '完成'], ['error', '出错'], ['cancelling', '已请求中止'], ['cancelled', '已中止']]]
     ];
     for (const [label, key, opts] of groups) {
       const g = el('div', 'fg');
@@ -681,7 +793,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     }
   }
   function updateFilterBtn() {
-    const active = Boolean(state.filters.to || state.filters.kind || state.filters.status || state.viewer);
+    const active = Boolean(state.filters.to || state.filters.kind || state.filters.status || state.viewer || state.pickupFromFilter);
     $('btn-filter').classList.toggle('filtered', active);
   }
   $('btn-filter').addEventListener('click', e => {
@@ -694,17 +806,235 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     if (!$('fpop').contains(e.target) && e.target !== $('btn-filter')) { $('fpop').classList.remove('open'); $('btn-filter').classList.remove('on'); }
   });
 
-  async function openPreview(id, slot, label) {
-    openModal(`${label}预览 #${String(id).slice(0, 6)}`, el('div', 'mpre', '加载中…'));
+  async function openPreview(id, slot, label, runId = null) {
+    openModal(`${label}预览 #${String(id).slice(-6)}`, el('div', 'mpre', '加载中…'));
     try {
-      const r = await fetch(`/api/preview?id=${encodeURIComponent(id)}&slot=${encodeURIComponent(slot)}`);
+      const qp = new URLSearchParams({ id, slot });
+      if (runId) qp.set('run_id', runId);
+      const r = await fetch(`/api/preview?${qp}`);
       const ct = r.headers.get('content-type') || '';
       let txt = ct.includes('json') ? await r.json() : await r.text();
-      if (txt && typeof txt === 'object') txt = txt.content ?? txt.text ?? txt.preview ?? txt.body ?? JSON.stringify(txt, null, 2);
+      if (txt && typeof txt === 'object') txt = txt.content ?? txt.text ?? txt.preview ?? txt.body ?? (txt.reason ? `不可用：${txt.reason}` : JSON.stringify(txt, null, 2));
       $('mcontent').replaceChildren(el('pre', 'mpre', String(txt || '（空内容）')));
     } catch (err) {
       $('mcontent').replaceChildren(el('pre', 'mpre', `预览加载失败：${err.message}`));
     }
+  }
+
+  async function openProjectSummary(refreshFlag = false) {
+    const projId = state.project || 'default';
+    openModal(`项目摘要 · ${projId}`, el('div', 'mpre', '生成摘要中…'));
+    try {
+      const qp = new URLSearchParams({ project: projId });
+      if (refreshFlag) qp.set('refresh', '1');
+      const r = await fetch(`/api/summary?${qp}`);
+      const data = await r.json();
+      const wrap = el('div');
+      const acts = el('div', 'm-acts');
+      const bRef = el('button', 'cbtn', '强制重算摘要');
+      bRef.type = 'button';
+      bRef.addEventListener('click', () => openProjectSummary(true));
+      const bCopy = el('button', 'cbtn', '复制摘要');
+      bCopy.type = 'button';
+      bCopy.addEventListener('click', () => { copyText(String(data.text || '')); bCopy.textContent = '已复制'; });
+      acts.append(bRef, bCopy);
+      wrap.append(acts, el('pre', 'mpre', String(data.text || data.error || '（无内容）')));
+      $('mcontent').replaceChildren(wrap);
+    } catch (err) {
+      $('mcontent').replaceChildren(el('pre', 'mpre', `摘要加载失败：${err.message}`));
+    }
+  }
+
+  function openDeliveryDrawer(msg, initialRunId = null) {
+    const runs = Array.isArray(msg?.runs) && msg.runs.length ? msg.runs : [msg];
+    let selectedRun = (initialRunId && runs.find(r => r.run_id === initialRunId)) || runs[runs.length - 1];
+    const renderBody = async () => {
+      const wrap = el('div');
+      if (runs.length > 1) {
+        const tabs = el('div', 'qtabs');
+        for (const r of [...runs].reverse()) {
+          const dLabel = r.delivery_label || r.status || '-';
+          const tab = el('button', `qtab${r.run_id === selectedRun.run_id ? ' on' : ''}`, `${String(r.run_id || '').slice(-8)} · ${dLabel}`);
+          tab.type = 'button';
+          tab.addEventListener('click', () => { selectedRun = r; renderBody(); });
+          tabs.append(tab);
+        }
+        wrap.append(tabs);
+      }
+      const runId = selectedRun?.run_id || msg?.run_id || null;
+      const snapId = selectedRun?.snapshot_id || msg?.snapshot_id || null;
+      const dState = selectedRun?.delivery_state || msg?.delivery_state || 'none';
+      const card = el('div', 'qcard focused');
+      const addRow = (k, v) => { const row = el('div', 'qp-row'); row.append(el('span', '', k), el('span', '', String(v ?? '-'))); card.append(row); };
+      addRow('工单 ID', msg.id);
+      addRow('发起 -> 执行', `${msg.from} -> ${msg.to}`);
+      addRow('轮次 run_id', runId || '（历史旧轮）');
+      addRow('快照 snapshot_id', snapId || '-');
+      addRow('交付状态', selectedRun?.delivery_label || selectedRun?.status || msg.state_label || '-');
+      if (selectedRun?.acked_at) addRow('查收确认', `${selectedRun.acked_by || 'user'} @ ${selectedRun.acked_at}`);
+      wrap.append(card);
+
+      const promptBox = el('div', 'qcard');
+      const promptTxt = pickupPromptFor({ id: msg.id, from: msg.from, run_id: runId });
+      promptBox.append(el('div', 'qsec-h', '查收口令'), el('pre', 'mpre', promptTxt));
+      wrap.append(promptBox);
+
+      const acts = el('div', 'm-acts');
+      const btnCopy = el('button', 'cbtn', '一键复制查收口令');
+      btnCopy.type = 'button';
+      btnCopy.addEventListener('click', () => {
+        copyText(promptTxt);
+        btnCopy.textContent = '已复制口令';
+        setTimeout(() => { btnCopy.textContent = '一键复制查收口令'; }, 1500);
+      });
+      acts.append(btnCopy);
+
+      const previewPre = el('pre', 'mpre', selectedRun?.summary ? `摘要：${selectedRun.summary}\n\n正在加载脱敏预览…` : '正在加载脱敏预览…');
+      const loadSlot = async slot => {
+        previewPre.textContent = '加载中…';
+        try {
+          const qp = new URLSearchParams({ id: msg.id, slot });
+          if (runId) qp.set('run_id', runId);
+          const r = await fetch(`/api/preview?${qp}`);
+          const data = await r.json();
+          const head = selectedRun?.summary ? `摘要：${selectedRun.summary}\n${'─'.repeat(24)}\n` : '';
+          previewPre.textContent = data.available ? `${head}${data.text || ''}` : `${head}不可用：${data.reason || '暂无内容'}`;
+        } catch (err) {
+          previewPre.textContent = `预览失败：${err.message}`;
+        }
+      };
+
+      const btnSnap = el('button', 'cbtn', '预览脱敏交付');
+      btnSnap.type = 'button';
+      btnSnap.addEventListener('click', () => loadSlot(runId ? 'snapshot' : 'output'));
+      const btnLog = el('button', 'cbtn', '预览运行日志');
+      btnLog.type = 'button';
+      btnLog.addEventListener('click', () => loadSlot('runner_log'));
+      acts.append(btnSnap, btnLog);
+
+      const statusMsg = el('div', 'drawer-ok', '');
+      const errMsg = el('div', 'cancel-error', '');
+      if (dState === 'awaiting_pickup' && runId) {
+        const btnFollow = el('button', 'cbtn confirm', '标记已跟进');
+        btnFollow.type = 'button';
+        btnFollow.addEventListener('click', async () => {
+          btnFollow.disabled = true;
+          errMsg.textContent = '';
+          try {
+            const resp = await fetch('/api/followup', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: msg.id, run_id: runId, snapshot_id: snapId }),
+            });
+            const res = await resp.json();
+            if (!resp.ok || !res.ok) {
+              errMsg.textContent = res.error || '标记失败';
+              btnFollow.disabled = false;
+              return;
+            }
+            selectedRun.delivery_state = 'picked_up';
+            selectedRun.delivery_label = '已查收';
+            selectedRun.acked_at = res.acked_at;
+            selectedRun.acked_by = res.acked_by;
+            await fetchMessages();
+            renderBody();
+          } catch {
+            errMsg.textContent = '标记已跟进失败';
+            btnFollow.disabled = false;
+          }
+        });
+        acts.append(btnFollow);
+      }
+      wrap.append(acts, statusMsg, errMsg, el('div', 'qsec-h', '脱敏交付与回执预览'), previewPre, el('div', 'drawer-note', CANCEL_WAIT_NOTE));
+      openModal(`交付详情 · ${msg.subject || msg.id}`, wrap);
+      loadSlot(runId ? 'snapshot' : 'output');
+    };
+    renderBody();
+  }
+
+  function renderPickupBar() {
+    const bar = $('pickup-bar');
+    if (!bar) return;
+    bar.replaceChildren();
+    const entries = Object.entries(state.pickupCountsByFrom || {}).filter(([, c]) => Number(c) > 0);
+    if (!entries.length) {
+      bar.classList.remove('open');
+      if (state.pickupFromFilter) { state.pickupFromFilter = ''; updateFilterBtn(); }
+      return;
+    }
+    bar.classList.add('open');
+    const total = entries.reduce((acc, [, c]) => acc + Number(c), 0);
+    bar.append(el('span', 'pbar-title', `待查收 (${total}):`));
+    const allPill = el('button', `pill amber${!state.pickupFromFilter ? ' on' : ''}`, '全部');
+    allPill.type = 'button';
+    allPill.addEventListener('click', () => {
+      state.pickupFromFilter = '';
+      updateFilterBtn();
+      renderPickupBar();
+      renderMessages(state.allMessages);
+    });
+    bar.append(allPill);
+    for (const [agent, cnt] of entries) {
+      const p = el('button', `pill amber${state.pickupFromFilter === agent ? ' on' : ''}`, `${agent} · ${cnt}`);
+      p.type = 'button';
+      p.addEventListener('click', () => {
+        state.pickupFromFilter = state.pickupFromFilter === agent ? '' : agent;
+        updateFilterBtn();
+        renderPickupBar();
+        renderMessages(state.allMessages);
+      });
+      bar.append(p);
+    }
+  }
+
+  function renderRecentBar() {
+    const sec = $('recent-bar');
+    if (!sec) return;
+    sec.replaceChildren();
+    const items = Array.isArray(state.recentDeliveries) ? state.recentDeliveries : [];
+    if (!items.length) {
+      sec.classList.remove('open', 'expanded');
+      return;
+    }
+    sec.classList.add('open');
+    sec.classList.toggle('expanded', state.recentExpanded);
+    const hd = el('button', 'rbar-hd');
+    hd.type = 'button';
+    hd.append(
+      el('span', '', `最近交付 (${items.length})`),
+      el('span', '', state.recentExpanded ? '收起 ▴' : '展开兜底入口 ▾')
+    );
+    hd.addEventListener('click', () => {
+      state.recentExpanded = !state.recentExpanded;
+      sec.classList.toggle('expanded', state.recentExpanded);
+      hd.lastChild.textContent = state.recentExpanded ? '收起 ▴' : '展开兜底入口 ▾';
+    });
+    const listWrap = el('div', 'rbar-list');
+    for (const d of items.slice(0, 8)) {
+      const row = el('div', 'rbar-item');
+      const dTag = d.delivery_state === 'awaiting_pickup' ? `待${d.from}查收` : (d.delivery_state === 'picked_up' ? '已查收' : (d.status || '终态'));
+      const act = d.followup_activity || {};
+      const actTxt = (act.reviews || act.replies) ? ` · 评${act.reviews || 0}/回${act.replies || 0}` : '';
+      row.append(el('span', 'rbar-meta', `[${dTag}] ${d.from}->${d.to} · ${d.subject || d.short_id}${actTxt}`));
+      const rActs = el('div', 'rbar-acts');
+      const bView = el('button', 'cbtn', '详情');
+      bView.type = 'button';
+      bView.addEventListener('click', () => {
+        const matched = state.allMessages.find(x => x.id === d.id);
+        openDeliveryDrawer(matched || d, d.run_id || null);
+      });
+      const bCopy = el('button', 'cbtn', '口令');
+      bCopy.type = 'button';
+      bCopy.addEventListener('click', () => {
+        copyText(pickupPromptFor(d));
+        bCopy.textContent = '已复制';
+        setTimeout(() => { bCopy.textContent = '口令'; }, 1200);
+      });
+      rActs.append(bView, bCopy);
+      row.append(rActs);
+      listWrap.append(row);
+    }
+    sec.append(hd, listWrap);
   }
 
   function makeAvatar(from) {
@@ -720,41 +1050,48 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   }
 
   function renderMessages(list) {
-    const counts = { pending: 0, running: 0, done: 0, error: 0, cancelling: 0, cancelled: 0 };
-    for (const m of list) {
+    state.allMessages = Array.isArray(list) ? list : [];
+    const counts = { pending: 0, starting: 0, running: 0, done: 0, error: 0, cancelling: 0, cancelled: 0 };
+    for (const m of state.allMessages) {
       const st = String(m.state || m.status || '').toLowerCase();
       if (m.kind === 'call' && st in counts) counts[st]++;
       if (m.to) state.recipients.add(String(m.to).toLowerCase());
       if (m.from) state.recipients.add(String(m.from).toLowerCase());
     }
-    const sum = `待 ${counts.pending} · 跑 ${counts.running} · 完 ${counts.done} · 错 ${counts.error}${counts.cancelling ? ` · 已请求中止 ${counts.cancelling}` : ''}${counts.cancelled ? ` · 止 ${counts.cancelled}` : ''}`;
+    const activeRunCnt = counts.running + counts.starting;
+    const sum = `待 ${counts.pending} · 跑 ${activeRunCnt} · 完 ${counts.done} · 错 ${counts.error}${counts.cancelling ? ` · 已请求中止 ${counts.cancelling}` : ''}${counts.cancelled ? ` · 止 ${counts.cancelled}` : ''}`;
     $('stats').textContent = sum;
     $('stats').title = sum;
     $('mini-summary').textContent = sum;
     const dot = $('sdot');
-    dot.className = `dot${counts.error ? ' err' : counts.running ? ' busy' : ''}`;
+    dot.className = `dot${counts.error ? ' err' : activeRunCnt ? ' busy' : ''}`;
+
+    const visibleList = state.pickupFromFilter
+      ? state.allMessages.filter(m => m.kind === 'call' && m.from === state.pickupFromFilter && (m.delivery_state === 'awaiting_pickup' || m.has_unacked_older_runs))
+      : state.allMessages;
 
     const feed = $('feed');
     const keepBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 28;
     feed.replaceChildren();
-    if (!list.length) { feed.append(el('div', 'empty', '暂无符合条件的协作消息')); return; }
+    if (!visibleList.length) { feed.append(el('div', 'empty', '暂无符合条件的协作消息')); return; }
 
     const now = Date.now();
     const laneName = { received: '收到', sent: '发出', other: '项目里其他人的往来' };
     let lastLane = '';
-    for (const m of list) {
+    for (const m of visibleList) {
       if (state.viewer && m.lane && m.lane !== lastLane) {
         lastLane = m.lane;
         feed.append(el('div', 'lane-h', laneName[m.lane] || m.lane));
       }
       const st = String(m.state || m.status || 'done').toLowerCase();
       const kind = String(m.kind || 'call').toLowerCase();
+      const dState = String(m.delivery_state || 'none');
       const card = el('article', `msg kind-${kind} st-${st}`);
       card.append(makeAvatar(m.from));
 
       const mc = el('div', 'mc');
       const mh = el('div', 'mh');
-      if (st === 'running') mh.append(el('span', 'spin-ring'));
+      if (st === 'running' || st === 'starting') mh.append(el('span', 'spin-ring'));
       mh.append(el('span', 'm-from', String(m.from || 'unknown')));
       if (m.to) mh.append(el('span', 'tag at', `@${m.to}`));
       if (kind === 'review' || kind === 'reply') {
@@ -766,9 +1103,27 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
         mh.append(el('span', 'tag sid', `#${m.target_short_id || m.short_id || String(m.id || '').slice(-8)}`));
       } else {
         mh.append(el('span', `tag st-${st}`, m.state_label || kind));
+        if (dState === 'running_async') {
+          const elap = elapsedLabel(m.started_at);
+          mh.append(el('span', 'tag dlv-running', elap ? `后台异步运行中 · ${elap}` : '后台异步运行中'));
+        } else if (dState === 'awaiting_pickup') {
+          mh.append(el('span', 'tag dlv-pickup', `待 ${m.from} 查收 · ${m.state_label || st}`));
+        } else if (dState === 'picked_up') {
+          mh.append(el('span', 'tag dlv-acked', '已查收'));
+        }
+        if (m.dispatch_mode === 'manual' && st === 'pending') {
+          mh.append(el('span', 'tag manual-tag', '手动 · 待推进'));
+        }
       }
       if (m.time || m.created_at) mh.append(el('span', 'm-time', String(m.time || m.created_at).replace(/^.*T/, '').slice(0, 8)));
       mc.append(mh);
+
+      if (kind === 'call' && dState === 'awaiting_pickup') {
+        mc.append(el('div', 'pickup-hint', `${m.to} 已完成/结束 ${m.from} 派发的任务（状态：${m.state_label || st}），请切回 ${m.from} 会话查收或确认`));
+      }
+      if (kind === 'call' && m.has_unacked_older_runs) {
+        mc.append(el('div', 'older-hint', '另含未确认的历史运行轮次，点击「交付」可切换轮次查看'));
+      }
 
       if (kind === 'report') {
         const refLabel = m.target_subject || m.target_short_id || m.target_id || '';
@@ -798,10 +1153,26 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
         const bTask = el('button', 'cbtn', '任务'); bTask.type = 'button';
         bTask.addEventListener('click', () => openPreview(m.id, 'input', '任务'));
         const bOut = el('button', 'cbtn', '产出'); bOut.type = 'button';
-        bOut.addEventListener('click', () => openPreview(m.id, 'output', '产出'));
+        bOut.addEventListener('click', () => openPreview(m.id, m.run_id ? 'snapshot' : 'output', '产出', m.run_id || null));
         acts.append(bTask, bOut);
+        if ((Array.isArray(m.runs) && m.runs.length) || ['done', 'error', 'cancelled'].includes(st)) {
+          const bDlv = el('button', 'cbtn', dState === 'awaiting_pickup' ? '查收/确认' : '交付');
+          bDlv.type = 'button';
+          bDlv.addEventListener('click', () => openDeliveryDrawer(m, m.run_id || null));
+          acts.append(bDlv);
+        }
+        if (m.dispatch_mode === 'manual' && st === 'pending') {
+          const bManual = el('button', 'cbtn', '复制 run');
+          bManual.type = 'button';
+          bManual.addEventListener('click', () => {
+            copyText(`collab run ${m.id}`);
+            bManual.textContent = '已复制';
+            setTimeout(() => { bManual.textContent = '复制 run'; }, 1200);
+          });
+          acts.append(bManual);
+        }
       }
-      if (kind === 'call' && ['pending', 'running', 'cancelling'].includes(st)) {
+      if (kind === 'call' && ['pending', 'starting', 'running', 'cancelling'].includes(st)) {
         const retry = st === 'cancelling';
         const label = retry ? '重新探测' : '中止';
         const busyLabel = retry ? '探测中…' : '中止中…';
@@ -831,8 +1202,9 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
           error.textContent = '';
           bCan.disabled = true; bCan.className = 'cbtn danger'; bCan.textContent = busyLabel;
           try {
+            const cancelPayload = m.run_id ? { id: m.id, run_id: m.run_id } : { id: m.id };
             const response = await fetch('/api/cancel', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: m.id })
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cancelPayload)
             });
             const data = await response.json();
             if (!response.ok || !data.ok) cancelErrors.set(m.id, data.error || '中止请求失败');
@@ -1043,6 +1415,12 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       const data = await r.json();
       if (seq !== state.msgSeq || reqProj !== (state.project || 'default') || reqViewer !== (state.viewer || '')) return;
       if (Array.isArray(data.agents)) state.recipients = new Set(data.agents);
+      state.pickupCountsByFrom = (data.pickup_counts_by_from && typeof data.pickup_counts_by_from === 'object') ? data.pickup_counts_by_from : {};
+      state.deliveryCounts = (data.delivery_counts && typeof data.delivery_counts === 'object') ? data.delivery_counts : {};
+      state.recentDeliveries = Array.isArray(data.recent_deliveries) ? data.recent_deliveries : [];
+      renderPickupBar();
+      renderRecentBar();
+      if (state.channels.length) renderChannels(state.channels);
       renderMessages(Array.isArray(data) ? data : (data.messages || data.items || []));
     } catch {}
   }
@@ -1104,6 +1482,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     }
   }
 
+  $('btn-summary').addEventListener('click', () => openProjectSummary(false));
   $('btn-refresh').addEventListener('click', () => refreshAll(true));
   $('btn-project').addEventListener('click', openCreateProject);
   $('btn-project-edit').addEventListener('click', openEditProject);

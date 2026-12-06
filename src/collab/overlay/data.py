@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import stat
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from collab import availability, helper_models, mail, projects, schema
+from collab import availability, helper_models, mail, projects, runners, schema
 from collab import codex_probe
 
 PREVIEW_MAX_BYTES = 16_384
@@ -19,6 +21,7 @@ DEFAULT_DAILY_TOKENS_CACHE: Path | None = None
 
 CALL_STATE_LABELS = {
     "pending": "等待执行",
+    "starting": "启动中",
     "running": "执行中",
     "done": "已完成",
     "error": "执行失败",
@@ -129,12 +132,139 @@ def build_messages_payload(
     if project is not None:
         all_msgs = [item for item in all_msgs if projects.project_of(item) == project]
     by_id = {m["id"]: m for m in all_msgs}
+    followup_activity: dict[str, dict[str, Any]] = {}
+    rev_to_call: dict[str, str] = {}
+    for m in all_msgs:
+        mkind = m.get("kind")
+        if mkind == "review" and isinstance(m.get("review"), dict):
+            tid = str(m["review"].get("target_id") or "")
+            if tid:
+                act = followup_activity.setdefault(tid, {"reviews": 0, "replies": 0, "latest_verdict": None})
+                act["reviews"] += 1
+                act["latest_verdict"] = m["review"].get("verdict")
+                rev_to_call[str(m.get("id") or "")] = tid
+        elif mkind == "reply" and isinstance(m.get("reply"), dict):
+            rid = str(m["reply"].get("target_id") or "")
+            tid = rev_to_call.get(rid, "")
+            if tid:
+                act = followup_activity.setdefault(tid, {"reviews": 0, "replies": 0, "latest_verdict": None})
+                act["replies"] += 1
 
     counts = {"total": len(all_msgs), **dict.fromkeys(schema.STATUS_FILTERS, 0), "unknown": 0}
+    pickup_counts_by_from: dict[str, int] = {}
+    delivery_counts = {"running_async": 0, "awaiting_pickup": 0, "picked_up": 0, "manual_pending": 0}
+    pending_pickups_rows: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
+    recent_deliveries_rows: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
+
+    def _compact_run(msg: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
+        dstate = schema.project_delivery_state(msg, run)
+        r_started = run.get("started_at") or msg.get("started_at")
+        r_finished = run.get("finished_at") or msg.get("finished_at")
+        rs_ep = _parse_iso_epoch(r_started)
+        rf_ep = _parse_iso_epoch(r_finished)
+        dur = int(round(rf_ep - rs_ep)) if rs_ep is not None and rf_ep is not None and rf_ep >= rs_ep else None
+        acked_at = run.get("acked_at")
+        acked_by = run.get("acked_by")
+        runs_list = schema.get_call_runs(msg)
+        if not acked_at and runs_list and run.get("run_id") == runs_list[-1].get("run_id"):
+            acked_at = msg.get("followup_acked_at")
+            acked_by = msg.get("followup_acked_by")
+        return {
+            "run_id": run.get("run_id"),
+            "status": str(run.get("status") or msg.get("status") or ""),
+            "managed": bool(run.get("managed")),
+            "delivery_state": dstate,
+            "delivery_label": schema.DELIVERY_STATE_LABELS.get(dstate, ""),
+            "snapshot_id": run.get("snapshot_id"),
+            "started_at": r_started,
+            "finished_at": r_finished,
+            "duration_sec": dur,
+            "exit_code": run.get("exit_code") if isinstance(run.get("exit_code"), int) else None,
+            "summary": runners._redact_summary(str(run.get("summary") or "")) if run.get("summary") else "",
+            "artifact_available": bool(run.get("artifact_available")),
+            "artifact_bytes": int(run.get("artifact_bytes") or 0),
+            "report_id": run.get("report_id"),
+            "report_delivery_state": run.get("report_delivery_state"),
+            "runner_log_path": run.get("runner_log_path"),
+            "acked_at": acked_at,
+            "acked_by": acked_by,
+        }
+
     for m in all_msgs:
-        if m.get("kind") == "call":
-            st = normalize_call_state(m.get("status"))
-            counts[st] = counts.get(st, 0) + 1
+        if m.get("kind") != "call":
+            continue
+        st = normalize_call_state(m.get("status"))
+        counts[st] = counts.get(st, 0) + 1
+        cblk = m.get("call") if isinstance(m.get("call"), dict) else {}
+        dmode = schema.normalize_dispatch_mode(cblk.get("dispatch_mode"))
+        if st == "pending" and dmode == "manual":
+            delivery_counts["manual_pending"] += 1
+
+        runs = schema.get_call_runs(m)
+        managed_runs = [r for r in runs if r.get("managed")]
+        act = followup_activity.get(m["id"], {"reviews": 0, "replies": 0, "latest_verdict": None})
+        if managed_runs:
+            for r in managed_runs:
+                cr = _compact_run(m, r)
+                dstate = cr["delivery_state"]
+                if dstate in delivery_counts:
+                    delivery_counts[dstate] += 1
+                brief = {
+                    "id": m["id"],
+                    "short_id": m["id"][-8:],
+                    "project": projects.project_of(m),
+                    "subject": m.get("subject") or "",
+                    "from": m["from"],
+                    "to": m["to"],
+                    "cli": cblk.get("cli") or "",
+                    "followup_activity": act,
+                    **cr,
+                }
+                fin = str(cr.get("finished_at") or m.get("created_at") or "")
+                key = (fin, m["id"], str(cr.get("run_id") or ""))
+                if dstate == "awaiting_pickup":
+                    pickup_counts_by_from[m["from"]] = pickup_counts_by_from.get(m["from"], 0) + 1
+                    pending_pickups_rows.append((key, brief))
+                if cr["status"] in schema.TERMINAL_STATUSES:
+                    recent_deliveries_rows.append((key, brief))
+        elif st in schema.TERMINAL_STATUSES:
+            fin = str(m.get("finished_at") or m.get("created_at") or "")
+            recent_deliveries_rows.append(
+                (
+                    (fin, m["id"], ""),
+                    {
+                        "id": m["id"],
+                        "short_id": m["id"][-8:],
+                        "run_id": None,
+                        "project": projects.project_of(m),
+                        "subject": m.get("subject") or "",
+                        "from": m["from"],
+                        "to": m["to"],
+                        "cli": cblk.get("cli") or "",
+                        "status": st,
+                        "managed": False,
+                        "delivery_state": "none",
+                        "delivery_label": "",
+                        "snapshot_id": None,
+                        "started_at": m.get("started_at"),
+                        "finished_at": m.get("finished_at"),
+                        "duration_sec": None,
+                        "exit_code": m.get("exit_code") if isinstance(m.get("exit_code"), int) else None,
+                        "summary": "",
+                        "artifact_available": bool(cblk.get("output_path")),
+                        "artifact_bytes": 0,
+                        "report_id": None,
+                        "report_delivery_state": None,
+                        "runner_log_path": None,
+                        "acked_at": m.get("followup_acked_at"),
+                        "acked_by": m.get("followup_acked_by"),
+                        "followup_activity": act,
+                    },
+                )
+            )
+
+    pending_pickups_rows.sort(key=lambda tup: tup[0], reverse=True)
+    recent_deliveries_rows.sort(key=lambda tup: tup[0], reverse=True)
 
     rendered: list[dict[str, Any]] = []
     for item in all_msgs:
@@ -193,6 +323,30 @@ def build_messages_payload(
             )
             entry["has_error_tail"] = bool(item.get("stderr_tail"))
             entry["tokens_used"] = _parse_codex_tokens(item.get("stderr_tail"))
+            entry["dispatch_mode"] = schema.normalize_dispatch_mode(call_block.get("dispatch_mode"))
+            entry["active_run_id"] = item.get("active_run_id")
+            runs_raw = schema.get_call_runs(item)
+            compact_runs = [_compact_run(item, r) for r in runs_raw]
+            entry["runs"] = compact_runs
+            latest_run_raw = schema.get_run_record(item)
+            latest_run = _compact_run(item, latest_run_raw) if latest_run_raw is not None else None
+            entry["run_id"] = latest_run["run_id"] if latest_run else None
+            entry["snapshot_id"] = latest_run["snapshot_id"] if latest_run else None
+            entry["delivery_state"] = latest_run["delivery_state"] if latest_run else "none"
+            entry["delivery_label"] = latest_run["delivery_label"] if latest_run else ""
+            entry["acked_at"] = latest_run["acked_at"] if latest_run else item.get("followup_acked_at")
+            entry["acked_by"] = latest_run["acked_by"] if latest_run else item.get("followup_acked_by")
+            entry["runner_log_path"] = latest_run["runner_log_path"] if latest_run else None
+            entry["artifact_available"] = latest_run["artifact_available"] if latest_run else bool(call_block.get("output_path"))
+            entry["summary"] = latest_run["summary"] if latest_run else ""
+            latest_rid = entry["run_id"]
+            entry["has_unacked_older_runs"] = any(
+                cr["managed"] and cr["delivery_state"] == "awaiting_pickup" and cr["run_id"] != latest_rid
+                for cr in compact_runs
+            )
+            entry["followup_activity"] = followup_activity.get(
+                item["id"], {"reviews": 0, "replies": 0, "latest_verdict": None}
+            )
         elif msg_kind == "review":
             rev = item.get("review") if isinstance(item.get("review"), dict) else {}
             tid = rev.get("target_id") or ""
@@ -247,46 +401,75 @@ def build_messages_payload(
         "project": project,
         "viewer": viewer,
         "counts": counts,
+        "pickup_counts_by_from": pickup_counts_by_from,
+        "delivery_counts": delivery_counts,
+        "pending_pickups": [item for _, item in pending_pickups_rows[:20]],
+        "recent_deliveries": [item for _, item in recent_deliveries_rows[:16]],
         "messages": rendered,
     }
 
 
-def read_safe_preview(root: Path, message_id: str, slot: str) -> dict[str, Any]:
-    """仅允许按 (message_id, input|output) 安全读取位于 workspace_root 内的普通文本文件。"""
-    if slot not in ("input", "output"):
-        raise ValueError("slot 只能是 input 或 output")
-    _msg_path, message = schema.find_message(root, message_id)
-    if message.get("kind") != "call":
-        raise ValueError("仅支持预览 call 留言的任务或产出文件")
-    call_block = message.get("call") if isinstance(message.get("call"), dict) else {}
-    raw_path = call_block.get("input_path" if slot == "input" else "output_path")
-    if not isinstance(raw_path, str) or not raw_path.strip():
-        return {"ok": False, "available": False, "reason": "路径未记录", "text": ""}
-
-    p = Path(raw_path)
-    if not p.exists():
+def _read_text_fd_chain(root: Path, raw_path: Path, slot: str, message_id: str) -> dict[str, Any]:
+    """基于 O_NOFOLLOW 目录 fd 链安全读取协作目录内文本文件（拦截符号链接/硬链接/目录外路径）。"""
+    resolved_root = root.resolve()
+    try:
+        link_st = os.lstat(raw_path)
+    except FileNotFoundError:
         return {"ok": False, "available": False, "reason": "文件尚未生成", "text": ""}
-    if p.is_symlink():
+    except OSError:
+        return {"ok": False, "available": False, "reason": "读取失败", "text": ""}
+    if stat.S_ISLNK(link_st.st_mode):
         return {"ok": False, "available": False, "reason": "拒绝读取符号链接", "text": ""}
 
-    resolved_root = root.resolve()
-    resolved_target = p.resolve()
-    if resolved_target != resolved_root and resolved_root not in resolved_target.parents:
+    if ".." in raw_path.parts:
         return {"ok": False, "available": False, "reason": "路径超出当前协作目录，摘要不可用", "text": ""}
-    if not resolved_target.is_file():
-        return {"ok": False, "available": False, "reason": "不是普通文件", "text": ""}
-
+    resolved_target = raw_path.resolve()
+    if resolved_target == resolved_root or resolved_root not in resolved_target.parents:
+        return {"ok": False, "available": False, "reason": "路径超出当前协作目录，摘要不可用", "text": ""}
+    rel = resolved_target.relative_to(resolved_root)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        with schema.registry.public_file(resolved_target, "rb") as fh:
-            chunk = fh.read(PREVIEW_MAX_BYTES + 1)
-    except OSError:
+        parent_fd = os.open(resolved_root, dir_flags)
+        try:
+            for part in rel.parts[:-1]:
+                try:
+                    child_fd = os.open(part, dir_flags, dir_fd=parent_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        return {"ok": False, "available": False, "reason": "拒绝读取符号链接", "text": ""}
+                    raise
+                os.close(parent_fd)
+                parent_fd = child_fd
+            fd = os.open(rel.parts[-1], os.O_RDONLY | no_follow, dir_fd=parent_fd)
+            fh = None
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    return {"ok": False, "available": False, "reason": "不是普通文件", "text": ""}
+                if fst.st_nlink != 1 or fst.st_uid != os.geteuid():
+                    return {"ok": False, "available": False, "reason": "拒绝读取非独立普通文件", "text": ""}
+                fh = os.fdopen(fd, "rb")
+                fd = -1
+                with fh:
+                    chunk = fh.read(PREVIEW_MAX_BYTES + 1)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        finally:
+            os.close(parent_fd)
+    except FileNotFoundError:
+        return {"ok": False, "available": False, "reason": "文件尚未生成", "text": ""}
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return {"ok": False, "available": False, "reason": "拒绝读取符号链接", "text": ""}
         return {"ok": False, "available": False, "reason": "读取失败", "text": ""}
 
     if b"\x00" in chunk[:2048]:
         return {"ok": False, "available": False, "reason": "二进制文件不支持文本预览", "text": ""}
 
     truncated = len(chunk) > PREVIEW_MAX_BYTES
-    text = chunk[:PREVIEW_MAX_BYTES].decode("utf-8", errors="replace")
+    text = runners._redact_text(chunk[:PREVIEW_MAX_BYTES].decode("utf-8", errors="replace"))
     return {
         "ok": True,
         "available": True,
@@ -296,6 +479,77 @@ def read_safe_preview(root: Path, message_id: str, slot: str) -> dict[str, Any]:
         "truncated": truncated,
         "text": text,
     }
+
+
+def read_safe_preview(
+    root: Path,
+    message_id: str,
+    slot: str,
+    *,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """按 (message_id, slot[, run_id]) 通过 O_NOFOLLOW fd 链安全读取并脱敏工作区内文本文件。"""
+    if slot not in ("input", "output", "snapshot", "runner_log"):
+        raise ValueError("slot 只能是 input、output、snapshot 或 runner_log")
+    if run_id is not None and run_id != "":
+        run_id = schema.validate_run_id(run_id)
+    else:
+        run_id = None
+    _msg_path, message = schema.find_message(root, message_id)
+    if message.get("kind") != "call":
+        raise ValueError("仅支持预览 call 留言的任务或产出文件")
+    call_block = message.get("call") if isinstance(message.get("call"), dict) else {}
+
+    if slot == "runner_log":
+        target_run = schema.get_run_record(message, run_id)
+        if target_run is None or not target_run.get("runner_log_path"):
+            return {"ok": False, "available": False, "reason": "暂无 runner.log", "text": ""}
+        try:
+            text = runners.read_runner_log(root, str(target_run["runner_log_path"]), max_bytes=PREVIEW_MAX_BYTES)
+        except FileNotFoundError:
+            return {"ok": False, "available": False, "reason": "runner.log 尚未生成", "text": ""}
+        except (OSError, ValueError, PermissionError) as exc:
+            return {"ok": False, "available": False, "reason": str(exc) or "读取失败", "text": ""}
+        return {
+            "ok": True,
+            "available": True,
+            "slot": "runner_log",
+            "message_id": message_id,
+            "run_id": target_run.get("run_id"),
+            "filename": "runner.log",
+            "truncated": len(text.encode("utf-8")) >= PREVIEW_MAX_BYTES,
+            "text": text,
+        }
+
+    if slot == "snapshot":
+        target_run = schema.get_run_record(message, run_id)
+        if target_run is not None:
+            try:
+                slc = runners.read_run_snapshot_slice(
+                    root, message, run_id=str(target_run["run_id"]), offset_chars=0, max_chars=PREVIEW_MAX_BYTES,
+                )
+            except (FileNotFoundError, OSError, ValueError, PermissionError) as exc:
+                return {"ok": False, "available": False, "reason": str(exc) or "读取失败", "text": ""}
+            if not slc["available"]:
+                return {"ok": False, "available": False, "reason": "该轮次无托管快照，可切换查看 output", "text": ""}
+            return {
+                "ok": True,
+                "available": True,
+                "slot": "snapshot",
+                "message_id": message_id,
+                "run_id": slc["run_id"],
+                "snapshot_id": slc["snapshot_id"],
+                "filename": "snapshot.txt",
+                "truncated": bool(slc["has_more"]),
+                "text": str(slc["text"]),
+            }
+        # 历史未托管工单无 runs 清单时兼容回退到 output
+        slot = "output"
+
+    raw_path = call_block.get("input_path" if slot == "input" else "output_path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return {"ok": False, "available": False, "reason": "路径未记录", "text": ""}
+    return _read_text_fd_chain(root, Path(raw_path), slot, message_id)
 
 
 def _load_daily_tokens_cache(cache_path: Path | None) -> dict[str, Any]:
