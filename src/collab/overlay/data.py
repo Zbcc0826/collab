@@ -281,6 +281,8 @@ def build_messages_payload(
                 continue
 
         msg_kind = item["kind"]
+        visibility = schema.effective_visibility(item)
+        is_private = visibility == "participants"
         entry: dict[str, Any] = {
             "id": item["id"],
             "short_id": item["id"][-8:],
@@ -294,6 +296,9 @@ def build_messages_payload(
             "tags": item.get("tags") if isinstance(item.get("tags"), list) else [],
             "relates_to": item.get("relates_to"),
             "project": projects.project_of(item),
+            "visibility": visibility,
+            "is_private": is_private,
+            "visibility_label": "仅双方" if is_private else "项目",
             "lane": mail.lane_for(item, viewer) if viewer else None,
         }
 

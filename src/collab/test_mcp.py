@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
-from collab import adapters, cli, helper_models, mcp_server, projects, registry, runners, schema
+from collab import adapters, cli, helper_models, mail, mcp_server, projects, registry, runners, schema
 
 
 def _encode_content_length(payload: dict[str, Any]) -> bytes:
@@ -862,7 +862,7 @@ class McpServerTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
-    def test_locked_mode_rejects_cross_identity_and_non_participant_access(self) -> None:
+    def test_locked_mode_allows_project_reads_and_restricts_controls(self) -> None:
         projects.ensure_default(self.root)
         private_proj = projects.create_project(self.root, "私密项目", ["codex", "cursor-cli"])["id"]
         codex_srv = mcp_server.CollabMCPServer(self.root, default_agent="codex")
@@ -899,14 +899,18 @@ class McpServerTests(unittest.TestCase):
         # 2) codex -> cursor-cli call in default and another in private_proj
         c_def = codex_srv.call_tool("collab_post_call", {
             "to": "cursor-cli", "cli": "locked-echo", "subject": "默认项目单", "prompt": "hi", "force": True,
+            "body": "项目内可读正文",
         })
         self.assertFalse(c_def["isError"], msg=c_def)
+        self.assertEqual(c_def["structuredContent"]["visibility"], "project")
         def_id = c_def["structuredContent"]["id"]
 
         rev_def = cursor_srv.call_tool("collab_post_review", {
-            "to": "codex", "target_id": def_id, "verdict": "accept", "subject": "评", "comment": "ok", "force": True,
+            "to": "codex", "target_id": def_id, "verdict": "accept", "subject": "评",
+            "comment": "restricted-feedback-example", "visibility": "participants", "force": True,
         })
         self.assertFalse(rev_def["isError"], msg=rev_def)
+        self.assertEqual(rev_def["structuredContent"]["visibility"], "participants")
         for bad_tool, bad_args in (
             ("collab_post_review", {
                 "sender": "codex", "to": "cursor-cli", "target_id": def_id,
@@ -928,17 +932,34 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(c_priv["isError"], msg=c_priv)
         priv_id = c_priv["structuredContent"]["id"]
 
-        # 3) Non-participant locked agy cannot read/list/context-load/run/cancel codex<->cursor-cli calls
-        listed = agy_srv.call_tool("collab_list_messages", {})
-        self.assertFalse(listed["isError"], msg=listed)
-        self.assertEqual(listed["structuredContent"]["messages"], [])
-        self.assertTrue(agy_srv.call_tool("collab_list_messages", {"sender": "codex", "to": "cursor-cli"})["isError"])
-        self.assertTrue(agy_srv.call_tool("collab_show_message", {"id": def_id})["isError"])
-        self.assertTrue(agy_srv.call_tool("collab_context", {"project": "default", "load": [def_id]})["isError"])
-        self.assertTrue(agy_srv.call_tool("collab_run", {"id": def_id})["isError"])
-        self.assertTrue(agy_srv.call_tool("collab_cancel", {"id": def_id})["isError"])
-        self.assertTrue(agy_srv.call_tool("collab_context", {"project": private_proj})["isError"])
-        self.assertTrue(agy_srv.call_tool("collab_show_message", {"id": priv_id})["isError"])
+        # 3) 同项目协作者可读取公开工单，控制权限和项目隔离仍生效。
+        for filters in ({}, {"sender": "codex", "to": "cursor-cli"}):
+            listed = agy_srv.call_tool("collab_list_messages", filters)
+            self.assertFalse(listed["isError"], msg=listed)
+            self.assertEqual([m["id"] for m in listed["structuredContent"]["messages"]], [def_id])
+        shown = agy_srv.call_tool("collab_show_message", {"id": def_id})
+        self.assertEqual(shown["structuredContent"]["message"]["body"], "项目内可读正文")
+        context = agy_srv.call_tool("collab_context", {"load": [def_id]})["structuredContent"]
+        self.assertEqual(context["loaded"][0]["body"], "项目内可读正文")
+        self.assertIn("call [pending] 默认项目单", context["digest"])
+        self.assertNotIn("restricted-feedback-example", json.dumps(context, ensure_ascii=False))
+        self.assertEqual(context["threads"][0]["visibility"], "participants")
+        self.assertFalse(context["threads"][0]["redacted"])
+        for tool, args in (
+            ("collab_run", {"id": def_id}),
+            ("collab_run", {"id": def_id, "force": True}),
+            ("collab_cancel", {"id": def_id}),
+            ("collab_context", {"project": private_proj}),
+            ("collab_context", {"project": private_proj, "load": [priv_id]}),
+            ("collab_list_messages", {"project": private_proj}),
+            ("collab_show_message", {"id": priv_id}),
+            ("collab_wait", {"id": priv_id, "wait_sec": 0}),
+            ("collab_pickup", {"id": priv_id}),
+            ("collab_run", {"id": priv_id}),
+            ("collab_cancel", {"id": priv_id}),
+        ):
+            with self.subTest(tool=tool, args=args):
+                self.assertTrue(agy_srv.call_tool(tool, args)["isError"])
 
         # 4) Recipient cursor-cli CAN read, list, run(force=False), cancel, but CANNOT run(force=True)
         self.assertFalse(cursor_srv.call_tool("collab_show_message", {"id": def_id})["isError"])
@@ -950,6 +971,36 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(run_ok["isError"], msg=run_ok)
         self.assertEqual(run_ok["structuredContent"]["status"], "done")
         first_run_id = run_ok["structuredContent"]["run_id"]
+        private_report = schema.post_message(self.root, {
+            "v": 1, "kind": "report", "from": "cursor-cli", "to": "codex",
+            "subject": "示例私密回执", "visibility": "participants",
+            "report": {
+                "target_id": def_id, "run_id": first_run_id, "status": "done",
+                "output_path": "", "summary": "restricted-report-example",
+            },
+        })
+        self.assertEqual(private_report["visibility"], "participants")
+
+        delivery_args = {"id": def_id, "run_id": first_run_id}
+        for tool, extra in (("collab_wait", {"wait_sec": 0}), ("collab_pickup", {"ack": False})):
+            observed = agy_srv.call_tool(tool, {**delivery_args, **extra})
+            self.assertFalse(observed["isError"], msg=observed)
+            detail = observed["structuredContent"]
+            self.assertEqual(detail["role"], "observer")
+            self.assertFalse(detail["can_ack"])
+            self.assertFalse(detail["acked"])
+            self.assertEqual(detail["delivery_state"], "awaiting_pickup")
+            self.assertEqual(detail["output_preview"]["text"], run_ok["structuredContent"]["output_preview"]["text"])
+            self.assertTrue(detail["output_preview"]["text"].strip().endswith("hi"))
+            self.assertEqual(detail["reviews"], [])
+            self.assertNotIn("restricted-report-example", detail["report_summary"])
+        self.assertTrue(agy_srv.call_tool("collab_pickup", {
+            **delivery_args, "snapshot_id": detail["snapshot_id"], "ack": True,
+        })["isError"])
+        self.assertEqual(agy_srv.call_tool("collab_pickup", {})["structuredContent"]["pending_pickups"], [])
+        observed_context = agy_srv.call_tool("collab_context", {})["structuredContent"]
+        self.assertEqual(observed_context["pending_pickups"], [])
+        self.assertEqual(observed_context["recent_deliveries"], [])
 
         rerun_denied = cursor_srv.call_tool("collab_run", {"id": def_id, "force": True, "no_feedback": True})
         self.assertTrue(rerun_denied["isError"], msg=rerun_denied)
@@ -988,6 +1039,110 @@ class McpServerTests(unittest.TestCase):
             ("collab_api_chat", {"model": "m", "prompt": "p"}),
         ):
             self.assertTrue(agy_srv.call_tool(tool, args)["isError"])
+
+    def test_private_and_legacy_messages_expose_only_context_placeholders(self) -> None:
+        initiator = mcp_server.CollabMCPServer(self.root, default_agent="codex")
+        recipient = mcp_server.CollabMCPServer(self.root, default_agent="cursor-cli")
+        observer = mcp_server.CollabMCPServer(self.root, default_agent="agy")
+        shared = mcp_server.CollabMCPServer(self.root)
+        post_args = {
+            "to": "cursor-cli", "cli": "codex", "subject": "restricted-title-example",
+            "body": "restricted-body-example", "prompt": "restricted-input-example",
+            "tags": ["restricted-tag-example"], "visibility": "participants", "force": True,
+        }
+        review_args = {
+            "to": "codex", "subject": "restricted-review-example", "verdict": "accept",
+            "comment": "restricted-comment-example", "force": True,
+        }
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                posted = initiator.call_tool("collab_post_call", post_args)
+                self.assertFalse(posted["isError"], msg=posted)
+                self.assertEqual(posted["structuredContent"]["visibility"], "participants")
+                ident = posted["structuredContent"]["id"]
+                path, call = schema.find_message(self.root, ident)
+                call["status"] = "running"
+                call["call"]["output_path"] = str(Path(call["call"]["output_path"]).with_name("restricted-work-example.txt"))
+                if legacy:
+                    del call["visibility"]
+                schema.write_message(path, call)
+
+                reviewed = recipient.call_tool("collab_post_review", {**review_args, "target_id": ident})
+                self.assertFalse(reviewed["isError"], msg=reviewed)
+                self.assertEqual(reviewed["structuredContent"]["visibility"], "participants")
+                review_id = reviewed["structuredContent"]["id"]
+                reply_args = {
+                    "to": "cursor-cli", "target_id": review_id, "subject": "restricted-reply-example",
+                    "stance": "clarify", "comment": "restricted-reply-comment", "force": True,
+                }
+                replied = initiator.call_tool("collab_post_reply", reply_args)
+                self.assertFalse(replied["isError"], msg=replied)
+                self.assertEqual(replied["structuredContent"]["visibility"], "participants")
+
+                context = observer.call_tool("collab_context", {"thread": ident})
+                self.assertFalse(context["isError"], msg=context)
+                payload = context["structuredContent"]
+                self.assertEqual(payload["matched"], 3)
+                self.assertIn(f"call [running] {mail.REDACTED_SUBJECT} ({ident})", payload["digest"])
+                self.assertIn("[其他·私密]", payload["digest"])
+                self.assertEqual(payload["my_active_runs_count"], 0)
+                self.assertEqual(payload["active_runs_count"], 0)
+                self.assertGreaterEqual(payload["project_active_runs_count"], 1)
+                for row in [*payload["timeline"], *payload["threads"]]:
+                    self.assertEqual(row["subject"], mail.REDACTED_SUBJECT)
+                    self.assertEqual(row["visibility"], "participants")
+                    self.assertTrue(row["redacted"])
+                    self.assertEqual(row["work_files"], [])
+                self.assertTrue(all(row["one_line"] == "" for row in payload["timeline"]))
+                self.assertEqual({row["status_label"] for row in payload["timeline"]}, {"running", "accept", "clarify"})
+                self.assertNotIn("restricted-", json.dumps(context, ensure_ascii=False))
+
+                with patch.object(mail, "_managed_input_text", wraps=mail._managed_input_text) as read_input:
+                    for needle in ("title", "body", "input", "work", "tag", "comment", "review", "reply"):
+                        found = observer.call_tool("collab_context", {"search": f"restricted-{needle}"})
+                        self.assertEqual(found["structuredContent"]["matched"], 0, msg=found)
+                    read_input.assert_not_called()
+                found = observer.call_tool("collab_context", {"search": ident})
+                self.assertEqual([row["id"] for row in found["structuredContent"]["timeline"]], [ident])
+                found = observer.call_tool("collab_context", {"search": "running", "thread": ident})
+                self.assertEqual([row["id"] for row in found["structuredContent"]["timeline"]], [ident])
+                listed = observer.call_tool("collab_list_messages", {"sender": "codex", "to": "cursor-cli"})
+                self.assertEqual(listed["structuredContent"], {"total": 0, "messages": []})
+
+                for tool, args in (
+                    ("collab_show_message", {"id": ident}),
+                    ("collab_context", {"load": [ident]}),
+                    ("collab_wait", {"id": ident, "wait_sec": 0}),
+                    ("collab_pickup", {"id": ident}),
+                    ("collab_run", {"id": ident, "wait_sec": 0}),
+                    ("collab_cancel", {"id": ident}),
+                    ("collab_post_review", {**review_args, "target_id": ident}),
+                    ("collab_post_reply", reply_args),
+                    ("collab_post_call", {**post_args, "relates_to": ident}),
+                ):
+                    with self.subTest(tool=tool):
+                        locked = observer.call_tool(tool, args)
+                        self.assertTrue(locked["isError"], msg=locked)
+                        self.assertIn("无权", locked["content"][0]["text"])
+                        if tool not in ("collab_run", "collab_cancel"):
+                            identity_key = "sender" if tool.startswith("collab_post_") else "agent"
+                            result = shared.call_tool(tool, {**args, identity_key: "agy"})
+                            self.assertTrue(result["isError"], msg=result)
+                            self.assertIn("无权", result["content"][0]["text"])
+
+                for srv, tool, args in (
+                    (recipient, "collab_post_review", {**review_args, "target_id": ident}),
+                    (initiator, "collab_post_reply", reply_args),
+                    (initiator, "collab_post_call", {**post_args, "relates_to": ident}),
+                ):
+                    widened = srv.call_tool(tool, {**args, "visibility": "project"})
+                    self.assertTrue(widened["isError"], msg=widened)
+                    self.assertIn("不能放宽", widened["content"][0]["text"])
+                third_party = recipient.call_tool("collab_post_review", {
+                    **review_args, "target_id": ident, "to": "agy",
+                })
+                self.assertTrue(third_party["isError"], msg=third_party)
+                self.assertIn("原参与双方", third_party["content"][0]["text"])
 
     def test_shared_mode_enforces_explicit_identity_and_restricted_matrix(self) -> None:
         projects.ensure_default(self.root)
@@ -1063,6 +1218,12 @@ class McpServerTests(unittest.TestCase):
             shared.call_tool(
                 "collab_post_review",
                 {"sender": "agy", "to": "codex", "target_id": priv_id, "verdict": "accept", "subject": "x", "comment": "y", "force": True},
+            )["isError"]
+        )
+        self.assertTrue(
+            shared.call_tool(
+                "collab_post_call",
+                {"sender": "agy", "to": "codex", "cli": "codex", "subject": "x", "relates_to": priv_id, "force": True},
             )["isError"]
         )
         self.assertTrue(shared.call_tool("collab_context", {"agent": "agy", "project": private_proj})["isError"])

@@ -24,6 +24,9 @@ TERMINAL_STATUSES = REPORT_STATUSES
 REPORT_SUMMARY_MAX = 400
 STATUS_FILTERS = ("pending", "starting", "running", "done", "error", "cancelling", "cancelled")
 DISPATCH_MODES = ("auto", "manual")
+VISIBILITIES = ("project", "participants")
+DEFAULT_NEW_VISIBILITY = "project"
+LEGACY_DEFAULT_VISIBILITY = "participants"
 _LEGACY_DISPATCH_MODE = {"sync": "auto", "async": "manual"}
 DELIVERY_STATES = ("none", "running_async", "awaiting_pickup", "picked_up")
 DELIVERY_STATE_LABELS = {
@@ -301,6 +304,28 @@ def normalize_dispatch_mode(raw: Any, *, strict: bool = False) -> str:
     return "auto"
 
 
+def normalize_visibility(raw: Any, *, strict: bool = False) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        value = raw.strip()
+        if value in VISIBILITIES:
+            return value
+    if strict:
+        raise ValueError("visibility 只能是 project 或 participants")
+    return None
+
+
+def effective_visibility(message: dict[str, Any]) -> str:
+    if normalize_visibility(message.get("visibility")) == "project":
+        return "project"
+    return LEGACY_DEFAULT_VISIBILITY
+
+
+def can_read_message(message: dict[str, Any], viewer: str) -> bool:
+    return viewer in (message.get("from"), message.get("to")) or effective_visibility(message) == "project"
+
+
 def get_call_runs(message: dict[str, Any]) -> list[dict[str, Any]]:
     """安全提取 kind=call 消息上的运行清单列表。"""
     raw = message.get("runs")
@@ -438,6 +463,7 @@ def validate_envelope(raw: Any, agents=None) -> dict[str, Any]:
         "relates_to",
         "tags",
         "project",
+        "visibility",
         "call",
         "review",
         "reply",
@@ -598,6 +624,7 @@ def _prepare_message(raw: dict[str, Any], root: Path, *, new: bool) -> tuple[dic
         message["report"] = report
         message["relates_to"] = message["relates_to"] or report["target_id"]
         _resolve_project(message, raw, root, target, new)
+    _resolve_visibility(message, raw, root, target, new)
     return message, pending_artifact
 
 
@@ -605,6 +632,43 @@ def assemble_message(raw: dict[str, Any], root: Path, *, new: bool) -> dict[str,
     """把外部 JSON 收成可落盘的留言，并核对评价对象确实存在。"""
     message, _ = _prepare_message(raw, root, new=new)
     return message
+
+
+def _find_related_message(root: Path, relates: str | None) -> dict[str, Any] | None:
+    if isinstance(relates, str) and relates:
+        try:
+            return find_message(root, relates)[1]
+        except (ValueError, FileNotFoundError):
+            pass
+    return None
+
+
+def _resolve_visibility(
+    message: dict[str, Any],
+    raw: dict[str, Any],
+    root: Path,
+    target: dict[str, Any] | None,
+    new: bool,
+) -> None:
+    explicit = normalize_visibility(raw.get("visibility"), strict=True)
+    if not new:
+        if explicit is not None:
+            message["visibility"] = explicit
+        return
+
+    related = _find_related_message(root, message.get("relates_to"))
+    parents = [p for p in (target, related) if p is not None]
+    if any(effective_visibility(parent) == "participants" for parent in parents):
+        if explicit == "project":
+            raise ValueError("私密留言的子留言或关联留言不能放宽为 project 可见")
+        resolved = "participants"
+    else:
+        resolved = explicit or DEFAULT_NEW_VISIBILITY
+    message["visibility"] = resolved
+
+    if message["kind"] == "review" and target is not None and effective_visibility(target) == "participants":
+        if not {message["from"], message["to"]}.issubset({target.get("from"), target.get("to")}):
+            raise ValueError("仅双方可见的 call 只能由原参与双方互相评价")
 
 
 def _resolve_project(
@@ -615,13 +679,7 @@ def _resolve_project(
     new: bool,
 ) -> dict[str, Any]:
     """把留言放进项目。省略时从 target_id 或 relates_to 继承；显式冲突拒绝。"""
-    related: dict[str, Any] | None = None
-    relates = message.get("relates_to")
-    if isinstance(relates, str) and relates:
-        try:
-            _rel_path, related = find_message(root, relates)
-        except ValueError:
-            related = None
+    related = _find_related_message(root, message.get("relates_to"))
 
     raw_project = raw.get("project", None)
     if raw_project in (None, ""):

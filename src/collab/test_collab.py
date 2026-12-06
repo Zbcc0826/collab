@@ -480,6 +480,30 @@ class CancelTests(CollabCase):
 
 
 class SchemaTests(CollabCase):
+    def test_visibility_validation_and_related_call_inheritance(self) -> None:
+        for raw in (None, ""):
+            self.assertIsNone(schema.normalize_visibility(raw, strict=True))
+        self.assertEqual(schema.normalize_visibility(" project ", strict=True), "project")
+        for raw in (" ", "public", False, ["project"]):
+            with self.subTest(raw=raw):
+                self.assertEqual(schema.effective_visibility({"visibility": raw}), "participants")
+                with self.assertRaisesRegex(ValueError, "visibility 只能是 project 或 participants"):
+                    self.post_call(visibility=raw)
+        private = self.post_call(visibility=" participants ")
+        self.assertEqual(private["visibility"], "participants")
+        self.assertEqual(schema.assemble_message(private, self.root, new=False)["visibility"], "participants")
+        self.assertEqual(self.post_call(relates_to=private["id"])["visibility"], "participants")
+
+        public = self.post_call()
+        review = {
+            "v": 1, "kind": "review", "from": "codex", "to": "cursor-cli", "subject": "关联评价",
+            "relates_to": private["id"],
+            "review": {"target_id": public["id"], "verdict": "accept", "comment": "示例评价"},
+        }
+        self.assertEqual(schema.post_message(self.root, review)["visibility"], "participants")
+        with self.assertRaisesRegex(ValueError, "不能放宽"):
+            schema.post_message(self.root, {**review, "visibility": "project"})
+
     def test_call_lands_in_recipient_inbox(self) -> None:
         message = self.post_call()
         path = self.root / "inbox" / "codex" / f"{message['id']}.json"
@@ -1543,6 +1567,17 @@ class AvailabilityTests(CollabCase):
 
 
 class ReportFeedbackTests(CollabCase):
+    def test_private_call_report_inherits_visibility_and_cannot_widen(self) -> None:
+        call = self.post_call(visibility="participants")
+        with patch.object(runners, "execute_call", return_value=(0, "示例产出", "")):
+            self.assertEqual(runners.run_saved(self.root, call["id"])["status"], "done")
+        report, = schema.list_messages(self.root, kind="report")
+        self.assertEqual(report["report"]["target_id"], call["id"])
+        self.assertEqual(report["visibility"], "participants")
+        raw = {key: value for key, value in report.items() if key not in ("id", "created_at")}
+        with self.assertRaisesRegex(ValueError, "不能放宽"):
+            schema.post_message(self.root, {**raw, "visibility": "project"})
+
     def test_report_schema_validation_and_self_loop(self) -> None:
         self_call = self.post_call(**{"from": "codex", "to": "codex", "subject": "自发自收"})
         rep = schema.post_message(

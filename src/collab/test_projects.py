@@ -489,6 +489,142 @@ class ProjectCase(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(cli.main(["context", "--project", "default", "--agent", "codex"]), 0)
 
+    def test_cli_visibility_and_overlay_metadata(self) -> None:
+        for visibility in schema.VISIBILITIES:
+            with self.subTest(visibility=visibility), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main([
+                    "post", "call", "--from", "cursor-cli", "--to", "codex", "--cli", "codex",
+                    "--subject", f"工单 {visibility}", "--body", "示例说明", "--force",
+                    "--visibility", visibility,
+                ]), 0)
+        calls = {m["visibility"]: m for m in schema.list_messages(self.root, kind="call")}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main([
+                "post", "review", "--from", "codex", "--to", "cursor-cli", "--subject", "示例评价",
+                "--target", calls["project"]["id"], "--verdict", "accept", "--comment", "评价正文",
+                "--force", "--visibility", "participants",
+            ]), 0)
+            review = schema.list_messages(self.root, kind="review")[0]
+            self.assertEqual(cli.main([
+                "post", "reply", "--from", "cursor-cli", "--to", "codex", "--subject", "示例回应",
+                "--target", review["id"], "--stance", "accept", "--comment", "回应正文",
+                "--force", "--visibility", "participants",
+            ]), 0)
+        private = calls["participants"]
+        context = mail.build_context(self.root, "default", "agy", load_ids=[private["id"]])
+        self.assertEqual(context["loaded"][0]["body"], "示例说明")
+        with self.assertRaisesRegex(PermissionError, "无权加载仅双方可见"):
+            mail.build_context(self.root, "default", "agy", load_ids=[private["id"]], enforce_visibility=True)
+
+        path, legacy = schema.find_message(self.root, private["id"])
+        del legacy["visibility"]
+        legacy["relates_to"] = calls["project"]["id"]
+        private_output = Path(legacy["call"]["output_path"]).with_name("private-output-example.txt")
+        legacy["call"]["output_path"] = str(private_output)
+        schema.write_message(path, legacy)
+        thread_context = mail.build_context(self.root, "default", "agy", thread_id=calls["project"]["id"])
+        thread, = thread_context["threads"]
+        self.assertFalse(thread["redacted"])
+        self.assertEqual(thread["subject"], calls["project"]["subject"])
+        self.assertIn("output.txt", thread["work_files"])
+        self.assertNotIn(private_output.name, thread["work_files"])
+
+        payload = overlay_data.build_messages_payload(self.root, project="default", viewer="agy")
+        for row in payload["messages"]:
+            is_private = row["id"] != calls["project"]["id"]
+            with self.subTest(kind=row["kind"], ident=row["id"]):
+                self.assertEqual(row["visibility"], "participants" if is_private else "project")
+                self.assertIs(row["is_private"], is_private)
+                self.assertEqual(row["visibility_label"], "仅双方" if is_private else "项目")
+
+    def test_context_call_status_labels_and_counts_without_threads(self) -> None:
+        cases = (
+            ("open", "auto", False, False, "pending", "none"),
+            ("open", "manual", False, False, "pending·manual", "none"),
+            ("starting", "auto", True, False, "starting", "running_async"),
+            ("running", "auto", True, False, "running", "running_async"),
+            ("cancelling", "auto", True, False, "cancelling", "running_async"),
+            ("done", "auto", True, False, "done·待查收", "awaiting_pickup"),
+            ("done", "auto", True, True, "done·已查收", "picked_up"),
+            ("error", "auto", False, False, "error", "none"),
+            ("cancelled", "auto", False, False, "cancelled", "none"),
+        )
+        for i, (status, mode, managed, acked, label, delivery_state) in enumerate(cases):
+            with self.subTest(label=label):
+                call = self._call(**{
+                    "from": "agy" if status == "running" else "cursor-cli",
+                    "subject": f"示例状态 {i}",
+                    "visibility": "participants" if managed else "project",
+                    "call": {"cli": "codex", "prompt": "示例任务", "dispatch_mode": mode},
+                })
+                path = schema.message_path(self.root, call)
+                call["status"] = status
+                if managed:
+                    call["runs"] = [{
+                        "run_id": f"run_{i:08d}", "managed": True, "status": status,
+                        "acked_at": call["created_at"] if acked else None,
+                    }]
+                schema.write_message(path, call)
+                context = mail.build_context(self.root, "default", "agy", thread_id=call["id"])
+                row, = context["timeline"]
+                self.assertEqual(row["status"], "pending" if status == "open" else status)
+                self.assertEqual(row["status_label"], label)
+                self.assertEqual(row["delivery_state"], delivery_state)
+                self.assertEqual(context["threads"][0]["latest_status"], label)
+                self.assertIn(f"call [{label}] {row['subject']}", context["digest"])
+                if managed and status != "running":
+                    self.assertTrue(row["redacted"])
+                    self.assertIn(f"call [{label}] {mail.REDACTED_SUBJECT} ({call['id']})", context["digest"])
+
+        filtered = mail.build_context(self.root, "default", "agy", search="no-such-message")
+        self.assertEqual(filtered["timeline"], [])
+        self.assertEqual(filtered["project_active_runs_count"], 3)
+        self.assertEqual(filtered["my_active_runs_count"], 1)
+        self.assertIn("当前项目运行中任务：3 条（你参与 1 条）。", filtered["digest"])
+
+    def test_summary_hides_private_and_legacy_titles_and_run_summaries(self) -> None:
+        for visibility in ("project", "participants", None):
+            label = visibility or "legacy"
+            call = self._call(subject=f"summary-title-{label}", visibility=visibility)
+            if visibility is None:
+                del call["visibility"]
+                self.assertNotIn("visibility", schema.assemble_message(call, self.root, new=False))
+            call["status"] = "done"
+            call["runs"] = [{
+                "run_id": f"run_{label}", "managed": True, "status": "done",
+                "summary": f"summary-result-{label}", "acked_at": call["created_at"] if visibility is None else None,
+            }]
+            schema.write_message(schema.message_path(self.root, call), call)
+
+        private_manual = self._call(
+            subject="summary-title-private-manual", visibility="participants",
+            call={"cli": "codex", "prompt": "示例", "dispatch_mode": "manual"},
+        )
+        running = self._call(subject="summary-title-private-running", visibility="participants")
+        running["status"] = "running"
+        running["runs"] = [{"run_id": "run_00000001", "managed": True, "status": "running"}]
+        schema.write_message(schema.message_path(self.root, running), running)
+
+        # 模拟升级前留下的干净缓存。
+        folder = self.root / "projects" / "default"
+        summary_path = folder / projects.SUMMARY_FILENAME
+        summary_path.write_text("summary-title-legacy\n", encoding="utf-8")
+        (folder / projects.SUMMARY_DIRTY_FILENAME).unlink(missing_ok=True)
+        result = projects.read_project_summary(self.root, "default")
+        self.assertTrue(result["rebuilt"])
+        text = result["text"]
+        self.assertEqual(summary_path.read_text(encoding="utf-8"), text)
+        for label in ("[私密 · 手动·待推进]", "[私密 · 后台异步运行中 · running]",
+                      "[私密 · 待 cursor-cli 查收 · done]", "[私密 · 已查收 · done]", "[私密 · 待审阅]"):
+            self.assertIn(label, text)
+        self.assertIn(f"`{private_manual['id']}` [私密] {mail.REDACTED_SUBJECT}", text)
+        for key in ("summary-title", "summary-result"):
+            self.assertIn(f"{key}-project", text)
+            self.assertNotIn(f"{key}-participants", text)
+            self.assertNotIn(f"{key}-legacy", text)
+        self.assertNotIn("summary-title-private", text)
+        self.assertFalse(projects.read_project_summary(self.root, "default")["rebuilt"])
+
     def test_project_summary_rules_crash_recovery_symlink_and_lock_ordering(self) -> None:
         registry.read(self.root)
         # 1) post_message 写入后应在业务锁外生成 .summary.dirty 脏标记

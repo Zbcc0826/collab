@@ -100,6 +100,8 @@ def cmd_post_call(args: argparse.Namespace) -> int:
         raw["tags"] = args.tag
     if args.project:
         raw["project"] = args.project
+    if getattr(args, "visibility", None) is not None:
+        raw["visibility"] = args.visibility
     if not getattr(args, "force", False):
         root = _root()
         statuses = availability.check_all(root)
@@ -133,6 +135,8 @@ def cmd_post_review(args: argparse.Namespace) -> int:
         raw["tags"] = args.tag
     if args.project:
         raw["project"] = args.project
+    if getattr(args, "visibility", None) is not None:
+        raw["visibility"] = args.visibility
     if not getattr(args, "force", False):
         root = _root()
         statuses = availability.check_all(root)
@@ -161,6 +165,8 @@ def cmd_post_reply(args: argparse.Namespace) -> int:
         raw["tags"] = args.tag
     if args.project:
         raw["project"] = args.project
+    if getattr(args, "visibility", None) is not None:
+        raw["visibility"] = args.visibility
     if not getattr(args, "force", False):
         root = _root()
         statuses = availability.check_all(root)
@@ -634,6 +640,7 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--body-file", type=Path, help="从文件读补充说明")
     parser.add_argument("--tag", action="append", help="可选标签，可重复")
     parser.add_argument("--project", help="项目 id，省略则写入默认项目")
+    parser.add_argument("--visibility", choices=schema.VISIBILITIES, default=None, help="留言可见范围")
 
 
 def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:

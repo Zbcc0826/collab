@@ -41,6 +41,15 @@ DEFAULT_OUTPUT_PREVIEW_CHARS = 8_000
 MAX_OUTPUT_PREVIEW_CHARS = 32_000
 DEFAULT_LIST_LIMIT = 30
 MAX_LIST_LIMIT = 100
+_VISIBILITY_SCHEMA = {
+    "type": "string",
+    "enum": list(schema.VISIBILITIES),
+    "description": (
+        "Read visibility within the project: 'project' (default for new messages, all project collaborators may read) "
+        "or 'participants' (from/to only; non-participants see a redacted status placeholder). "
+        "Child messages inherit 'participants' and cannot widen it."
+    ),
+}
 DEFAULT_API_TIMEOUT_SEC = 120
 MAX_API_TIMEOUT_SEC = 600
 DEFAULT_WAIT_SEC = 120.0
@@ -698,6 +707,8 @@ def _collect_related_feedback(
     proj_id: str,
     run_id: str | None,
     run_rec: dict[str, Any] | None,
+    *,
+    viewer: str | None,
 ) -> tuple[str, list[dict[str, Any]], int]:
     """提取关联回执摘要与最新 5 条脱敏评价。"""
     report_summary = str((run_rec or {}).get("summary") or "")
@@ -705,6 +716,8 @@ def _collect_related_feedback(
     reports = schema.list_messages(root, kind="report", project=proj_id)
     matched_reports = []
     for rep in reports:
+        if viewer is not None and not schema.can_read_message(rep, viewer):
+            continue
         blk = rep.get("report") if isinstance(rep.get("report"), dict) else {}
         if blk.get("target_id") != msg_id:
             continue
@@ -722,7 +735,8 @@ def _collect_related_feedback(
     reviews_all = [
         rev
         for rev in schema.list_messages(root, kind="review", project=proj_id)
-        if isinstance(rev.get("review"), dict) and rev["review"].get("target_id") == msg_id
+        if (viewer is None or schema.can_read_message(rev, viewer))
+        and isinstance(rev.get("review"), dict) and rev["review"].get("target_id") == msg_id
     ]
     compact_reviews: list[dict[str, Any]] = []
     for rev in reviews_all[-5:]:
@@ -790,6 +804,7 @@ def build_pickup_detail(
     max_output_chars: int = DEFAULT_OUTPUT_PREVIEW_CHARS,
     viewer: str | None = None,
     is_locked: bool = False,
+    enforce_visibility: bool = False,
     max_response_bytes: int = MAX_RESPONSE_BYTES - 8192,
 ) -> dict[str, Any]:
     """读取并组装单轮只读交付详情，按编码字节数预留 JSON 响应预算，绝不截断结构化元字段。"""
@@ -825,6 +840,7 @@ def build_pickup_detail(
     input_excerpt = str(input_res.get("text") or "") if input_res.get("available") else ""
     report_summary, compact_reviews, reviews_total = _collect_related_feedback(
         root, str(message["id"]), proj_id, actual_run_id, target_run,
+        viewer=viewer if enforce_visibility else None,
     )
 
     runner_log_excerpt = ""
@@ -1110,14 +1126,14 @@ class CollabMCPServer:
                 "description": (
                     "Read a compressed, thread-folded project timeline and bounded pending_pickups/recent_deliveries from an agent's perspective "
                     "(locked to --agent when bound; shared mode requires explicit agent and allows project 'default' only); "
-                    "pass load=[message_ids] for participant messages to expand full bodies and safe workspace excerpts."
+                    "pass load=[message_ids] for readable messages to expand full bodies and safe workspace excerpts."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "project": {"type": "string", "default": projects.DEFAULT_ID},
                         "agent": {"type": "string", "description": "Caller/viewer agent id (must match --agent in locked mode; required in shared mode)."},
-                        "load": {"type": "array", "items": {"type": "string"}, "description": "Participant message IDs to expand."},
+                        "load": {"type": "array", "items": {"type": "string"}, "description": "Readable message IDs to expand."},
                         "limit": {"type": "integer", "minimum": 1, "maximum": mail.MAX_LIMIT},
                         "thread": {"type": "string", "description": "Filter by root call or any message id in thread."},
                         "kind": {"type": "string", "enum": list(schema.KINDS)},
@@ -1130,7 +1146,7 @@ class CollabMCPServer:
             },
             {
                 "name": "collab_list_messages",
-                "description": "List inbox messages in allowed projects where the caller participates, filtered by recipient/sender/kind/status.",
+                "description": "List readable inbox messages in allowed projects, filtered by recipient/sender/kind/status.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1148,7 +1164,7 @@ class CollabMCPServer:
             },
             {
                 "name": "collab_show_message",
-                "description": "Inspect full envelope metadata for a participant message ID, optionally previewing workspace-local output safely.",
+                "description": "Inspect full envelope metadata for a readable message ID, optionally previewing workspace-local output safely.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1178,6 +1194,7 @@ class CollabMCPServer:
                         "body": {"type": "string", "description": "Optional supplementary notes."},
                         "sender": {"type": "string", "description": "Sender agent id (must match --agent in locked mode; required in shared mode)."},
                         "project": {"type": "string"},
+                        "visibility": _VISIBILITY_SCHEMA,
                         "cwd": {"type": "string", "description": "Optional working directory (defaults to project cwd)."},
                         "sandbox": {"type": "string", "enum": list(schema.SANDBOXES)},
                         "mode": {"type": "string"},
@@ -1212,6 +1229,7 @@ class CollabMCPServer:
                         "sender": {"type": "string", "description": "Sender agent id (must match --agent in locked mode; required in shared mode)."},
                         "body": {"type": "string"},
                         "project": {"type": "string"},
+                        "visibility": _VISIBILITY_SCHEMA,
                         "tags": {"type": "array", "items": {"type": "string"}},
                         "force": {"type": "boolean", "default": False},
                     },
@@ -1234,6 +1252,7 @@ class CollabMCPServer:
                         "sender": {"type": "string", "description": "Sender agent id (must match --agent in locked mode; required in shared mode)."},
                         "body": {"type": "string"},
                         "project": {"type": "string"},
+                        "visibility": _VISIBILITY_SCHEMA,
                         "tags": {"type": "array", "items": {"type": "string"}},
                         "force": {"type": "boolean", "default": False},
                     },
@@ -1440,6 +1459,7 @@ class CollabMCPServer:
         is_locked: bool,
         *,
         initiator_only: bool = False,
+        allow_project_read: bool = False,
         action: str = "查看",
     ) -> None:
         proj_id = projects.project_of(message)
@@ -1452,6 +1472,9 @@ class CollabMCPServer:
         if initiator_only:
             if message.get("from") != caller:
                 raise PermissionError(f"无权{action}该留言：仅发起方可执行此操作")
+        elif allow_project_read:
+            if not schema.can_read_message(message, caller):
+                raise PermissionError(f"无权{action}该留言（仅参与双方可见）")
         elif not self._is_participant(message, caller):
             raise PermissionError(f"无权{action}该留言（非本人参与或非项目协作者）")
 
@@ -1595,8 +1618,8 @@ class CollabMCPServer:
             for ident in load_ids:
                 schema._check_id(ident)
                 existing = project_by_id.get(ident)
-                if existing is not None and not self._is_participant(existing, agent):
-                    raise PermissionError(f"无权加载非本人参与的留言：{ident}")
+                if existing is not None and not schema.can_read_message(existing, agent):
+                    raise PermissionError(f"无权加载仅双方可见的留言：{ident}")
         limit = args.get("limit", mail.DEFAULT_LIMIT)
         payload = mail.build_context(
             self.root,
@@ -1608,6 +1631,7 @@ class CollabMCPServer:
             kind=_optional_str(args, "kind"),
             since=_optional_str(args, "since"),
             search=_optional_str(args, "search"),
+            enforce_visibility=True,
         )
         views = collect_delivery_views(
             self.root,
@@ -1653,9 +1677,6 @@ class CollabMCPServer:
         else:
             allowed_projects = self._agent_project_memberships(caller)
 
-        if filter_sender is not None and filter_to is not None and caller not in (filter_sender, filter_to):
-            raise PermissionError("无权查询非本人参与的留言")
-
         limit = args.get("limit", DEFAULT_LIST_LIMIT)
         rows = schema.list_messages(
             self.root,
@@ -1667,7 +1688,7 @@ class CollabMCPServer:
         )
         rows = [
             m for m in rows
-            if projects.project_of(m) in allowed_projects and self._is_participant(m, caller)
+            if projects.project_of(m) in allowed_projects and schema.can_read_message(m, caller)
         ]
         selected = rows[-limit:] if len(rows) > limit else rows
         if not selected:
@@ -1685,7 +1706,7 @@ class CollabMCPServer:
         include_output = _optional_bool(args, "include_output", default=False)
         max_chars = args.get("max_output_chars", DEFAULT_OUTPUT_PREVIEW_CHARS)
         path, message = schema.find_message(self.root, msg_id)
-        self._require_message_access(message, caller, is_locked, action="查看")
+        self._require_message_access(message, caller, is_locked, allow_project_read=True, action="查看")
         data: dict[str, Any] = {"path": str(path), "message": message}
         if include_output:
             out_path = None
@@ -1738,7 +1759,12 @@ class CollabMCPServer:
         }
         relates_to = _optional_str(args, "relates_to")
         if relates_to is not None:
+            related = schema._find_related_message(self.root, relates_to)
+            if related is not None:
+                self._require_message_access(related, sender, is_locked, allow_project_read=True, action="关联")
             raw["relates_to"] = relates_to
+        if "visibility" in args:
+            raw["visibility"] = args["visibility"]
         tags = _optional_str_list(args, "tags")
         if tags is not None:
             raw["tags"] = tags
@@ -1753,6 +1779,7 @@ class CollabMCPServer:
             "path": msg_path,
             "status": message.get("status"),
             "project": message.get("project"),
+            "visibility": message.get("visibility"),
             "call": message.get("call"),
         }
         return _tool_ok(f"posted call {message['id']} ({sender} -> {to}, cli={cli})\n{msg_path}", result)
@@ -1765,15 +1792,18 @@ class CollabMCPServer:
         comment = _require_str(args, "comment")
         force = _optional_bool(args, "force", default=False)
         project = _optional_str(args, "project")
-        if not is_locked:
-            if project is not None and project != projects.DEFAULT_ID:
-                raise PermissionError("共享 MCP 会话未锁定身份，仅允许在默认共享项目 default 投递")
-            try:
-                _, target_msg = schema.find_message(self.root, target_id)
-            except FileNotFoundError:
-                target_msg = None
-            if target_msg is not None and projects.project_of(target_msg) != projects.DEFAULT_ID:
+        if not is_locked and project is not None and project != projects.DEFAULT_ID:
+            raise PermissionError("共享 MCP 会话未锁定身份，仅允许在默认共享项目 default 投递")
+        try:
+            _, target_msg = schema.find_message(self.root, target_id)
+        except (ValueError, FileNotFoundError):
+            target_msg = None
+        if target_msg is not None:
+            if not is_locked and projects.project_of(target_msg) != projects.DEFAULT_ID:
                 raise PermissionError("共享 MCP 会话未锁定身份，禁止跨项目评价或回应非 default 项目留言")
+            self._require_message_access(
+                target_msg, sender, is_locked, allow_project_read=True, action="评价" if kind == "review" else "回应",
+            )
 
         block: dict[str, Any] = {"target_id": target_id, "comment": comment}
         if kind == "review":
@@ -1790,6 +1820,8 @@ class CollabMCPServer:
             "body": _optional_str(args, "body") or "",
             kind: block,
         }
+        if "visibility" in args:
+            raw["visibility"] = args["visibility"]
         tags = _optional_str_list(args, "tags")
         if tags is not None:
             raw["tags"] = tags
@@ -1804,6 +1836,7 @@ class CollabMCPServer:
             "kind": kind,
             "path": msg_path,
             "project": message.get("project"),
+            "visibility": message.get("visibility"),
         }
         return _tool_ok(f"posted {kind} {message['id']} ({sender} -> {to}, target={target_id})\n{msg_path}", result)
 
@@ -1832,6 +1865,7 @@ class CollabMCPServer:
             max_output_chars=max_chars,
             viewer=caller,
             is_locked=is_locked,
+            enforce_visibility=True,
         )
         call_block = message.get("call") if isinstance(message.get("call"), dict) else {}
         stderr_tail = ""
@@ -2016,8 +2050,6 @@ class CollabMCPServer:
             raise PermissionError("共享 MCP 会话未锁定身份，禁止执行 force 重跑；请使用绑定 --agent 的独占会话或本机 CLI collab run --force")
         caller, is_locked = self._resolve_caller(args, "agent")
         msg_path, target_msg = schema.find_message(self.root, msg_id)
-        if target_msg.get("kind") != "call":
-            raise ValueError("只有 kind=call 的留言可以执行")
         self._require_message_access(
             target_msg,
             caller,
@@ -2025,6 +2057,8 @@ class CollabMCPServer:
             initiator_only=force,
             action="重跑" if force else "执行",
         )
+        if target_msg.get("kind") != "call":
+            raise ValueError("只有 kind=call 的留言可以执行")
         if not is_locked and target_msg.get("status") not in (None, "", "open", "pending"):
             raise PermissionError("共享 MCP 会话仅允许触发默认项目中的首次待执行工单")
 
@@ -2069,7 +2103,7 @@ class CollabMCPServer:
 
         caller, is_locked = self._resolve_caller(args, "agent")
         msg_path, target_msg = schema.find_message(self.root, msg_id)
-        self._require_message_access(target_msg, caller, is_locked, action="查看")
+        self._require_message_access(target_msg, caller, is_locked, allow_project_read=True, action="查看")
         if target_msg.get("kind") != "call":
             raise ValueError("只有 kind=call 的留言支持 collab_wait")
 
@@ -2169,15 +2203,16 @@ class CollabMCPServer:
             raise ValueError("指定 id 读取单个交付时不支持 project 过滤参数")
 
         _, message = schema.find_message(self.root, msg_id)
-        if message.get("kind") != "call":
-            raise ValueError("只有 kind=call 的留言支持 collab_pickup")
         self._require_message_access(
             message,
             caller,
             is_locked,
             initiator_only=ack,
+            allow_project_read=not ack,
             action="确认查收" if ack else "查看",
         )
+        if message.get("kind") != "call":
+            raise ValueError("只有 kind=call 的留言支持 collab_pickup")
 
         if ack:
             if not raw_run_id or not raw_snap_id:
@@ -2218,6 +2253,7 @@ class CollabMCPServer:
             max_output_chars=max_chars,
             viewer=caller,
             is_locked=is_locked,
+            enforce_visibility=True,
         )
         detail["mode"] = "read"
         return _tool_ok(format_pickup_detail_text(detail), detail)

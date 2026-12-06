@@ -28,6 +28,7 @@ _LANE_ORDER = {"received": 0, "sent": 1, "other": 2}
 _LANE_LABEL = {"received": "收到", "sent": "发出", "other": "其他"}
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SEARCH_MAX = 100
+REDACTED_SUBJECT = "(仅双方可见)"
 
 
 def _parent_id(message: dict[str, Any]) -> str | None:
@@ -113,15 +114,16 @@ def _managed_input_text(root: Path, message: dict[str, Any]) -> str:
     return chunk.decode("utf-8", errors="replace")
 
 
-def _matches_search(root: Path, message: dict[str, Any], needle_low: str) -> bool:
-    fields: list[str] = [
-        str(message.get("id") or ""),
-        str(message.get("subject") or ""),
-        str(message.get("body") or ""),
-        str(message.get("from") or ""),
-        str(message.get("to") or ""),
-    ]
+def _matches_search(root: Path, message: dict[str, Any], needle_low: str, *, viewer: str) -> bool:
     kind = message.get("kind")
+    status, status_label, _ = _timeline_status(message)
+    fields = [str(value or "") for value in (
+        message.get("id"), message.get("from"), message.get("to"), kind, status, status_label,
+    )]
+    if not schema.can_read_message(message, viewer):
+        return any(needle_low in value.lower() for value in fields)
+
+    fields.extend((str(message.get("subject") or ""), str(message.get("body") or "")))
     if kind in ("review", "reply"):
         block = message.get(kind)
         if isinstance(block, dict):
@@ -136,20 +138,28 @@ def _matches_search(root: Path, message: dict[str, Any], needle_low: str) -> boo
     return any(needle_low in text.lower() for text in fields if text)
 
 
-def _message_state_tag(message: dict[str, Any]) -> str:
+def _timeline_status(message: dict[str, Any]) -> tuple[str, str, str]:
     kind = message.get("kind")
     if kind == "call":
-        return str(message.get("status") or "open")
-    if kind == "report":
-        block = message.get("report") if isinstance(message.get("report"), dict) else {}
-        return str(block.get("status") or "done")
-    if kind == "review":
-        block = message.get("review") if isinstance(message.get("review"), dict) else {}
-        return str(block.get("verdict") or "review")
-    if kind == "reply":
-        block = message.get("reply") if isinstance(message.get("reply"), dict) else {}
-        return str(block.get("stance") or "reply")
-    return str(kind or "")
+        raw_status = str(message.get("status") or "pending")
+        status = "pending" if raw_status in ("", "open") else raw_status
+        delivery_state = schema.project_delivery_state(message)
+        call = message.get("call") if isinstance(message.get("call"), dict) else {}
+        dispatch_mode = schema.normalize_dispatch_mode(call.get("dispatch_mode"))
+        if status == "pending" and dispatch_mode == "manual":
+            label = "pending·manual"
+        elif status in schema.TERMINAL_STATUSES and delivery_state == "awaiting_pickup":
+            label = f"{status}·待查收"
+        elif status in schema.TERMINAL_STATUSES and delivery_state == "picked_up":
+            label = f"{status}·已查收"
+        else:
+            label = status
+        return status, label, delivery_state
+
+    field = {"review": "verdict", "reply": "stance", "report": "status"}.get(kind) if isinstance(kind, str) else None
+    block = message.get(kind) if field else None
+    status = str((block.get(field) if isinstance(block, dict) else None) or kind or "")
+    return status, status, "none"
 
 
 def lane_for(message: dict[str, Any], viewer: str) -> str:
@@ -221,7 +231,9 @@ def _excerpt_file(root: Path, raw_path: Any) -> dict[str, Any] | None:
 
 def _timeline_row(message: dict[str, Any], viewer: str, *, thread_id: str) -> dict[str, Any]:
     lane = lane_for(message, viewer)
-    names = _work_names(message)
+    visibility = schema.effective_visibility(message)
+    readable = schema.can_read_message(message, viewer)
+    status, status_label, delivery_state = _timeline_status(message)
     return {
         "id": message.get("id"),
         "thread_id": thread_id,
@@ -231,9 +243,14 @@ def _timeline_row(message: dict[str, Any], viewer: str, *, thread_id: str) -> di
         "kind": message.get("kind"),
         "from": message.get("from"),
         "to": message.get("to"),
-        "subject": _clip(message.get("subject"), 80),
-        "one_line": _clip(_note_text(message), DIGEST_CHARS),
-        "work_files": names,
+        "status": status,
+        "status_label": status_label,
+        "delivery_state": delivery_state,
+        "visibility": visibility,
+        "redacted": not readable,
+        "subject": _clip(message.get("subject"), 80) if readable else REDACTED_SUBJECT,
+        "one_line": _clip(_note_text(message), DIGEST_CHARS) if readable else "",
+        "work_files": _work_names(message) if readable else [],
         "relates_to": message.get("relates_to"),
     }
 
@@ -309,6 +326,7 @@ def _build_threads(
         participants: list[str] = []
         kinds: list[str] = []
         work_files: list[str] = []
+        readable = [m for m in msgs if schema.can_read_message(m, viewer)]
         for m in msgs:
             for person in (m.get("from"), m.get("to")):
                 if isinstance(person, str) and person and person not in participants:
@@ -316,18 +334,27 @@ def _build_threads(
             k = m.get("kind")
             if isinstance(k, str) and k and k not in kinds:
                 kinds.append(k)
+        for m in readable:
             for fn in _work_names(m):
                 if fn not in work_files:
                     work_files.append(fn)
-        subject = _clip(root_msg.get("subject") or latest_msg.get("subject") or tid, 80)
-        latest_status = _message_state_tag(latest_msg) if latest_msg else ""
+        redacted = not readable or not schema.can_read_message(root_msg, viewer)
+        subject = REDACTED_SUBJECT if redacted else _clip(
+            root_msg.get("subject") or readable[-1].get("subject") or tid, 80,
+        )
+        visibility = "participants" if any(schema.effective_visibility(m) == "participants" for m in msgs) else "project"
+        latest_status = _timeline_status(latest_msg)[1]
+        lane_label = _LANE_LABEL[best_lane]
+        summary_label = f"{lane_label}·私密" if redacted else lane_label
         msg_ids = [str(m.get("id")) for m in msgs]
         threads.append(
             {
                 "thread_id": tid,
                 "lane": best_lane,
-                "lane_label": _LANE_LABEL[best_lane],
+                "lane_label": lane_label,
                 "subject": subject,
+                "visibility": visibility,
+                "redacted": redacted,
                 "latest_at": str(latest_msg.get("created_at") or ""),
                 "count": len(msgs),
                 "participants": participants,
@@ -336,7 +363,7 @@ def _build_threads(
                 "message_ids": msg_ids,
                 "work_files": work_files,
                 "summary_line": (
-                    f"[{_LANE_LABEL[best_lane]}] {subject} · {'/'.join(kinds)} ({len(msgs)}封, {latest_status})"
+                    f"[{summary_label}] {subject} · {'/'.join(kinds)} ({len(msgs)}封, {latest_status})"
                 ),
             }
         )
@@ -350,6 +377,8 @@ def _digest(
     rows: list[dict[str, Any]],
     total: int,
     *,
+    project_active_runs_count: int,
+    my_active_runs_count: int,
     matched: int | None = None,
     threads: list[dict[str, Any]] | None = None,
     filtered: bool = False,
@@ -369,6 +398,8 @@ def _digest(
         parts.append(f"共 {total} 封往来（命中 {matched} 封），下面是压缩后的 {len(rows)} 封。")
     else:
         parts.append(f"共 {total} 封往来，下面是压缩后的 {len(rows)} 封。")
+    if project_active_runs_count:
+        parts.append(f"当前项目运行中任务：{project_active_runs_count} 条（你参与 {my_active_runs_count} 条）。")
     parts.append(f"以 {viewer} 来看，自己的收到和发出排在前面，其他人的往来在后面。")
     mine = counts.get(viewer)
     if mine:
@@ -380,11 +411,13 @@ def _digest(
             for t in multi:
                 parts.append(f"  * {t['summary_line']} -> {', '.join(t['message_ids'])}")
     for row in rows:
+        lane_label = f"{row['lane_label']}·私密" if row["redacted"] else row["lane_label"]
         work = f" 附件 {'、'.join(row['work_files'])}" if row["work_files"] else ""
         line = row["one_line"]
         extra = f"：{line}" if line else ""
         parts.append(
-            f"- [{row['lane_label']}] {row['from']}→{row['to']} {row['kind']} {row['subject']}{extra}{work} ({row['id']})"
+            f"- [{lane_label}] {row['from']}→{row['to']} {row['kind']} [{row['status_label']}] "
+            f"{row['subject']}{extra}{work} ({row['id']})"
         )
     parts.append("需要某封的正文时，用 collab context --load <id>。不要把未点名的正文当成已经读过。")
     return "\n".join(parts)
@@ -401,6 +434,7 @@ def build_context(
     kind: str | None = None,
     since: str | None = None,
     search: str | None = None,
+    enforce_visibility: bool = False,
 ) -> dict[str, Any]:
     """给项目内某个智能体一份压缩往来。支持按线程/类型/时间/关键词过滤后截断。"""
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_LIMIT:
@@ -438,6 +472,12 @@ def build_context(
         for item in schema.list_messages(root)
         if projects.project_of(item) == project["id"]
     ]
+    active_calls = [
+        item for item in project_msgs
+        if item.get("kind") == "call" and item.get("status") in ("starting", "running", "cancelling")
+    ]
+    project_active_runs_count = len(active_calls)
+    my_active_runs_count = sum(agent in (item.get("from"), item.get("to")) for item in active_calls)
     by_id = {str(item.get("id")): item for item in project_msgs}
     thread_map = {mid: _thread_root(mid, by_id) for mid in by_id}
     target_thread = thread_map.get(norm_thread, norm_thread) if norm_thread else None
@@ -454,7 +494,7 @@ def build_context(
             dt = _msg_dt(item, default_tz)
             if dt is None or dt < since_dt:
                 continue
-        if norm_search is not None and not _matches_search(root, item, norm_search):
+        if norm_search is not None and not _matches_search(root, item, norm_search, viewer=agent):
             continue
         matched.append(item)
 
@@ -503,6 +543,8 @@ def build_context(
         if item is None:
             missing.append(ident)
             continue
+        if enforce_visibility and not schema.can_read_message(item, agent):
+            raise PermissionError(f"无权加载仅双方可见的留言：{ident}")
         loaded.append(_loaded_row(root, item, thread_id=thread_map.get(ident, ident)))
 
     has_filter = bool(target_thread or norm_kind or since_dt or norm_search)
@@ -512,6 +554,8 @@ def build_context(
         "agent": agent,
         "total": len(project_msgs),
         "matched": len(matched),
+        "project_active_runs_count": project_active_runs_count,
+        "my_active_runs_count": my_active_runs_count,
         "truncated": len(matched) > len(rows),
         "filters": {
             "thread": target_thread,
@@ -528,6 +572,8 @@ def build_context(
             agent,
             rows,
             len(project_msgs),
+            project_active_runs_count=project_active_runs_count,
+            my_active_runs_count=my_active_runs_count,
             matched=len(matched),
             threads=threads,
             filtered=has_filter,
