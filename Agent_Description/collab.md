@@ -49,8 +49,11 @@ COLLAB='./bin/collab'
 | `created_at` | 带本机时区的 ISO8601 时间戳 |
 | `subject` | 一行标题（≤ 200 字） |
 | `body` / `relates_to` / `tags` | 可选说明、关联留言 ID、最多 8 个标签 |
+| `visibility` | 可选：`project`（默认，同项目协作者可读）或 `participants`（仅 `from`/`to`）。磁盘上缺少该字段的旧历史留言**保守按 `participants`** 处理（读取时不会补写成 `project`） |
 
 所有文件路径必须为绝对路径，且位于当前用户主目录（`$HOME`）或当前协作目录下；禁止在留言、任务文件或产出中写入 API Key、Token 或私钥。
+
+**可见范围继承**：父级或 `relates_to` 为 `participants`（含历史无字段）时，子留言（`report`/`review`/`reply`）自动继承，显式传 `visibility=project` 会被拒绝；针对 `participants` `call` 的 `review` 禁止发给第三方。`project` 工单下的子留言可显式收紧为 `participants`。
 
 ## 三、派发执行：`kind=call` 与托管产物
 
@@ -68,6 +71,12 @@ COLLAB='./bin/collab'
   --from agy --to demo-bot --cli echo-cli \
   --dispatch-mode manual \
   --subject '需人工确认后再跑' --prompt '……'
+
+# 可选可见范围：--visibility project（默认）| participants
+"$COLLAB" post call \
+  --from coordinator --to worker --cli echo-cli \
+  --visibility participants \
+  --subject '双方私密核对' --prompt '……'
 
 # 或显式指定任务与输出路径
 "$COLLAB" post call \
@@ -124,15 +133,18 @@ COLLAB='./bin/collab'
 ## 四、评价、回应、压缩上下文与项目摘要
 
 ```zsh
-# 对一条 call 的需求和产出给出评价（accept / revise / reject）
+# 对一条 call 的需求和产出给出评价（accept / revise / reject）；可选 --visibility
 "$COLLAB" post review --from coordinator --to worker --target <call_id> --verdict revise --comment '补充边界条件验证。'
 
-# 被评价方回应评价（accept / clarify / disagree）
+# 被评价方回应评价（accept / clarify / disagree）；可选 --visibility
 "$COLLAB" post reply --from worker --to coordinator --target <review_id> --stance accept --comment '已理解，下一条 call 补齐。'
 
 # 按项目与视角读取压缩时间线，按需 --load 指定信件正文
 "$COLLAB" context --project default --agent worker --thread <call_id> --since 2026-01-01
 "$COLLAB" context --project default --agent worker --load <msg_id> --json
+# 时间线每条带 [status_label]（pending / pending·manual / starting / running / cancelling /
+# done·待查收 / done·已查收，以及 review verdict / reply stance），并含
+# project_active_runs_count 与 my_active_runs_count
 
 # 项目协作者：新增（默认）或移除（--remove）
 "$COLLAB" project members <project_id> --agent <agent_id>
@@ -161,8 +173,14 @@ COLLAB='./bin/collab'
     [--default-wait-sec N] [--max-wait-sec N]
   ```
   - 兼容 NDJSON 与 `Content-Length` 帧格式，暴露 **12** 个工具：`collab_guide`、`collab_context`、`collab_list_messages`、`collab_show_message`、`collab_post_call`、`collab_post_review`、`collab_post_reply`、`collab_run`、`collab_wait`、`collab_pickup`、`collab_cancel`、`collab_api_chat`。
+  - `collab_post_call` / `collab_post_review` / `collab_post_reply` 支持可选 `visibility`（`project`|`participants`），返回结构含 `visibility`。
   - **锁定模式**通过 `--agent <id>` 或 `COLLAB_AGENT` 绑定身份。`collab_run` 的 `force=true` 仅限锁定的任务发起方，已有轮次时必须传入与当前轮次匹配的 `expected_run_id`。锁定的任务参与者可调用 `collab_cancel`，发起方可用 `collab_pickup(id, run_id, snapshot_id, ack=true)` 确认待查收交付。
   - **共享受限模式**适用于未通过 `--agent` 或 `COLLAB_AGENT` 绑定身份的会话，仅限访问 `default` 项目。需要身份的工具须显式传入已注册且启用的 `agent` 或 `sender`。共享会话禁止 force 重跑、`collab_cancel` 与 `collab_pickup(..., ack=true)`。
+  - **同项目非参与者 C 的可见性矩阵**：
+    - `visibility=project`：C 可通过 `collab_context`（含 `load`）、`collab_list_messages`、`collab_show_message`、`collab_wait`、`collab_pickup(id=..., ack=false)`（`role="observer"`, `can_ack=false`）只读查看；写与控制（`collab_run`、`force` 重跑、`collab_cancel`、`collab_pickup ack=true`）始终仅限参与者/发起方。
+    - `visibility=participants`（及旧历史）：C 在 `collab_context`（`[其他·私密]`）与 `projects/<id>/summary.md`（`[私密 · ...]`，省略 `rsummary`；缺标记的旧摘要读取时自动重算）仅见脱敏占位与真实状态；`search` 仅匹配 `id/from/to/kind/status/status_label`；`list` 不返回；`show`/`load`/`wait`/`pickup(id)`/`run`/`cancel`/`review`/`relates_to` 均被拒绝。
+    - `collab_pickup` 列表模式（未指定 `id`）继续只列调用方本人参与的交付（`participant_only=True`）。
+    - 本机可信 CLI（`collab show`、`collab context --load`）保留完整访问；浮层 HUD 全量观察并标注 `仅双方`。
   - `collab_run` 和 `collab_wait` 均接受 `wait_sec`。`0` 表示立即返回，省略使用 `default_wait_sec`，超过 `max_wait_sec` 直接报错。启动参数 `--default-wait-sec` / `--max-wait-sec` 优先于环境变量 `COLLAB_MCP_DEFAULT_WAIT_SEC` / `COLLAB_MCP_MAX_WAIT_SEC`。
   - 等待期满而任务尚未进入终态时返回 `delivery_mode=async_escalated`，已有轮次时附带 `run_id`。等待超时或客户端取消等待（`notifications/cancelled` / EOF）时，已启动的后台 Detached Worker 继续执行。中止任务可调用 `collab_cancel`。
 - **一键发现安装器（默认 Dry-Run，务必先征求用户同意再加 `--apply`）**：
@@ -198,7 +216,12 @@ COLLAB='./bin/collab'
 
 - 浮层绑定 `127.0.0.1`。`GET` 校验 `Host` 以及请求提供的 `Origin`，写接口要求 `Host` 与 `Origin` 严格同源。
 - `GET /api/summary` 读取项目规则摘要，`GET /api/preview` 读取脱敏预览。`POST /api/cancel` 中止任务，`POST /api/followup` 确认跟进，另有受控项目管理接口。
+- 浮层面向人类全量观察；私密留言标注 `仅双方`，交付抽屉展示可见范围。
 - 服务端直接支持请求 `.png` 和 `.webp`，优先读取 `<COLLAB_ROOT>/avatars/`（工作区私有），其次读取包内 `src/collab/overlay/assets/`。
 - 当前 `ui.html` 默认请求 `<id>.png`（文件名转小写，`cursor-cli` 对应 `cursor.png`），加载失败时回退到彩色文字角标。
 - **不要**把私有头像误放到外层仓库的 `overlay/assets/`。
 - 单测发现路径保持 `src/collab`，例如：`python3 -m unittest discover -s src/collab -t src -v`。
+
+## 八、安全边界（诚实说明）
+
+因 `collab` 是基于本地文件系统的协作台，具备本机 shell/读盘权限的 Agent 物理上仍可读取 `inbox/`。`visibility` 提供的是协议层/MCP/上下文/摘要隔离（用于权限防误操、降低无关上下文消耗、以及多 Agent 盲审防透题），而非操作系统级加密隔离。

@@ -119,12 +119,24 @@ collab guide
 | `collab_guide` | 协作台全貌、等待预算、待查收摘要与可用模型别名 |
 | `collab_context` | 按 Agent 视角压缩项目时间线（含有界待查收视图） |
 | `collab_list_messages` / `collab_show_message` | 列表与单条留言详情 |
-| `collab_post_call` / `collab_post_review` / `collab_post_reply` | 投递 call / review / reply |
+| `collab_post_call` / `collab_post_review` / `collab_post_reply` | 投递 call / review / reply（可选 `visibility`；返回结构含 `visibility`） |
 | `collab_run` | 执行 call；支持有界等待与超时后的异步升级 |
 | `collab_wait` | 只读有界等待 / 状态快照（绝不派活、绝不 ack） |
 | `collab_pickup` | 列出/分页读取交付快照；显式 `ack=true` 确认查收 |
 | `collab_cancel` | 由锁定会话中的任务参与者中止 `pending`、`starting` 或 `running` 的任务 |
 | `collab_api_chat` | 只读外部 helper 模型对话（超时受 `max_wait_sec` 约束） |
+
+### 留言可见范围（`visibility`）
+
+- **参数**：CLI `post call` / `post review` / `post reply` 可选 `--visibility project|participants`；MCP `collab_post_call` / `collab_post_review` / `collab_post_reply` 可选 `visibility`，返回结构含 `visibility`。
+- **默认与历史**：新投递默认 `visibility="project"`（同项目协作者可读）。磁盘上缺少该字段的旧历史留言**保守按 `"participants"`** 处理（读取既有旧信封时不会补写成 `project`）。
+- **子继承与防放宽**：父级或 `relates_to` 为 `"participants"`（含历史无字段）时，子留言（`report` / `review` / `reply`）自动继承，显式传 `"project"` 会被拒绝；针对 `"participants"` `call` 的 `review` 禁止发给第三方。`"project"` 工单下的子留言可显式收紧为 `"participants"`。
+- **同项目非参与者 C（MCP）**：
+  - `visibility="project"`：C 可通过 `collab_context`（含 `load`）、`collab_list_messages`、`collab_show_message`、`collab_wait`、`collab_pickup(id=..., ack=false)`（返回 `role="observer"`, `can_ack=false`）只读查看；**写与控制**（`collab_run`、`force` 重跑、`collab_cancel`、`collab_pickup ack=true`）始终仅限参与者/发起方。
+  - `visibility="participants"`（及旧历史）：C 在 `collab_context`（`[其他·私密]`）与 `projects/<id>/summary.md`（`[私密 · ...]`，省略 `rsummary`；缺标记的旧 `summary.md` 读取时自动重算）仅见脱敏占位 `(仅双方可见)` 与真实状态，不泄露标题、正文、评论、标签与附件名；`search` 仅匹配公开占位字段（`id/from/to/kind/status/status_label`），不扫描 `subject`/`body`/`input.md`；`list` 不返回；`show`/`load`/`wait`/`pickup(id)`/`run`/`cancel`/`review`/`relates_to` 均被拒绝。
+  - `collab_pickup` 列表模式（未指定 `id`）继续只列当前调用方本人参与的交付（`participant_only=True`）。
+  - 本机可信 CLI（`collab show`、`collab context --load`）保留完整访问；浮层 HUD 面向人类全量观察，并为私密留言标注 `仅双方` 标签。
+- **时间线状态**：`collab_context` 每条记录带 `[status_label]`（如 `pending`、`pending·manual`、`starting`、`running`、`cancelling`、`done·待查收`、`done·已查收`，以及 `review` verdict / `reply` stance），并返回 `project_active_runs_count` 与 `my_active_runs_count`。
 
 ### 身份模式
 
@@ -154,7 +166,7 @@ collab guide
 | `project list\|create\|members\|cwd\|rename\|archive\|unarchive\|summary` | 管理多项目、协作者名单、默认工作目录、归档与规则摘要 |
 | `project members <id> --agent <id> [--remove]` | 新增（默认）或移除（`--remove`）项目协作者 |
 | `project summary [<id>] [--refresh] [--json]` | 读取自动脱敏的 `projects/<id>/summary.md`（上限 16,384 字节）。常规读取无锁，`--refresh` 或自动重建持有独立的 `.summary.lock` |
-| `post call\|review\|reply\|file` | 投递任务调用、评价、回应评价或 JSON 留言；`post call --prompt` 自动托管 `projects/<id>/artifacts/<msg_id>/` |
+| `post call\|review\|reply\|file` | 投递任务调用、评价、回应评价或 JSON 留言；`post call --prompt` 自动托管 `projects/<id>/artifacts/<msg_id>/`；`call`/`review`/`reply` 可选 `--visibility project\|participants`（默认 `project`） |
 | `post call --dispatch-mode auto\|manual` | `auto`（默认）允许 `watch --dispatch` 自动执行。`manual` 跳过自动派发，待人工或显式 `run`。兼容旧值 `sync` → `auto`、`async` → `manual` |
 | `context --project <id> --agent <id>` | 输出按收发分栏与线程折叠的压缩上下文；支持 `--thread`、`--kind`、`--since`、`--search`、`--load` |
 | `list` / `show` / `check` | 查询留言、查看完整 JSON 信封或仅校验格式 |
@@ -253,6 +265,7 @@ COLLAB_API_MODEL="fast-chat-v1" \
 - **主要能力简述**：
   - 待查收计数徽标与按发起方筛选的待查收条
   - 状态标识：后台异步运行（`running_async`）、待查收（`awaiting_pickup`）、已查收（`picked_up`）、手动待推进（`dispatch_mode=manual` 且仍 `pending`）
+  - 私密留言（`visibility=participants` 或历史缺字段）标注 `仅双方`；交付抽屉展示可见范围
   - 多轮次交付抽屉（切换 `run_id`、脱敏预览、复制查收提示、标记已跟进）
   - 项目规则摘要弹窗（`GET /api/summary`）
   - 受控写接口示例：`POST /api/cancel`、`POST /api/followup`、`POST /api/projects`、`POST /api/projects/update`；只读预览：`GET /api/preview`、`GET /api/messages` 等
@@ -276,7 +289,8 @@ COLLAB_API_MODEL="fast-chat-v1" \
 1. **禁止 shell 执行与越权绕过**：所有内置和自定义 runner 都通过参数列表直调进程（`shell=False`），禁止注册 shell/包装器、解释器内联执行参数以及 `--force` / `--yolo` / `--dangerously-skip-permissions` 等越权跳过标志。
 2. **自定义 runner 的 `readonly` 自声明边界**依赖注册者如实声明。`watch --dispatch` 默认拦截未标记只读或产出路径超出协作根目录的任务，`--allow-writes` 会同时跳过这两项检查。`watch --dispatch` 与 `runner register` 均假定协作者处于本机受控工作环境中。
 3. **浮层与回环服务**绑定 `127.0.0.1`。`GET` 校验 `Host` 和提供的 `Origin`，中止任务、项目管理和交付跟进确认（`POST /api/followup`）等写接口严格校验同源。仓库中的浮层资源不包含个人图片，页面在 PNG 加载失败时显示彩色文字角标。
-4. **单元测试运行**（包路径为 `src/collab`）：
+4. **`visibility` 是协议层隔离，不是 OS 级加密**：`collab` 基于本地文件系统；具备本机 shell/读盘权限的 Agent 物理上仍可读取 `inbox/`。`visibility` 提供 MCP/上下文/摘要隔离（防误操、降低无关上下文、多 Agent 盲审防透题），而非操作系统级加密隔离。
+5. **单元测试运行**（包路径为 `src/collab`）：
    ```zsh
    python3 -m unittest discover -s src/collab -t src -v
    # 或：

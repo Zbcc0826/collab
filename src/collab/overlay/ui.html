@@ -217,6 +217,8 @@ body:not(.collapsed) #hud.narrow-bar #project{
 .tag.dlv-pickup{background:rgba(217,119,6,.22);border-color:rgba(251,191,36,.62);color:#fef3c7;font-weight:600}
 .tag.dlv-acked{background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.32);color:#a7f3d0}
 .tag.manual-tag{background:rgba(148,163,184,.12);border-color:rgba(148,163,184,.38);color:#cbd5e1}
+.tag.vis-private{display:inline-flex;align-items:center;gap:3px;background:rgba(100,116,139,.12);border-color:rgba(148,163,184,.34);color:#94a3b8}
+.tag.vis-private svg{width:10px;height:10px;flex-shrink:0;opacity:.9}
 .pickup-hint{font-size:10.5px;color:#fde68a;background:rgba(217,119,6,.12);border:1px solid rgba(251,191,36,.28);border-radius:6px;padding:3px 7px;line-height:1.4}
 .older-hint{font-size:10px;color:#cbd5e1;opacity:.85}
 #pickup-bar{
@@ -871,6 +873,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       addRow('轮次 run_id', runId || '（历史旧轮）');
       addRow('快照 snapshot_id', snapId || '-');
       addRow('交付状态', selectedRun?.delivery_label || selectedRun?.status || msg.state_label || '-');
+      addRow('可见范围', msg.is_private ? '仅双方可见 (participants)' : '项目内可见 (project)');
       if (selectedRun?.acked_at) addRow('查收确认', `${selectedRun.acked_by || 'user'} @ ${selectedRun.acked_at}`);
       wrap.append(card);
 
@@ -1114,6 +1117,20 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
         if (m.dispatch_mode === 'manual' && st === 'pending') {
           mh.append(el('span', 'tag manual-tag', '手动 · 待推进'));
         }
+      }
+      // 仅双方可见徽标：缺 visibility 的历史留言亦保守按 participants 处理
+      if (m.is_private || m.visibility === 'participants') {
+        const vis = el('span', 'tag vis-private');
+        const lock = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        lock.setAttribute('viewBox', '0 0 12 12');
+        lock.setAttribute('aria-hidden', 'true');
+        const lockBody = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        lockBody.setAttribute('fill', 'currentColor');
+        lockBody.setAttribute('d', 'M3.5 5V4a2.5 2.5 0 0 1 5 0v1h.75A1.25 1.25 0 0 1 10.5 6.25v3.5A1.25 1.25 0 0 1 9.25 11h-6.5A1.25 1.25 0 0 1 1.5 9.75v-3.5A1.25 1.25 0 0 1 2.75 5H3.5zm1.1 0h2.8V4a1.4 1.4 0 0 0-2.8 0v1z');
+        lock.append(lockBody);
+        vis.append(lock, document.createTextNode(String(m.visibility_label || '仅双方')));
+        vis.title = '仅参与双方可见（缺少 visibility 的历史留言亦保守按此处理）';
+        mh.append(vis);
       }
       if (m.time || m.created_at) mh.append(el('span', 'm-time', String(m.time || m.created_at).replace(/^.*T/, '').slice(0, 8)));
       mc.append(mh);
