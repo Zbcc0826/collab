@@ -27,17 +27,22 @@ CLIENT_SPECS: dict[str, dict[str, Any]] = {
     "antigravity": {
         "default_agent": None,
         "shared_config": True,
+        "default_wait_sec": 45,
+        "max_wait_sec": 50,
         "skill_rel": ".gemini/config/skills/collab/SKILL.md",
         "mcp_rel": ".gemini/config/mcp_config.json",
         "mcp_format": "json",
         "reload_hint": (
-            "该配置路径通常由多个兼容客户端共用，默认以共享受限模式接入（不写死 --agent）；"
+            "该配置路径通常由多个兼容客户端共用，默认以共享受限模式接入（不写死 --agent），"
+            "并写入 --default-wait-sec 45 --max-wait-sec 50 避免 60s 硬超时；"
             "仅确认独占使用时才显式加 --agent agy。重载客户端 MCP 服务或重启后生效。"
         ),
     },
     "codex": {
         "default_agent": "codex",
         "shared_config": False,
+        "default_wait_sec": None,
+        "max_wait_sec": None,
         "skill_rel": ".codex/skills/collab/SKILL.md",
         "mcp_rel": ".codex/config.toml",
         "mcp_format": "toml",
@@ -46,6 +51,8 @@ CLIENT_SPECS: dict[str, dict[str, Any]] = {
     "cursor": {
         "default_agent": "cursor-cli",
         "shared_config": False,
+        "default_wait_sec": None,
+        "max_wait_sec": None,
         "skill_rel": ".cursor/skills/collab/SKILL.md",
         "mcp_rel": ".cursor/mcp.json",
         "mcp_format": "json",
@@ -54,6 +61,8 @@ CLIENT_SPECS: dict[str, dict[str, Any]] = {
     "claude": {
         "default_agent": "claude",
         "shared_config": False,
+        "default_wait_sec": None,
+        "max_wait_sec": None,
         "skill_rel": ".claude/skills/collab/SKILL.md",
         "mcp_rel": ".claude.json",
         "mcp_format": "json",
@@ -62,6 +71,8 @@ CLIENT_SPECS: dict[str, dict[str, Any]] = {
     "generic": {
         "default_agent": None,
         "shared_config": True,
+        "default_wait_sec": None,
+        "max_wait_sec": None,
         "skill_rel": ".agents/skills/collab/SKILL.md",
         "mcp_rel": None,
         "mcp_format": "json",
@@ -199,19 +210,26 @@ def render_skill_md(
     agent: str | None,
     server_name: str,
     include_mcp: bool,
+    wait_budget: dict[str, float] | None = None,
 ) -> str:
     identity_line = (
         f"- **Locked Agent Identity**: `{agent}` (session bound via `--agent {agent}`; "
         "cross-identity overrides are rejected)"
         if agent
         else "- **Shared MCP Mode (Unlocked)**: no default identity bound; pass explicit registered & enabled "
-        "`sender`/`agent` (shared mode is scoped to project `default`; `force`-rerun and `collab_cancel` require "
-        "a locked `--agent` session or local CLI/Overlay)"
+        "`sender`/`agent` (shared mode is scoped to project `default`; `force`-rerun, `collab_cancel`, and "
+        "`collab_pickup(ack=true)` require a locked `--agent` session or local CLI/Overlay)"
+    )
+    budget_note = (
+        f"- **Client Wait Budget**: default `{wait_budget['default_wait_sec']:g}s`, "
+        f"max `{wait_budget['max_wait_sec']:g}s` (long runs auto-escalate cleanly without dropping the worker)\n"
+        if wait_budget is not None
+        else ""
     )
     mcp_note = (
-        f"- **Preferred Interface (MCP `{server_name}`)**: call `collab_guide`, `collab_context`, "
-        "`collab_post_call`, `collab_run`, `collab_post_review`, `collab_post_reply`, `collab_cancel`, "
-        "and `collab_api_chat` directly when mounted.\n"
+        f"- **Preferred Interface (MCP `{server_name}`, 12 tools)**: call `collab_guide`, `collab_context`, "
+        "`collab_post_call`, `collab_run`, `collab_wait`, `collab_pickup`, `collab_post_review`, "
+        "`collab_post_reply`, `collab_cancel`, and `collab_api_chat` directly when mounted.\n"
         if include_mcp
         else ""
     )
@@ -234,20 +252,27 @@ def render_skill_md(
         "# Collab Local Multi-Agent Mailbox\n\n"
         f"- **Workspace Root (`COLLAB_ROOT`)**: {_inline_code(str(root))}\n"
         f"{identity_line}\n"
+        f"{budget_note}"
         f"- **CLI Entrypoint**: {_inline_code(display_cli)}\n"
         f"{mcp_note}\n"
-        "## Quick Workflow\n\n"
-        f"1. **Inspect peers & context**: run {_inline_code(workspace_cli + ' guide')} or "
+        "## Quick Workflow (12-Tool Unified Sync/Async)\n\n"
+        f"1. **Inspect peers, context & pending pickups**: run {_inline_code(workspace_cli + ' guide')} or "
         f"{_inline_code(workspace_cli + ' context --project default --agent ' + agent_flag)} "
-        "(or call `collab_guide` / `collab_context` via MCP).\n"
-        "2. **Dispatch peer work**: call `collab_post_call` -> `collab_run` "
+        "(or call `collab_guide` / `collab_context` via MCP to see `pending_pickups` and `recent_deliveries`).\n"
+        "2. **Dispatch & bounded-wait**: call `collab_post_call` -> `collab_run` "
         f"(CLI: {_inline_code(dispatch_cli)} "
-        f"then {_inline_code(workspace_cli + ' run <id>')}).\n"
-        "3. **Review or reply**: call `collab_post_review` / `collab_post_reply` referencing the target ID.\n"
-        "4. **External helper API**: use `collab_api_chat` or "
+        f"then {_inline_code(workspace_cli + ' run --detach <id>')}). "
+        "Pass `dispatch_mode='manual'` only when pre-approval is required (note: background `watch --dispatch` automatically picks up non-`manual` calls).\n"
+        "3. **Follow up & pick up**: if `collab_run` returns `delivery_mode='async_escalated'`, wait read-only via "
+        "`collab_wait(id, run_id)` or retrieve deliverables in another session with `collab_pickup` "
+        f"(CLI: {_inline_code(workspace_cli + ' pickup <id>')}). "
+        "`collab_pickup` is read-only by default; only confirm with explicit `ack=true` + `id` + `run_id` + `snapshot_id` after verifying the result.\n"
+        "4. **Review or reply**: call `collab_post_review` / `collab_post_reply` referencing the target ID.\n"
+        "5. **External helper API**: use `collab_api_chat` or "
         f"{_inline_code(api_cli)} "
-        "for read-only helper model queries.\n\n"
+        "for quick read-only queries (for long-running API calls > `max_wait_sec`, use `collab_post_call(cli='api')` + `collab_run`).\n\n"
         "## Guardrails\n\n"
+        "- Client cancelling/closing an MCP wait does **not** abort the background task (`客户端取消等待 ≠ 中止任务`); explicitly call `collab_cancel(id, run_id)` or click Overlay 「中止」 to stop execution.\n"
         "- Never inspect, echo, or commit external API private credential files.\n"
         "- Keep `--sandbox read-only` / `--mode plan` unless workspace writes are explicitly requested.\n"
         "- In shell invocations, pass multi-line or backtick prompts via `--body-file` instead of inline `--body`.\n"
@@ -950,6 +975,54 @@ def _inspect_registered_agent(root: Path, agent: str | None) -> str | None:
     return "unregistered"
 
 
+def _parse_optional_wait_sec(raw: Any, label: str) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{label} 必须是数字")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            raise ValueError(f"{label} 不能为空")
+        try:
+            val = float(cleaned)
+        except ValueError:
+            raise ValueError(f"{label} 必须是数字") from None
+    else:
+        raise ValueError(f"{label} 必须是数字")
+    if not math.isfinite(val) or val < 0 or val > 3600:
+        raise ValueError(f"{label} 必须在 [0, 3600] 秒范围内")
+    return val
+
+
+def _format_wait_sec_arg(value: float) -> str:
+    if float(value).is_integer():
+        return str(int(value))
+    return f"{value:g}"
+
+
+def _resolve_target_wait_budget(
+    spec: dict[str, Any],
+    cli_default: float | None,
+    cli_max: float | None,
+) -> dict[str, float] | None:
+    spec_def = spec.get("default_wait_sec")
+    spec_max = spec.get("max_wait_sec")
+    if cli_default is None and cli_max is None:
+        if spec_def is None and spec_max is None:
+            return None
+        eff_def = float(spec_def if spec_def is not None else 120.0)
+        eff_max = float(spec_max if spec_max is not None else 600.0)
+    else:
+        eff_def = cli_default if cli_default is not None else float(spec_def if spec_def is not None else 120.0)
+        eff_max = cli_max if cli_max is not None else float(spec_max if spec_max is not None else 600.0)
+    if eff_def > eff_max:
+        raise ValueError(f"default_wait_sec ({eff_def:g}) 不能大于 max_wait_sec ({eff_max:g})")
+    return {"default_wait_sec": eff_def, "max_wait_sec": eff_max}
+
+
 def run_setup(
     root: Path,
     *,
@@ -962,6 +1035,8 @@ def run_setup(
     skill_path: Path | None = None,
     mcp_config: Path | None = None,
     mcp_format: str = "json",
+    default_wait_sec: int | float | str | None = None,
+    max_wait_sec: int | float | str | None = None,
     apply: bool = False,
     remove: bool = False,
 ) -> dict[str, Any]:
@@ -985,6 +1060,8 @@ def run_setup(
         raise ValueError(f"mode 只能是 {', '.join(MODES)}")
     srv_name = validate_server_name(server_name)
     explicit_agent = validate_agent_id(agent)
+    parsed_default_wait = _parse_optional_wait_sec(default_wait_sec, "default_wait_sec")
+    parsed_max_wait = _parse_optional_wait_sec(max_wait_sec, "max_wait_sec")
     if explicit_agent is not None and len(targets_list) > 1:
         raise ValueError("同时设置多个客户端时请省略 --agent，让各客户端使用各自的默认身份")
     if (skill_path is not None or mcp_config is not None) and targets_list != ["custom"]:
@@ -1028,6 +1105,8 @@ def run_setup(
             spec = {
                 "default_agent": None,
                 "shared_config": True,
+                "default_wait_sec": None,
+                "max_wait_sec": None,
                 "mcp_format": mcp_format,
                 "reload_hint": "已按自定义路径生成/更新 Skill 与 MCP 配置；请在该 Agent 客户端内刷新配置或新开会话生效。",
             }
@@ -1039,9 +1118,19 @@ def run_setup(
             mcp_target_path = (home_dir / spec["mcp_rel"]) if spec["mcp_rel"] is not None else None
 
         bound_agent = explicit_agent if explicit_agent is not None else spec["default_agent"]
+        wait_budget = _resolve_target_wait_budget(spec, parsed_default_wait, parsed_max_wait)
         mcp_args = [*base_args, "mcp", "--root", str(resolved_root)]
         if bound_agent:
             mcp_args.extend(["--agent", bound_agent])
+        if wait_budget is not None:
+            mcp_args.extend(
+                [
+                    "--default-wait-sec",
+                    _format_wait_sec_arg(wait_budget["default_wait_sec"]),
+                    "--max-wait-sec",
+                    _format_wait_sec_arg(wait_budget["max_wait_sec"]),
+                ]
+            )
         mcp_entry = {"command": command, "args": mcp_args}
 
         mcp_snippet: dict[str, Any]
@@ -1070,6 +1159,7 @@ def run_setup(
                     agent=bound_agent,
                     server_name=srv_name,
                     include_mcp=want_mcp,
+                    wait_budget=wait_budget,
                 )
                 if original.text == new_skill:
                     status = "unchanged"
@@ -1120,6 +1210,7 @@ def run_setup(
                 "client": client_id,
                 "agent": bound_agent,
                 "identity_mode": "locked" if bound_agent else "shared",
+                "wait_budget": wait_budget,
                 "agent_registry_status": _inspect_registered_agent(resolved_root, bound_agent),
                 "shared_config_warning": shared_warning,
                 "actions": actions,
@@ -1176,6 +1267,12 @@ def format_setup_report(report: dict[str, Any]) -> str:
         else:
             lines.append(
                 f"[{item['client']}] 身份模式: (未绑定默认身份 · 共享受限模式：写操作须显式传 sender，禁止 force 重跑与中止)"
+            )
+        wb = item.get("wait_budget")
+        if wb is not None:
+            lines.append(
+                f"  等待预算: --default-wait-sec {_format_wait_sec_arg(wb['default_wait_sec'])} "
+                f"--max-wait-sec {_format_wait_sec_arg(wb['max_wait_sec'])}"
             )
         for act in item["actions"]:
             path_part = act["path"] or "(仅输出配置片段)"

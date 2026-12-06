@@ -83,6 +83,8 @@ def cmd_post_call(args: argparse.Namespace) -> int:
         call["mode"] = args.mode
     if args.model:
         call["model"] = args.model
+    if getattr(args, "dispatch_mode", None):
+        call["dispatch_mode"] = args.dispatch_mode
     raw: dict[str, Any] = {
         "v": 1,
         "kind": "call",
@@ -211,13 +213,48 @@ def cmd_run(
     no_feedback: bool = False,
     worker: bool = False,
     run_id: str | None = None,
+    detach: bool = False,
+    expected_run_id: str | None = None,
+    idempotency_key: str | None = None,
 ) -> int:
-    """执行一条 call。"""
+    """执行一条 call（支持后台 --detach 预占位启动及内部 --worker 认领执行）。"""
+    if detach and worker:
+        raise ValueError("--detach 和 --worker 不能同时使用")
+    if detach and run_id:
+        raise ValueError("--detach 不能与 --run-id 同时使用")
+    root = _root()
+    if detach:
+        started = runners.start_detached_run(
+            root,
+            message_id,
+            force=force,
+            expected_run_id=expected_run_id,
+            idempotency_key=idempotency_key,
+            no_feedback=no_feedback,
+            require_expected_run_id=False,
+        )
+        msg = started["message"]
+        run_rec = started.get("run") or {}
+        out: dict[str, Any] = {
+            "id": msg["id"],
+            "run_id": started["run_id"],
+            "state": started["state"],
+            "status": run_rec.get("status") or msg.get("status"),
+            "reused": bool(started.get("reused")),
+            "runner_log_path": started.get("runner_log_path"),
+            "output_path": (msg.get("call") or {}).get("output_path"),
+        }
+        if run_rec.get("snapshot_id"):
+            out["snapshot_id"] = run_rec["snapshot_id"]
+        if run_rec.get("exit_code") is not None:
+            out["exit_code"] = run_rec["exit_code"]
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
     if worker:
         if not run_id:
             raise ValueError("--worker 必须配合 --run-id 使用")
         message = runners.run_saved(
-            _root(),
+            root,
             message_id,
             force=force,
             no_feedback=no_feedback,
@@ -225,11 +262,137 @@ def cmd_run(
             managed=True,
         )
     else:
-        message = runners.run_saved(_root(), message_id, force=force, no_feedback=no_feedback)
+        message = runners.run_saved(
+            root,
+            message_id,
+            force=force,
+            no_feedback=no_feedback,
+            expected_run_id=expected_run_id,
+            idempotency_key=idempotency_key,
+        )
     print(f"{message['status']} exit={message.get('exit_code')} {message['call']['output_path']}")
     if message.get("stderr_tail") and message.get("status") != "done":
         print(message["stderr_tail"], file=sys.stderr)
     return 0 if message.get("status") == "done" else 1
+
+
+def cmd_pickup(args: argparse.Namespace) -> int:
+    """列出待查收交付、分页阅读不可变快照，或显式 --ack 确认。"""
+    root = _root()
+    if args.id is None:
+        if args.ack:
+            raise ValueError("--ack 必须指定目标留言 id")
+        if args.run_id or args.snapshot_id or args.offset > 0:
+            raise ValueError("--run-id / --snapshot-id / --offset 必须配合留言 id 使用")
+        if args.agent:
+            agents = registry.read(root)
+            if args.agent not in agents:
+                raise ValueError(f"未知代理 {args.agent}")
+        allowed_projects = None
+        if args.project:
+            projects.get_project(root, args.project)
+            allowed_projects = {args.project}
+        views = mcp_server.collect_delivery_views(
+            root,
+            caller=args.agent,
+            is_locked=bool(args.agent),
+            allowed_projects=allowed_projects,
+            participant_only=bool(args.agent),
+        )
+        paged = mcp_server.paginate_pending_pickups(views["pending_pickups"], cursor=args.cursor, limit=args.limit)
+        payload = {
+            "mode": "list",
+            "caller": args.agent,
+            "pending_pickups": paged["items"],
+            "total_pending": paged["total"],
+            "has_more": paged["has_more"],
+            "next_cursor": paged["next_cursor"],
+            "active_runs": views["active_runs"][: args.limit],
+            "total_active": len(views["active_runs"]),
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(mcp_server.format_pickup_list_text(payload))
+        return 0
+
+    _, message = schema.find_message(root, args.id)
+    if message.get("kind") != "call":
+        raise ValueError("只有 kind=call 的留言支持 pickup")
+
+    if args.ack:
+        acked_by = (args.by or args.agent or "user").strip()
+        acked = runners.ack_delivery(
+            root,
+            args.id,
+            run_id=args.run_id,
+            snapshot_id=args.snapshot_id,
+            acked_by=acked_by,
+        )
+        run_rec = acked["run"]
+        payload = {
+            "mode": "ack",
+            "acked": True,
+            "already_acked": bool(acked["already_acked"]),
+            "id": acked["id"],
+            "run_id": acked["run_id"],
+            "snapshot_id": run_rec.get("snapshot_id"),
+            "status": run_rec.get("status"),
+            "acked_at": run_rec.get("acked_at"),
+            "acked_by": run_rec.get("acked_by"),
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            verb = "already_acked" if acked["already_acked"] else "acked"
+            print(f"{verb} {acked['id']} run={acked['run_id']} snapshot={run_rec.get('snapshot_id') or '-'} by={run_rec.get('acked_by')}")
+        return 0
+
+    detail = mcp_server.build_pickup_detail(
+        root,
+        message,
+        run_id=args.run_id,
+        snapshot_id=args.snapshot_id,
+        include_output=not args.no_output,
+        offset_chars=args.offset,
+        max_output_chars=args.max_chars,
+        viewer=args.agent,
+        is_locked=bool(args.agent),
+    )
+    if args.json:
+        print(json.dumps(mcp_server._redact_obj(detail), ensure_ascii=False, indent=2))
+    else:
+        print(mcp_server.format_pickup_detail_text(detail))
+    return 0
+
+
+def cmd_followup(args: argparse.Namespace) -> int:
+    """人工标记指定交付轮次已跟进确认。"""
+    acked_by = (args.by or "user").strip()
+    acked = runners.ack_delivery(
+        _root(),
+        args.id,
+        run_id=args.run_id,
+        snapshot_id=args.snapshot_id,
+        acked_by=acked_by,
+    )
+    run_rec = acked["run"]
+    payload = {
+        "acked": True,
+        "already_acked": bool(acked["already_acked"]),
+        "id": acked["id"],
+        "run_id": acked["run_id"],
+        "snapshot_id": run_rec.get("snapshot_id"),
+        "status": run_rec.get("status"),
+        "acked_at": run_rec.get("acked_at"),
+        "acked_by": run_rec.get("acked_by"),
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        verb = "already_acked" if acked["already_acked"] else "acked"
+        print(f"{verb} {acked['id']} run={acked['run_id']} by={run_rec.get('acked_by')}")
+    return 0
 
 
 def cmd_project(args: argparse.Namespace) -> int:
@@ -402,7 +565,16 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     else:
         env_agent = (os.environ.get("COLLAB_AGENT") or "").strip()
         default_agent = env_agent or None
-    server = mcp_server.CollabMCPServer(root, default_agent=default_agent)
+    default_wait, max_wait = mcp_server.resolve_wait_budget_from_env(
+        default_wait_sec=args.default_wait_sec,
+        max_wait_sec=args.max_wait_sec,
+    )
+    server = mcp_server.CollabMCPServer(
+        root,
+        default_agent=default_agent,
+        default_wait_sec=default_wait,
+        max_wait_sec=max_wait,
+    )
     return server.serve_stdio()
 
 
@@ -420,6 +592,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
         skill_path=args.skill_path,
         mcp_config=args.mcp_config,
         mcp_format=args.mcp_format,
+        default_wait_sec=args.default_wait_sec,
+        max_wait_sec=args.max_wait_sec,
         apply=args.apply,
         remove=args.remove,
     )
@@ -500,6 +674,11 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     )
     call.add_argument("--model", help="agy、cursor-cli、api 或自定义 runner 的模型名 / 别名")
     call.add_argument("--timeout", type=int, default=schema.DEFAULT_TIMEOUT)
+    call.add_argument(
+        "--dispatch-mode",
+        choices=("auto", "manual", "sync", "async"),
+        help="派发策略：auto（默认，允许 watch --dispatch 自动执行）或 manual（跳过自动执行，待人工/显式 run 推进）",
+    )
     call.add_argument("--overwrite", action="store_true", help="允许 run 覆盖已有产出")
     call.add_argument("--force", action="store_true", help="目标 Agent 暂不可用时仍强制投递")
     call.add_argument("--relates-to", help="可选的相关留言 id")
@@ -522,6 +701,7 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
 
     cancel = sub.add_parser("cancel", help="中止一条 call")
     cancel.add_argument("id")
+    cancel.add_argument("--run-id", help="可选：只中止指定 run_id 轮次")
     cancel.add_argument("--reason", default="")
 
     listing = sub.add_parser("list", help="列出留言")
@@ -576,10 +756,35 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="执行一条 call")
     run.add_argument("id")
+    run.add_argument("--detach", action="store_true", help="预占位并拉起独立后台 Detached Worker 后立即输出 JSON（含 run_id）")
     run.add_argument("--force", action="store_true", help="已完成时重跑，并允许覆盖产出")
+    run.add_argument("--expected-run-id", help="CAS 重跑预期上一轮 run_id")
+    run.add_argument("--idempotency-key", help="可选：重试幂等键")
     run.add_argument("--no-feedback", action="store_true", help="执行结束后不自动向发起方投递 report 回执")
     run.add_argument("--worker", action="store_true", help="[内部入口] Detached Worker 认领预占位并执行（勿手动调用）")
     run.add_argument("--run-id", help="[内部参数] 配合 --worker 指定预占位轮次 run_id")
+
+    pickup_parser = sub.add_parser("pickup", help="列出待查收交付、分页读取快照或显式 --ack 确认")
+    pickup_parser.add_argument("id", nargs="?", help="目标 call id；省略则列出待查收与运行中轮次")
+    pickup_parser.add_argument("--agent", help="按参与 Agent 过滤（并在读详情时计算 can_ack）")
+    pickup_parser.add_argument("--project", help="列表模式下按项目过滤")
+    pickup_parser.add_argument("--run-id", help="指定轮次 run_id")
+    pickup_parser.add_argument("--snapshot-id", help="指定不可变快照 snapshot_id")
+    pickup_parser.add_argument("--cursor", help="列表模式翻页游标")
+    pickup_parser.add_argument("--limit", type=int, default=20, help="列表模式每页条数")
+    pickup_parser.add_argument("--offset", type=int, default=0, help="按 Unicode 码点分页的起始偏移")
+    pickup_parser.add_argument("--max-chars", type=int, default=mcp_server.DEFAULT_OUTPUT_PREVIEW_CHARS, help="本次读取最大字符数")
+    pickup_parser.add_argument("--no-output", action="store_true", help="只读元信息、摘要与评价，不加载产出预览")
+    pickup_parser.add_argument("--ack", action="store_true", help="显式确认已查收（写入 acked_at / acked_by）")
+    pickup_parser.add_argument("--by", help="配合 --ack 指定确认人标识（默认取 --agent 或 user）")
+    pickup_parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
+
+    followup_parser = sub.add_parser("followup", help="人工标记某个受管交付轮次已跟进确认")
+    followup_parser.add_argument("id", help="目标 call id")
+    followup_parser.add_argument("--run-id", help="可选：指定轮次 run_id（默认最近终态轮次）")
+    followup_parser.add_argument("--snapshot-id", help="可选：校验快照 snapshot_id")
+    followup_parser.add_argument("--by", default="user", help="确认人标识（默认 user）")
+    followup_parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
 
     pulse_parser = sub.add_parser("pulse", help="检测收件箱变化并计算自适应轮询间隔")
     pulse_parser.add_argument("--agent", help="仅检测指定收件人的收件箱")
@@ -638,6 +843,8 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
         "--agent",
         help="锁定当前 MCP 会话的 Agent 身份（如 codex / cursor-cli；也可用 COLLAB_AGENT；省略时进入受限共享模式）",
     )
+    mcp_parser.add_argument("--default-wait-sec", help="单次 collab_run/collab_wait 默认阻塞等待秒数（覆盖 COLLAB_MCP_DEFAULT_WAIT_SEC）")
+    mcp_parser.add_argument("--max-wait-sec", help="单次 MCP RPC 允许的最大等待秒数（覆盖 COLLAB_MCP_MAX_WAIT_SEC）")
 
     setup_parser = sub.add_parser("setup", help="预览或安装各 Agent 客户端的全局 Skill 与本地 stdio MCP 接入")
     setup_parser.add_argument(
@@ -659,6 +866,8 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     setup_parser.add_argument("--skill-path", type=Path, help="仅配合 --client custom：自定义 SKILL.md 写入路径")
     setup_parser.add_argument("--mcp-config", type=Path, help="仅配合 --client custom：自定义 MCP 配置文件路径")
     setup_parser.add_argument("--mcp-format", choices=("json", "toml"), default="json", help="仅配合 --client custom：MCP 配置格式")
+    setup_parser.add_argument("--default-wait-sec", help="覆盖客户端 MCP 默认等待秒数（需与 --max-wait-sec 合法配合）")
+    setup_parser.add_argument("--max-wait-sec", help="覆盖客户端 MCP 最大等待秒数")
     setup_parser.add_argument("--apply", action="store_true", help="真正写入/修改配置文件（省略时仅安全预览）")
     setup_parser.add_argument("--remove", action="store_true", help="预览或移除已安装的 Skill 与 MCP 条目")
     setup_parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
@@ -748,7 +957,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "check":
             return cmd_check(args.path)
         if args.command == "cancel":
-            message = runners.cancel_call(_root(), args.id, args.reason)
+            message = runners.cancel_call(_root(), args.id, args.reason, run_id=args.run_id)
             print(f"{message['status']} {message['id']}")
             return 0
         if args.command == "run":
@@ -758,7 +967,14 @@ def main(argv: list[str] | None = None) -> int:
                 no_feedback=args.no_feedback,
                 worker=args.worker,
                 run_id=args.run_id,
+                detach=args.detach,
+                expected_run_id=args.expected_run_id,
+                idempotency_key=args.idempotency_key,
             )
+        if args.command == "pickup":
+            return cmd_pickup(args)
+        if args.command == "followup":
+            return cmd_followup(args)
         if args.command == "pulse":
             return cmd_pulse(args)
         if args.command == "watch":

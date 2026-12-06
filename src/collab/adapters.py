@@ -463,6 +463,13 @@ def build_guide(root: Path) -> dict[str, Any]:
                 f"{cli_path} post call --from <your_id> --to <target> "
                 "--cli <runner_id> --subject '<标题>' --prompt '<任务内容>'"
             ),
+            "post_call_manual": (
+                f"{cli_path} post call --from <your_id> --to <target> "
+                "--cli <runner_id> --dispatch-mode manual --subject '<标题>' --prompt '<任务内容>'"
+            ),
+            "run_detach": f"{cli_path} run --detach <msg_id>",
+            "pickup": f"{cli_path} pickup --agent <your_id> [<msg_id>]",
+            "followup": f"{cli_path} followup <msg_id> --run-id <run_id>",
             "add_api_model": (
                 f"{cli_path} api add-model <alias> "
                 "--base-url https://api.example.com/v1 --model <model_id> --key-env <ENV_VAR>"
@@ -514,10 +521,13 @@ def format_guide_text(guide: dict[str, Any]) -> str:
             f"  3) 可选：接入无本地 CLI harness 的模型（API 通道独立绑定 key / base_url / model）:",
             f"     {guide['onboarding']['add_api_model']}",
             f"     {guide['onboarding']['call_api_model']}",
-            f"  4) 向其他代理派活 / 查收件箱 / 看上下文:",
+            f"  4) 向其他代理派活 / 异步拉起 / 查收与跟进 / 看上下文:",
             f"     {guide['onboarding']['post_call_inline']}",
+            f"     {guide['onboarding']['run_detach']}",
+            f"     {guide['onboarding']['pickup']}",
             f"     {guide['onboarding']['check_inbox']}",
             f"     {guide['onboarding']['read_context']}",
+            "     (仅需人工预审时加 --dispatch-mode manual；后台 watch --dispatch 会自动接单非 manual 工单；客户端取消等待 ≠ 中止任务)",
             f"  5) 可选：永久接入新会话自动发现（写入全局 Skill 与本地 stdio MCP；先预览再 --apply）:",
             f"     {guide['cli_path']} setup --client auto [--apply]   # 或 --client custom 指定任意产品路径",
         ]

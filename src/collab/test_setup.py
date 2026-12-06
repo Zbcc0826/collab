@@ -75,12 +75,13 @@ class SetupClientTests(unittest.TestCase):
         self.assertTrue(agy_data["customFlag"])
         self.assertIn("other_srv", agy_data["mcpServers"])
         self.assertEqual(
-            agy_data["mcpServers"]["collab"]["args"][-3:],
-            ["mcp", "--root", str(self.root.resolve())],
+            agy_data["mcpServers"]["collab"]["args"][-7:],
+            ["mcp", "--root", str(self.root.resolve()), "--default-wait-sec", "45", "--max-wait-sec", "50"],
         )
         self.assertNotIn("--agent", agy_data["mcpServers"]["collab"]["args"])
         self.assertIsNone(r_agy["targets"][0]["agent"])
         self.assertEqual(r_agy["targets"][0]["identity_mode"], "shared")
+        self.assertEqual(r_agy["targets"][0]["wait_budget"], {"default_wait_sec": 45.0, "max_wait_sec": 50.0})
 
         agy_skill = self.home / ".gemini/config/skills/collab/SKILL.md"
         skill_text = agy_skill.read_text(encoding="utf-8")
@@ -98,6 +99,7 @@ class SetupClientTests(unittest.TestCase):
         cur_data = json.loads(cursor_cfg.read_text(encoding="utf-8"))
         self.assertIn("codegraph", cur_data["mcpServers"])
         self.assertEqual(cur_data["mcpServers"]["collab"]["args"][-1], "cursor-cli")
+        self.assertNotIn("--default-wait-sec", cur_data["mcpServers"]["collab"]["args"])
 
         # 4. Remove removes only collab & SKILL.md while preserving other_srv & customFlag
         r_rm = setup_client.run_setup(self.root, clients=["antigravity"], home=self.home, apply=True, remove=True)
@@ -570,6 +572,27 @@ class SetupClientTests(unittest.TestCase):
         )
         self.assertEqual(r_ghost["targets"][0]["agent_registry_status"], "unregistered")
         self.assertIn("未在 agents.json 注册", setup_client.format_setup_report(r_ghost))
+
+    def test_per_client_wait_profiles_and_explicit_overrides(self) -> None:
+        r_default = setup_client.run_setup(self.root, clients=["antigravity", "codex"], home=self.home, apply=False)
+        agy_t, codex_t = r_default["targets"]
+        self.assertEqual(agy_t["wait_budget"], {"default_wait_sec": 45.0, "max_wait_sec": 50.0})
+        self.assertIsNone(codex_t["wait_budget"])
+        self.assertIn("--default-wait-sec", agy_t["mcp_snippet"]["mcpServers"]["collab"]["args"])
+        self.assertNotIn("--default-wait-sec", codex_t["mcp_snippet"]["toml"])
+
+        # Explicit overrides work and invalid default > max fails loudly
+        r_override = setup_client.run_setup(
+            self.root, clients=["codex"], home=self.home, default_wait_sec=90, max_wait_sec=180, apply=False,
+        )
+        self.assertEqual(r_override["targets"][0]["wait_budget"], {"default_wait_sec": 90.0, "max_wait_sec": 180.0})
+        self.assertIn("--default-wait-sec", r_override["targets"][0]["mcp_snippet"]["toml"])
+        self.assertIn("--max-wait-sec", r_override["targets"][0]["mcp_snippet"]["toml"])
+
+        with self.assertRaises(ValueError):
+            setup_client.run_setup(
+                self.root, clients=["codex"], home=self.home, default_wait_sec=100, max_wait_sec=50, apply=False,
+            )
 
 
 if __name__ == "__main__":

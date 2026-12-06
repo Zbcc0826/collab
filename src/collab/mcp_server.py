@@ -7,17 +7,22 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
+from dataclasses import dataclass, field
 import errno
 import io
 import json
 import math
 import os
+import queue
 import re
+import signal
 import stat
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -38,12 +43,29 @@ DEFAULT_LIST_LIMIT = 30
 MAX_LIST_LIMIT = 100
 DEFAULT_API_TIMEOUT_SEC = 120
 MAX_API_TIMEOUT_SEC = 600
+DEFAULT_WAIT_SEC = 120.0
+MAX_WAIT_SEC = 600.0
+_WAIT_POLL_INTERVAL_SEC = 0.05
+_WAIT_RESPONSE_MARGIN_SEC = 0.05
+_PROGRESS_INTERVAL_SEC = 1.0
+_MAX_GUIDE_PENDING_PICKUPS = 5
+_MAX_GUIDE_RECENT_DELIVERIES = 5
+_DEFAULT_PICKUP_LIST_LIMIT = 20
+_MAX_PICKUP_LIST_LIMIT = 100
+_MAX_OFFSET_CHARS = 10_000_000
+_WRITER_QUEUE_MAX = 64
 
 _AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 _HEADER_RE = re.compile(rb"^[A-Za-z][A-Za-z0-9-]*[ \t]*:")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _EOF = object()
-_BACKGROUND_TOOLS = ("collab_run", "collab_api_chat")
+_WRITER_STOP = object()
+_WAIT_TOOLS = ("collab_run", "collab_wait")
+_API_TOOLS = ("collab_api_chat",)
+_BACKGROUND_TOOLS = _WAIT_TOOLS + _API_TOOLS
+CANCEL_WAIT_NOTE = (
+    "客户端取消等待 ≠ 中止任务；如需强制中止后台执行请调用 collab_cancel(id, run_id) 或点击浮层「中止」按钮。"
+)
 
 
 class RpcFrameError(Exception):
@@ -164,6 +186,14 @@ def _validate_tool_args(args: dict[str, Any], input_schema: dict[str, Any]) -> N
             if type(value) is not int:
                 raise ValueError(f"{key} 必须是整数")
             if not rule["minimum"] <= value <= rule["maximum"]:
+                raise ValueError(f"{key} 必须在 [{rule['minimum']}, {rule['maximum']}] 范围内")
+        elif kind == "number":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{key} 必须是数字")
+            num = float(value)
+            if not math.isfinite(num):
+                raise ValueError(f"{key} 必须是有限数字")
+            if not float(rule["minimum"]) <= num <= float(rule["maximum"]):
                 raise ValueError(f"{key} 必须在 [{rule['minimum']}, {rule['maximum']}] 范围内")
         elif kind == "boolean" and not isinstance(value, bool):
             raise ValueError(f"{key} 必须是布尔值")
@@ -373,11 +403,597 @@ def _tool_ok(text: str, structured: dict[str, Any] | None = None) -> dict[str, A
     return out
 
 
-def _tool_err(message: str) -> dict[str, Any]:
-    return {
+def _tool_err(message: str, structured: dict[str, Any] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
         "content": [{"type": "text", "text": message}],
         "isError": True,
     }
+    if structured is not None:
+        out["structuredContent"] = structured
+    return out
+
+
+def parse_wait_sec_value(raw: Any, label: str) -> float:
+    """解析并校验非负有限等待秒数。"""
+    if isinstance(raw, bool):
+        raise ValueError(f"{label} 必须是数字")
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            raise ValueError(f"{label} 不能为空")
+        try:
+            value = float(cleaned)
+        except ValueError:
+            raise ValueError(f"{label} 必须是数字") from None
+    else:
+        raise ValueError(f"{label} 必须是数字")
+    if not math.isfinite(value):
+        raise ValueError(f"{label} 必须是有限数字")
+    if value < 0 or value > float(schema.TIMEOUT_MAX):
+        raise ValueError(f"{label} 必须在 [0, {schema.TIMEOUT_MAX}] 秒范围内")
+    return value
+
+
+def validate_wait_budget(default_wait_sec: int | float, max_wait_sec: int | float) -> tuple[float, float]:
+    """严格校验 default_wait_sec 与 max_wait_sec，非法直接报错，绝不静默裁剪。"""
+    default_val = parse_wait_sec_value(default_wait_sec, "default_wait_sec")
+    max_val = parse_wait_sec_value(max_wait_sec, "max_wait_sec")
+    if default_val > max_val:
+        raise ValueError(
+            f"default_wait_sec ({default_val:g}) 不能大于 max_wait_sec ({max_val:g})"
+        )
+    return default_val, max_val
+
+
+def resolve_wait_budget_from_env(
+    *,
+    default_wait_sec: Any = None,
+    max_wait_sec: Any = None,
+) -> tuple[float, float]:
+    """按 CLI > 环境变量 > 内置默认解析并校验等待预算。"""
+    raw_default = default_wait_sec
+    if raw_default is None:
+        env_def = os.environ.get("COLLAB_MCP_DEFAULT_WAIT_SEC")
+        if env_def is not None and env_def.strip():
+            raw_default = env_def.strip()
+        elif env_def is not None:
+            raise ValueError("COLLAB_MCP_DEFAULT_WAIT_SEC 不能为空")
+        else:
+            raw_default = DEFAULT_WAIT_SEC
+
+    raw_max = max_wait_sec
+    if raw_max is None:
+        env_max = os.environ.get("COLLAB_MCP_MAX_WAIT_SEC")
+        if env_max is not None and env_max.strip():
+            raw_max = env_max.strip()
+        elif env_max is not None:
+            raise ValueError("COLLAB_MCP_MAX_WAIT_SEC 不能为空")
+        else:
+            raw_max = MAX_WAIT_SEC
+
+    return validate_wait_budget(
+        parse_wait_sec_value(raw_default, "default_wait_sec"),
+        parse_wait_sec_value(raw_max, "max_wait_sec"),
+    )
+
+
+def _encode_pickup_cursor(key: tuple[str, str, str]) -> str:
+    payload = json.dumps({"t": key[0], "i": key[1], "r": key[2]}, ensure_ascii=False, separators=(",", ":"))
+    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+
+
+def _decode_pickup_cursor(cursor: str) -> tuple[str, str, str]:
+    if not isinstance(cursor, str) or not cursor.strip():
+        raise ValueError("无效的 cursor")
+    try:
+        raw = base64.urlsafe_b64decode(cursor.strip().encode("ascii"))
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise ValueError("无效的 cursor") from None
+    if not isinstance(obj, dict) or not all(isinstance(obj.get(k), str) for k in ("t", "i", "r")):
+        raise ValueError("无效的 cursor")
+    return (obj["t"], obj["i"], obj["r"])
+
+
+def format_run_brief(
+    message: dict[str, Any],
+    run: dict[str, Any] | None,
+    *,
+    viewer: str | None = None,
+    is_locked: bool = False,
+) -> dict[str, Any]:
+    """格式化单轮交付摘要记录（兼容受管轮次与历史非受管终态工单）。"""
+    proj_id = projects.project_of(message)
+    delivery_state = schema.project_delivery_state(message, run)
+    if run is not None:
+        status = str(run.get("status") or message.get("status") or "")
+        started_at = run.get("started_at") or message.get("started_at")
+        finished_at = run.get("finished_at") or message.get("finished_at")
+        exit_code = run.get("exit_code")
+        if exit_code is None and status == message.get("status"):
+            exit_code = message.get("exit_code")
+        run_id = run.get("run_id")
+        snapshot_id = run.get("snapshot_id")
+        summary = str(run.get("summary") or "")
+        artifact_available = bool(run.get("artifact_available"))
+        artifact_bytes = int(run.get("artifact_bytes") or 0)
+        artifact_path = run.get("artifact_path")
+        snapshot_chars = int(run.get("snapshot_chars") or 0)
+        report_id = run.get("report_id")
+        report_delivery_state = run.get("report_delivery_state")
+        runner_log_path = run.get("runner_log_path")
+        acked_at = run.get("acked_at")
+        acked_by = run.get("acked_by")
+        if not acked_at:
+            runs = schema.get_call_runs(message)
+            if runs and run_id == runs[-1].get("run_id"):
+                acked_at = message.get("followup_acked_at")
+                acked_by = message.get("followup_acked_by")
+    else:
+        status = str(message.get("status") or "")
+        started_at = message.get("started_at")
+        finished_at = message.get("finished_at")
+        exit_code = message.get("exit_code")
+        run_id = None
+        snapshot_id = None
+        call_block = message.get("call") if isinstance(message.get("call"), dict) else {}
+        summary = ""
+        artifact_available = bool(call_block.get("output_path"))
+        artifact_bytes = 0
+        artifact_path = call_block.get("output_path")
+        snapshot_chars = 0
+        report_id = None
+        report_delivery_state = None
+        runner_log_path = None
+        acked_at = message.get("followup_acked_at")
+        acked_by = message.get("followup_acked_by")
+
+    item: dict[str, Any] = {
+        "id": str(message.get("id") or ""),
+        "run_id": run_id,
+        "snapshot_id": snapshot_id,
+        "project": proj_id,
+        "subject": str(message.get("subject") or ""),
+        "from": str(message.get("from") or ""),
+        "to": str(message.get("to") or ""),
+        "status": status,
+        "delivery_state": delivery_state,
+        "delivery_label": schema.DELIVERY_STATE_LABELS.get(delivery_state, ""),
+        "exit_code": exit_code,
+        "duration_sec": runners._calc_duration_sec(started_at, finished_at),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "summary": runners._redact_summary(summary) if summary else "",
+        "artifact_available": artifact_available,
+        "artifact_bytes": artifact_bytes,
+        "artifact_path": artifact_path,
+        "snapshot_chars": snapshot_chars,
+        "report_id": report_id,
+        "report_delivery_state": report_delivery_state,
+        "runner_log_path": runner_log_path,
+        "acked_at": acked_at,
+        "acked_by": acked_by,
+    }
+    if viewer is not None:
+        if message.get("from") == viewer:
+            item["role"] = "initiator"
+        elif message.get("to") == viewer:
+            item["role"] = "recipient"
+        else:
+            item["role"] = "observer"
+        item["can_ack"] = bool(
+            is_locked
+            and message.get("from") == viewer
+            and run is not None
+            and run.get("managed")
+            and status in schema.TERMINAL_STATUSES
+            and not acked_at
+        )
+    return item
+
+
+def collect_delivery_views(
+    root: Path,
+    *,
+    caller: str | None = None,
+    is_locked: bool = False,
+    allowed_projects: set[str] | None = None,
+    participant_only: bool = True,
+) -> dict[str, list[dict[str, Any]]]:
+    """收集可见范围内的待查收、后台运行中及最近交付轮次。"""
+    calls = schema.list_messages(root, kind="call")
+    pending_rows: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
+    active_rows: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
+    recent_rows: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
+
+    for msg in calls:
+        proj_id = projects.project_of(msg)
+        if allowed_projects is not None and proj_id not in allowed_projects:
+            continue
+        if participant_only and caller is not None and caller not in (msg.get("from"), msg.get("to")):
+            continue
+        runs = schema.get_call_runs(msg)
+        managed_runs = [row for row in runs if row.get("managed")]
+        if managed_runs:
+            for run in managed_runs:
+                state = schema.project_delivery_state(msg, run)
+                brief = format_run_brief(msg, run, viewer=caller, is_locked=is_locked)
+                if state == "awaiting_pickup":
+                    key = (
+                        str(run.get("finished_at") or msg.get("finished_at") or msg.get("created_at") or ""),
+                        str(msg.get("id") or ""),
+                        str(run.get("run_id") or ""),
+                    )
+                    pending_rows.append((key, brief))
+                    recent_rows.append((key, brief))
+                elif state == "running_async":
+                    key = (
+                        str(run.get("started_at") or run.get("created_at") or msg.get("created_at") or ""),
+                        str(msg.get("id") or ""),
+                        str(run.get("run_id") or ""),
+                    )
+                    active_rows.append((key, brief))
+                elif state == "picked_up":
+                    key = (
+                        str(run.get("finished_at") or msg.get("finished_at") or msg.get("created_at") or ""),
+                        str(msg.get("id") or ""),
+                        str(run.get("run_id") or ""),
+                    )
+                    recent_rows.append((key, brief))
+        elif msg.get("status") in schema.TERMINAL_STATUSES:
+            brief = format_run_brief(msg, None, viewer=caller, is_locked=is_locked)
+            key = (
+                str(msg.get("finished_at") or msg.get("created_at") or ""),
+                str(msg.get("id") or ""),
+                "",
+            )
+            recent_rows.append((key, brief))
+
+    pending_rows.sort(key=lambda pair: pair[0], reverse=True)
+    active_rows.sort(key=lambda pair: pair[0], reverse=True)
+    recent_rows.sort(key=lambda pair: pair[0], reverse=True)
+    return {
+        "pending_pickups": [item for _, item in pending_rows],
+        "active_runs": [item for _, item in active_rows],
+        "recent_deliveries": [item for _, item in recent_rows],
+    }
+
+
+def _pickup_key(item: dict[str, Any]) -> tuple[str, str, str]:
+    return (
+        str(item.get("finished_at") or ""),
+        str(item.get("id") or ""),
+        str(item.get("run_id") or ""),
+    )
+
+
+def paginate_pending_pickups(
+    items: list[dict[str, Any]],
+    *,
+    cursor: str | None = None,
+    limit: int = _DEFAULT_PICKUP_LIST_LIMIT,
+) -> dict[str, Any]:
+    """按 (finished_at, id, run_id) 降序键集游标分页，避免翻页中确认前页导致漂移。"""
+    if cursor is not None:
+        after_key = _decode_pickup_cursor(cursor)
+        remaining = [row for row in items if _pickup_key(row) < after_key]
+    else:
+        remaining = list(items)
+    page = remaining[:limit]
+    has_more = len(remaining) > limit
+    next_cursor = _encode_pickup_cursor(_pickup_key(page[-1])) if has_more and page else None
+    return {
+        "items": page,
+        "total": len(items),
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+    }
+
+
+def _collect_related_feedback(
+    root: Path,
+    msg_id: str,
+    proj_id: str,
+    run_id: str | None,
+    run_rec: dict[str, Any] | None,
+) -> tuple[str, list[dict[str, Any]], int]:
+    """提取关联回执摘要与最新 5 条脱敏评价。"""
+    report_summary = str((run_rec or {}).get("summary") or "")
+    report_id = (run_rec or {}).get("report_id")
+    reports = schema.list_messages(root, kind="report", project=proj_id)
+    matched_reports = []
+    for rep in reports:
+        blk = rep.get("report") if isinstance(rep.get("report"), dict) else {}
+        if blk.get("target_id") != msg_id:
+            continue
+        if run_id is not None and blk.get("run_id") not in (None, run_id) and rep.get("id") != report_id:
+            continue
+        matched_reports.append(rep)
+    if matched_reports:
+        preferred = [r for r in matched_reports if (r.get("report") or {}).get("run_id") == run_id or r.get("id") == report_id]
+        chosen = preferred[-1] if preferred else matched_reports[-1]
+        chosen_blk = chosen.get("report") if isinstance(chosen.get("report"), dict) else {}
+        if isinstance(chosen_blk.get("summary"), str) and chosen_blk["summary"].strip():
+            report_summary = chosen_blk["summary"]
+    redacted_report_summary, _ = redact_multiline(report_summary, limit=1_000)
+
+    reviews_all = [
+        rev
+        for rev in schema.list_messages(root, kind="review", project=proj_id)
+        if isinstance(rev.get("review"), dict) and rev["review"].get("target_id") == msg_id
+    ]
+    compact_reviews: list[dict[str, Any]] = []
+    for rev in reviews_all[-5:]:
+        rblk = rev.get("review") or {}
+        comment_text, _ = redact_multiline(str(rblk.get("comment") or ""), limit=300)
+        compact_reviews.append(
+            {
+                "id": rev.get("id"),
+                "from": rev.get("from"),
+                "to": rev.get("to"),
+                "verdict": rblk.get("verdict"),
+                "created_at": rev.get("created_at"),
+                "subject": rev.get("subject"),
+                "comment": comment_text,
+            }
+        )
+    return redacted_report_summary, compact_reviews, len(reviews_all)
+
+
+def format_pickup_detail_text(detail: dict[str, Any]) -> str:
+    """将 build_pickup_detail 结果格式化为清晰文本（也是预算测算的文本视图）。"""
+    status = detail.get("status") or "-"
+    run_id = detail.get("run_id") or "-"
+    snap_id = detail.get("snapshot_id") or "-"
+    exit_code = detail.get("exit_code")
+    lines = [
+        f"[{detail.get('delivery_label') or detail.get('delivery_state') or status}] {detail.get('id')} (run={run_id}, snapshot={snap_id})",
+        f"主题: {detail.get('subject') or ''} | {detail.get('from')} -> {detail.get('to')} | status={status} exit={exit_code}",
+    ]
+    if detail.get("report_summary"):
+        lines.append(f"摘要: {detail['report_summary']}")
+    preview = detail.get("output_preview")
+    if isinstance(preview, dict):
+        if preview.get("available"):
+            lines.append(
+                f"产出片段: chars=[{preview.get('offset_chars', 0)}..{preview.get('next_offset', 0)}]/{preview.get('total_chars', 0)}"
+                f" has_more={bool(preview.get('has_more'))}"
+            )
+            if preview.get("text"):
+                lines.append("")
+                lines.append(str(preview["text"]))
+        elif preview.get("reason"):
+            lines.append(f"产出不可预览: {preview['reason']}")
+    if detail.get("runner_log_excerpt"):
+        lines.append("")
+        lines.append("runner.log:")
+        lines.append(str(detail["runner_log_excerpt"]))
+    if detail.get("can_ack"):
+        lines.append("")
+        lines.append(
+            f"提示: 确认无误后请显式调用 collab_pickup(id={detail['id']!r}, run_id={run_id!r}, snapshot_id={snap_id!r}, ack=True) 标记已查收。"
+        )
+    lines.append(CANCEL_WAIT_NOTE)
+    return "\n".join(lines)
+
+
+def build_pickup_detail(
+    root: Path,
+    message: dict[str, Any],
+    *,
+    run_id: str | None = None,
+    snapshot_id: str | None = None,
+    include_output: bool = True,
+    offset_chars: int = 0,
+    max_output_chars: int = DEFAULT_OUTPUT_PREVIEW_CHARS,
+    viewer: str | None = None,
+    is_locked: bool = False,
+    max_response_bytes: int = MAX_RESPONSE_BYTES - 8192,
+) -> dict[str, Any]:
+    """读取并组装单轮只读交付详情，按编码字节数预留 JSON 响应预算，绝不截断结构化元字段。"""
+    if type(offset_chars) is not int or offset_chars < 0:
+        raise ValueError("offset_chars 必须是非负整数")
+    if type(max_output_chars) is not int or max_output_chars < 1:
+        raise ValueError("max_output_chars 必须是正整数")
+    if run_id is not None:
+        run_id = schema.validate_run_id(run_id)
+    if snapshot_id is not None:
+        snapshot_id = schema.validate_snapshot_id(snapshot_id)
+    if offset_chars > 0 and (run_id is None or snapshot_id is None):
+        raise ValueError("续页读取（offset_chars > 0）必须同时提供 run_id 与 snapshot_id")
+
+    target_run = schema.get_run_record(message, run_id)
+    if run_id is not None and target_run is None:
+        raise ValueError(f"找不到轮次 {run_id}")
+
+    actual_run_id = str(target_run["run_id"]) if target_run is not None else None
+    actual_snap_id = target_run.get("snapshot_id") if target_run is not None else None
+    if not include_output and snapshot_id is not None:
+        if target_run is None or actual_snap_id != snapshot_id:
+            raise runners.ExpectedRunMismatchError(
+                "快照版本已过期或不匹配，请重新拉取当前轮次",
+                run_id=actual_run_id,
+            )
+
+    brief = format_run_brief(message, target_run, viewer=viewer, is_locked=is_locked)
+    call_block = message.get("call") if isinstance(message.get("call"), dict) else {}
+    proj_id = projects.project_of(message)
+
+    input_res = _read_safe_output(root, call_block.get("input_path"), limit=1_000)
+    input_excerpt = str(input_res.get("text") or "") if input_res.get("available") else ""
+    report_summary, compact_reviews, reviews_total = _collect_related_feedback(
+        root, str(message["id"]), proj_id, actual_run_id, target_run,
+    )
+
+    runner_log_excerpt = ""
+    if target_run is not None and target_run.get("runner_log_path") and target_run.get("status") != "done":
+        try:
+            raw_log = runners.read_runner_log(root, str(target_run["runner_log_path"]), max_bytes=8192)
+            runner_log_excerpt, _ = redact_multiline(raw_log, limit=2_000)
+        except (OSError, ValueError):
+            runner_log_excerpt = ""
+
+    output_preview: dict[str, Any] | None = None
+    full_slice_text = ""
+    if include_output:
+        if target_run is not None:
+            slc = runners.read_run_snapshot_slice(
+                root,
+                message,
+                run_id=actual_run_id,
+                snapshot_id=snapshot_id,
+                offset_chars=offset_chars,
+                max_chars=max_output_chars,
+            )
+            full_slice_text = str(slc.get("text") or "")
+            output_preview = {
+                "available": bool(slc["available"]),
+                "run_id": slc["run_id"],
+                "snapshot_id": slc["snapshot_id"],
+                "path": target_run.get("snapshot_path") or target_run.get("artifact_path"),
+                "text": full_slice_text,
+                "total_chars": int(slc["total_chars"]),
+                "offset_chars": int(slc["offset_chars"]),
+                "next_offset": int(slc["next_offset"]),
+                "has_more": bool(slc["has_more"]),
+                "truncated": bool(slc["has_more"]),
+            }
+            if not slc["available"]:
+                output_preview["reason"] = "artifact_unavailable"
+        else:
+            if offset_chars > 0:
+                raise ValueError("历史未托管轮次不支持按 snapshot_id 续页切片")
+            legacy = _read_safe_output(root, call_block.get("output_path"), limit=max_output_chars)
+            full_slice_text = str(legacy.get("text") or "")
+            output_preview = {
+                **legacy,
+                "run_id": None,
+                "snapshot_id": None,
+                "total_chars": len(full_slice_text),
+                "offset_chars": 0,
+                "next_offset": len(full_slice_text),
+                "has_more": False,
+            }
+
+    detail: dict[str, Any] = {
+        **brief,
+        "acked": bool(brief.get("acked_at")),
+        "input_excerpt": input_excerpt,
+        "report_summary": report_summary,
+        "reviews": compact_reviews,
+        "reviews_total": reviews_total,
+        "runner_log_excerpt": runner_log_excerpt,
+        "output_preview": output_preview,
+        "cancel_wait_note": CANCEL_WAIT_NOTE,
+    }
+
+    def _encoded_size(cand: dict[str, Any]) -> int:
+        probe_text = format_pickup_detail_text(cand)
+        return len(_encode_response(_rpc_result("probe", _tool_ok(probe_text, cand))))
+
+    if _encoded_size(detail) > max_response_bytes:
+        # 先按编码字节数对 output_preview 做码点二分收缩，保持 next_offset / has_more / snapshot_id 严格一致。
+        if isinstance(output_preview, dict) and output_preview.get("available") and full_slice_text:
+            orig_total = int(output_preview.get("total_chars") or len(full_slice_text))
+            lo, hi = 0, len(full_slice_text)
+            best = 0
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand_text = full_slice_text[:mid]
+                output_preview["text"] = cand_text
+                output_preview["next_offset"] = offset_chars + mid
+                output_preview["has_more"] = (offset_chars + mid) < orig_total
+                output_preview["truncated"] = output_preview["has_more"]
+                if _encoded_size(detail) <= max_response_bytes:
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            cand_text = full_slice_text[:best]
+            output_preview["text"] = cand_text
+            output_preview["next_offset"] = offset_chars + best
+            output_preview["has_more"] = (offset_chars + best) < orig_total
+            output_preview["truncated"] = output_preview["has_more"]
+            if best < len(full_slice_text):
+                output_preview["budget_clamped"] = True
+
+        for shrink_key in ("runner_log_excerpt", "input_excerpt", "report_summary"):
+            if _encoded_size(detail) <= max_response_bytes:
+                break
+            if isinstance(detail.get(shrink_key), str) and detail[shrink_key]:
+                detail[shrink_key] = detail[shrink_key][:200]
+                if _encoded_size(detail) > max_response_bytes:
+                    detail[shrink_key] = ""
+
+    return detail
+
+
+def format_pickup_list_text(payload: dict[str, Any]) -> str:
+    pending = payload.get("pending_pickups") or []
+    active = payload.get("active_runs") or []
+    lines = [
+        f"待查收 ({payload.get('total_pending', len(pending))}):"
+        + (f"（当前页 {len(pending)} 条，has_more={bool(payload.get('has_more'))}）" if pending else " 无")
+    ]
+    for item in pending:
+        lines.append(
+            f"  - {item['id']} run={item['run_id']} snap={item.get('snapshot_id') or '-'} "
+            f"[{item['status']}] {item['from']}->{item['to']} {item['subject']}"
+        )
+    if active:
+        lines.append(f"后台运行中 ({payload.get('total_active', len(active))}):")
+        for item in active:
+            lines.append(f"  - {item['id']} run={item['run_id']} [{item['status']}] {item['from']}->{item['to']} {item['subject']}")
+    lines.append(CANCEL_WAIT_NOTE)
+    return "\n".join(lines)
+
+
+@dataclass
+class _WaitHandle:
+    """连接内存态等待句柄（绝不落盘），仅用于单次 MCP RPC 等待唤醒与静默取消。"""
+
+    request_id: Any
+    started_mono: float
+    event: threading.Event = field(default_factory=threading.Event)
+    cancelled: bool = False
+    admitted: bool = False
+    response_committed: bool = False
+    msg_id: str | None = None
+    run_id: str | None = None
+    progress_token: str | int | None = None
+    send_progress: Callable[[str | int, float, float | None, str], None] | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def cancel(self) -> None:
+        with self._lock:
+            if not self.response_committed:
+                self.cancelled = True
+        self.event.set()
+
+    def is_cancelled(self) -> bool:
+        with self._lock:
+            return self.cancelled
+
+    def try_admit(self, msg_id: str) -> bool:
+        with self._lock:
+            if self.cancelled:
+                return False
+            self.admitted = True
+            self.msg_id = msg_id
+            return True
+
+    def set_run_id(self, run_id: str) -> None:
+        with self._lock:
+            self.run_id = run_id
+
+    def try_commit_response(self) -> bool:
+        with self._lock:
+            if self.cancelled:
+                return False
+            self.response_committed = True
+            return True
 
 
 def _ro_hint() -> dict[str, bool]:
@@ -399,9 +1015,16 @@ def _write_hint(*, open_world: bool = False) -> dict[str, bool]:
 
 
 class CollabMCPServer:
-    """管理单个 Collab 协作根目录的无状态 JSON-RPC 工具分发器。"""
+    """管理单个 Collab 协作根目录的本地 JSON-RPC 工具分发器（支持有界同步等待与并发取消）。"""
 
-    def __init__(self, root: Path, *, default_agent: str | None = None):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        default_agent: str | None = None,
+        default_wait_sec: float = DEFAULT_WAIT_SEC,
+        max_wait_sec: float = MAX_WAIT_SEC,
+    ):
         self.root = Path(root).expanduser().resolve()
         if default_agent is not None:
             cleaned = default_agent.strip()
@@ -411,6 +1034,8 @@ class CollabMCPServer:
         else:
             self.default_agent = None
 
+        self.default_wait_sec, self.max_wait_sec = validate_wait_budget(default_wait_sec, max_wait_sec)
+        self._tls = threading.local()
         self._tools: list[dict[str, Any]] = self._build_tool_definitions()
         self._input_schemas = {tool["name"]: tool["inputSchema"] for tool in self._tools}
         self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -422,6 +1047,8 @@ class CollabMCPServer:
             "collab_post_review": self._tool_post_review,
             "collab_post_reply": self._tool_post_reply,
             "collab_run": self._tool_run,
+            "collab_wait": self._tool_wait,
+            "collab_pickup": self._tool_pickup,
             "collab_cancel": self._tool_cancel,
             "collab_api_chat": self._tool_api_chat,
         }
@@ -437,22 +1064,29 @@ class CollabMCPServer:
                 "This session is running in SHARED (unlocked) mode with no default identity "
                 "(call collab_guide first to inspect registered collaborators): "
                 "pass an explicit registered and enabled 'sender'/'agent' on calls (self-declared posting relies on "
-                "trusted local collaborators; scoped to project 'default'; force-rerun and collab_cancel are disabled). "
+                "trusted local collaborators; scoped to project 'default'; force-rerun, collab_cancel, and pickup ack=true are disabled). "
             )
         return (
-            f"Collab local multi-agent mailbox MCP server for workspace '{self.root}'. "
+            f"Collab local multi-agent mailbox MCP server for workspace '{self.root}' "
+            f"(wait_budget default={self.default_wait_sec:g}s, max={self.max_wait_sec:g}s). "
             f"{identity}"
-            "Use collab_* tools directly to inspect team context, dispatch tasks (collab_post_call + collab_run), "
-            "post reviews/replies, or query external helper models via collab_api_chat without re-scanning README docs."
+            "12-tool unified workflow: dispatch via collab_post_call -> start and bounded-wait via collab_run; "
+            "if it returns delivery_mode='async_escalated' with run_id, follow up with read-only collab_wait; "
+            "retrieve deliverables across sessions with collab_pickup (read-only by default, paginate with run_id+snapshot_id+offset_chars), "
+            "and confirm delivery ONLY via explicit collab_pickup(id, run_id, snapshot_id, ack=true) in a locked initiator session. "
+            "Specify dispatch_mode='manual' on collab_post_call when human pre-approval is required before execution "
+            "(background watch --dispatch skips 'manual' calls). "
+            f"{CANCEL_WAIT_NOTE}"
         )
 
     def _build_tool_definitions(self) -> list[dict[str, Any]]:
+        wait_max = float(self.max_wait_sec)
         return [
             {
                 "name": "collab_guide",
                 "description": (
                     "Inspect the local Collab workspace: registered agents and live availability, "
-                    "runnable CLIs, active projects, default identity, and configured public API model aliases."
+                    "runnable CLIs, active projects, default identity, wait budget, pending_pickups, recent_deliveries, and API model aliases."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -461,7 +1095,11 @@ class CollabMCPServer:
                             "type": "boolean",
                             "description": "Include configured public API helper model aliases (secrets never included).",
                             "default": True,
-                        }
+                        },
+                        "agent": {
+                            "type": "string",
+                            "description": "Optional caller agent id (must match --agent in locked mode; pass registered id in shared mode to include visible pending_pickups).",
+                        },
                     },
                     "additionalProperties": False,
                 },
@@ -470,7 +1108,7 @@ class CollabMCPServer:
             {
                 "name": "collab_context",
                 "description": (
-                    "Read a compressed, thread-folded project timeline from an agent's perspective "
+                    "Read a compressed, thread-folded project timeline and bounded pending_pickups/recent_deliveries from an agent's perspective "
                     "(locked to --agent when bound; shared mode requires explicit agent and allows project 'default' only); "
                     "pass load=[message_ids] for participant messages to expand full bodies and safe workspace excerpts."
                 ),
@@ -545,6 +1183,11 @@ class CollabMCPServer:
                         "mode": {"type": "string"},
                         "model": {"type": "string"},
                         "timeout_sec": {"type": "integer", "minimum": schema.TIMEOUT_MIN, "maximum": schema.TIMEOUT_MAX},
+                        "dispatch_mode": {
+                            "type": "string",
+                            "enum": ["auto", "manual", "sync", "async"],
+                            "description": "Execution dispatch policy: 'auto' (default) or 'manual' (skip watch --dispatch auto-pickup; legacy 'sync'/'async' mapped).",
+                        },
                         "relates_to": {"type": "string"},
                         "tags": {"type": "array", "items": {"type": "string"}},
                         "overwrite": {"type": "boolean", "default": False},
@@ -601,7 +1244,11 @@ class CollabMCPServer:
             },
             {
                 "name": "collab_run",
-                "description": "Execute a saved call message safely (single concurrency per message; force rerun requires locked initiator).",
+                "description": (
+                    "Pre-claim and run a call via an isolated Detached Worker, then bounded-wait up to wait_sec. "
+                    "Returns delivery_mode='sync' on completion or delivery_mode='async_escalated' with run_id if still running. "
+                    "Duplicate calls when active return typed 'already_running'. Force rerun requires locked initiator + expected_run_id."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -609,6 +1256,20 @@ class CollabMCPServer:
                         "agent": {"type": "string", "description": "Caller agent id (optional and must match --agent in locked mode; required in shared mode)."},
                         "force": {"type": "boolean", "default": False},
                         "no_feedback": {"type": "boolean", "default": False},
+                        "wait_sec": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": wait_max,
+                            "description": f"Bounded RPC wait budget in seconds (0..{wait_max:g}; defaults to server --default-wait-sec={self.default_wait_sec:g}).",
+                        },
+                        "expected_run_id": {
+                            "type": "string",
+                            "description": "Current run_id required for CAS --force rerun when previous managed runs exist.",
+                        },
+                        "idempotency_key": {
+                            "type": "string",
+                            "description": "Optional retry idempotency key (returns the already-admitted run_id on retry).",
+                        },
                         "max_output_chars": {"type": "integer", "minimum": 200, "maximum": MAX_OUTPUT_PREVIEW_CHARS},
                     },
                     "required": ["id"],
@@ -617,12 +1278,63 @@ class CollabMCPServer:
                 "annotations": _write_hint(open_world=True),
             },
             {
-                "name": "collab_cancel",
-                "description": "Cancel a pending or running call message safely (requires locked participant session).",
+                "name": "collab_wait",
+                "description": (
+                    "Pure read-only bounded wait or status snapshot on an active/completed call run (never spawns and never acks). "
+                    "Pass wait_sec=0 for an immediate non-blocking status snapshot."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "id": {"type": "string"},
+                        "run_id": {"type": "string", "description": "Optional specific run_id (defaults to active or latest run)."},
+                        "agent": {"type": "string", "description": "Caller agent id (optional and must match --agent in locked mode; required in shared mode)."},
+                        "wait_sec": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": wait_max,
+                            "description": f"Bounded RPC wait budget in seconds (0..{wait_max:g}; defaults to {self.default_wait_sec:g}).",
+                        },
+                        "max_output_chars": {"type": "integer", "minimum": 200, "maximum": MAX_OUTPUT_PREVIEW_CHARS},
+                    },
+                    "required": ["id"],
+                    "additionalProperties": False,
+                },
+                "annotations": _ro_hint(),
+            },
+            {
+                "name": "collab_pickup",
+                "description": (
+                    "List awaiting_pickup/running_async deliveries (when id is omitted), paginate immutable redacted snapshot output by Unicode codepoints, "
+                    "or explicitly confirm pickup (ack=true with id+run_id+snapshot_id, initiator-only in locked mode). Read-only by default (ack=false)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "Optional call id; omit to list pending_pickups and active_runs."},
+                        "run_id": {"type": "string", "description": "Specific run_id (required for offset_chars > 0 and ack=true)."},
+                        "snapshot_id": {"type": "string", "description": "Immutable snapshot_id (required for offset_chars > 0 and ack=true)."},
+                        "agent": {"type": "string", "description": "Caller agent id (optional and must match --agent in locked mode; required in shared mode)."},
+                        "project": {"type": "string", "description": "Optional project filter when listing."},
+                        "cursor": {"type": "string", "description": "Opaque keyset pagination cursor from a previous list call."},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": _MAX_PICKUP_LIST_LIMIT, "default": _DEFAULT_PICKUP_LIST_LIMIT},
+                        "include_output": {"type": "boolean", "default": True},
+                        "offset_chars": {"type": "integer", "minimum": 0, "maximum": _MAX_OFFSET_CHARS, "default": 0},
+                        "max_output_chars": {"type": "integer", "minimum": 200, "maximum": MAX_OUTPUT_PREVIEW_CHARS, "default": DEFAULT_OUTPUT_PREVIEW_CHARS},
+                        "ack": {"type": "boolean", "default": False, "description": "Explicitly mark delivery acked_at/acked_by (locked initiator only)."},
+                    },
+                    "additionalProperties": False,
+                },
+                "annotations": _write_hint(),
+            },
+            {
+                "name": "collab_cancel",
+                "description": "Cancel a pending, starting, or running call message safely (requires locked participant session).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "run_id": {"type": "string", "description": "Optional target run_id guard to prevent cancelling a different round."},
                         "agent": {"type": "string", "description": "Caller agent id (must match --agent in locked mode)."},
                         "reason": {"type": "string"},
                     },
@@ -633,7 +1345,10 @@ class CollabMCPServer:
             },
             {
                 "name": "collab_api_chat",
-                "description": "Send a direct read-only chat prompt to a configured OpenAI-compatible helper model alias or default API channel.",
+                "description": (
+                    "Send a direct read-only chat prompt to a configured OpenAI-compatible helper model alias. "
+                    "If timeout_sec exceeds server max_wait_sec, use collab_post_call(cli='api') + collab_run instead."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -659,6 +1374,19 @@ class CollabMCPServer:
     @staticmethod
     def _is_participant(message: dict[str, Any], agent: str) -> bool:
         return message.get("from") == agent or message.get("to") == agent
+
+    def _current_wait_handle(self) -> _WaitHandle | None:
+        return getattr(self._tls, "wait_handle", None)
+
+    def _resolve_wait_sec(self, raw: Any) -> float:
+        if raw is None:
+            return float(self.default_wait_sec)
+        val = parse_wait_sec_value(raw, "wait_sec")
+        if val > self.max_wait_sec:
+            raise ValueError(
+                f"wait_sec ({val:g}s) 超过当前 MCP 服务允许上限 max_wait_sec={self.max_wait_sec:g}s（不静默裁剪，请缩小 wait_sec 或等待异步升级）"
+            )
+        return val
 
     def _require_registered_agent(self, agent_id: str, *, require_enabled: bool = True) -> dict[str, Any]:
         agents = registry.read(self.root)
@@ -737,9 +1465,15 @@ class CollabMCPServer:
 
     def _tool_guide(self, args: dict[str, Any]) -> dict[str, Any]:
         include_models = _optional_bool(args, "include_models", default=True)
+        explicit_agent = _optional_str(args, "agent")
         guide = adapters.build_guide(self.root)
         guide["default_agent"] = self.default_agent
         guide["identity_mode"] = "locked" if self.default_agent else "shared"
+        guide["wait_budget"] = {
+            "default_wait_sec": self.default_wait_sec,
+            "max_wait_sec": self.max_wait_sec,
+        }
+        guide["cancel_wait_note"] = CANCEL_WAIT_NOTE
         models_public: list[dict[str, str]] = []
         if include_models:
             for row in helper_models.metadata(self.root).values():
@@ -755,7 +1489,17 @@ class CollabMCPServer:
         guide["api_models"] = models_public
 
         lines = [adapters.format_guide_text(guide)]
+        pickup_viewer: str | None = None
+        pickup_locked = False
+        allowed_projects: set[str] | None = None
+        pickup_scope = "omitted_shared_no_agent"
+
         if self.default_agent:
+            if explicit_agent is not None and explicit_agent != self.default_agent:
+                raise PermissionError(
+                    f"身份不匹配：当前 MCP 会话已锁定为 {self.default_agent}，"
+                    f"不能以 {explicit_agent} 身份查看指引（请省略 agent 或使用 {self.default_agent}）"
+                )
             agents_map = registry.read(self.root)
             row = agents_map.get(self.default_agent)
             registered = row is not None
@@ -767,15 +1511,69 @@ class CollabMCPServer:
                     0,
                     f"警告：当前绑定身份 {self.default_agent} 尚未在 agents.json 注册，请先执行 collab agent register {self.default_agent}",
                 )
+                pickup_scope = "identity_unregistered"
             elif not enabled:
                 lines.insert(0, f"警告：当前绑定身份 {self.default_agent} 已停用，请先启用后再操作")
+                pickup_scope = "identity_disabled"
+            else:
+                pickup_viewer = self.default_agent
+                pickup_locked = True
+                allowed_projects = self._agent_project_memberships(self.default_agent)
+                pickup_scope = "locked"
             lines.insert(0, f"当前 MCP 会话身份已锁定: {self.default_agent}（禁止跨身份覆盖）")
         else:
+            if explicit_agent is not None:
+                self._require_registered_agent(explicit_agent, require_enabled=True)
+                projects.require_collaborators(self.root, projects.DEFAULT_ID, explicit_agent, allow_archived=True)
+                pickup_viewer = explicit_agent
+                pickup_locked = False
+                allowed_projects = {projects.DEFAULT_ID}
+                pickup_scope = "shared_explicit_agent"
             lines.insert(
                 0,
                 "当前 MCP 会话处于共享（未锁定）模式：无默认身份，写操作须显式传已注册且启用的 sender/agent"
-                "（依赖本机可信协作者；范围限默认项目 default，禁止 force 重跑与 collab_cancel）",
+                "（依赖本机可信协作者；范围限默认项目 default，禁止 force 重跑、collab_cancel 与 pickup ack=true）",
             )
+
+        if pickup_viewer is not None:
+            views = collect_delivery_views(
+                self.root,
+                caller=pickup_viewer,
+                is_locked=pickup_locked,
+                allowed_projects=allowed_projects,
+                participant_only=True,
+            )
+            pending = views["pending_pickups"]
+            active = views["active_runs"]
+            recent = views["recent_deliveries"]
+            guide["pickup_scope"] = pickup_scope
+            guide["pending_pickups"] = pending[:_MAX_GUIDE_PENDING_PICKUPS]
+            guide["pending_pickups_total"] = len(pending)
+            guide["pending_pickups_has_more"] = len(pending) > _MAX_GUIDE_PENDING_PICKUPS
+            guide["awaiting_my_ack_count"] = sum(1 for item in pending if item.get("from") == pickup_viewer)
+            guide["active_runs_count"] = len(active)
+            guide["recent_deliveries"] = recent[:_MAX_GUIDE_RECENT_DELIVERIES]
+            guide["recent_deliveries_total"] = len(recent)
+            guide["recent_deliveries_has_more"] = len(recent) > _MAX_GUIDE_RECENT_DELIVERIES
+            if pending:
+                banner = [f"待查收交付 ({len(pending)}，其中需你确认 {guide['awaiting_my_ack_count']} 条):"]
+                for item in pending[:3]:
+                    banner.append(
+                        f"  * {item['id']} (run={item['run_id']}, snap={item.get('snapshot_id') or '-'}) "
+                        f"[{item['status']}] {item['subject']} -> 用 collab_pickup 读取"
+                    )
+                lines = banner + [""] + lines
+        else:
+            guide["pickup_scope"] = pickup_scope
+            guide["pending_pickups"] = []
+            guide["pending_pickups_total"] = 0
+            guide["pending_pickups_has_more"] = False
+            guide["awaiting_my_ack_count"] = 0
+            guide["active_runs_count"] = 0
+            guide["recent_deliveries"] = []
+            guide["recent_deliveries_total"] = 0
+            guide["recent_deliveries_has_more"] = False
+
         if models_public:
             lines.append("")
             lines.append("已配置外部 API 模型别名 (api_models):")
@@ -811,6 +1609,31 @@ class CollabMCPServer:
             since=_optional_str(args, "since"),
             search=_optional_str(args, "search"),
         )
+        views = collect_delivery_views(
+            self.root,
+            caller=agent,
+            is_locked=is_locked,
+            allowed_projects={project},
+            participant_only=True,
+        )
+        pending = views["pending_pickups"]
+        recent = views["recent_deliveries"]
+        payload["pending_pickups"] = pending[:_MAX_GUIDE_PENDING_PICKUPS]
+        payload["pending_pickups_total"] = len(pending)
+        payload["pending_pickups_has_more"] = len(pending) > _MAX_GUIDE_PENDING_PICKUPS
+        payload["awaiting_my_ack_count"] = sum(1 for item in pending if item.get("from") == agent)
+        payload["active_runs_count"] = len(views["active_runs"])
+        payload["recent_deliveries"] = recent[:_MAX_GUIDE_RECENT_DELIVERIES]
+        payload["recent_deliveries_total"] = len(recent)
+        payload["recent_deliveries_has_more"] = len(recent) > _MAX_GUIDE_RECENT_DELIVERIES
+        payload["cancel_wait_note"] = CANCEL_WAIT_NOTE
+        if pending:
+            top = [
+                f"[待查收 {len(pending)} 条] 请调用 collab_pickup 读取成果："
+                + "；".join(f"{it['id']}({it['run_id']})" for it in pending[:3]),
+                "",
+            ]
+            payload["digest"] = "\n".join(top) + payload["digest"]
         return _tool_ok(payload["digest"], payload)
 
     def _tool_list_messages(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -899,7 +1722,7 @@ class CollabMCPServer:
         }
         if prompt is not None and prompt.strip():
             call_block["prompt"] = prompt
-        for opt_key in ("cwd", "sandbox", "mode", "model"):
+        for opt_key in ("cwd", "sandbox", "mode", "model", "dispatch_mode"):
             val = _optional_str(args, opt_key)
             if val is not None:
                 call_block[opt_key] = val
@@ -990,15 +1813,206 @@ class CollabMCPServer:
     def _tool_post_reply(self, args: dict[str, Any]) -> dict[str, Any]:
         return self._post_review_or_reply(args, kind="reply")
 
+    def _format_sync_result(
+        self,
+        message: dict[str, Any],
+        run_rec: dict[str, Any] | None,
+        *,
+        caller: str,
+        is_locked: bool,
+        max_chars: int,
+        reused: bool = False,
+    ) -> dict[str, Any]:
+        detail = build_pickup_detail(
+            self.root,
+            message,
+            run_id=run_rec["run_id"] if run_rec else None,
+            include_output=True,
+            offset_chars=0,
+            max_output_chars=max_chars,
+            viewer=caller,
+            is_locked=is_locked,
+        )
+        call_block = message.get("call") if isinstance(message.get("call"), dict) else {}
+        stderr_tail = ""
+        if message.get("stderr_tail") and detail.get("status") != "done":
+            stderr_tail, _ = redact_multiline(str(message["stderr_tail"]), limit=2_000)
+
+        out_path = call_block.get("output_path") or detail.get("artifact_path")
+        preview = detail.get("output_preview")
+        next_action = "pickup" if detail.get("delivery_state") == "awaiting_pickup" else "none"
+        data = {
+            **detail,
+            "delivery_mode": "sync",
+            "output_path": out_path,
+            "stderr_tail": stderr_tail,
+            "reused": reused,
+            "next_action": next_action,
+        }
+        lines = [
+            f"{detail.get('status')} exit={detail.get('exit_code')} run={detail.get('run_id') or '-'} {out_path or ''}",
+            f"delivery_mode=sync | delivery_state={detail.get('delivery_state')} | snapshot_id={detail.get('snapshot_id') or '-'}",
+        ]
+        if isinstance(preview, dict) and preview.get("available") and preview.get("text"):
+            lines.append("")
+            lines.append(str(preview["text"]))
+        elif stderr_tail:
+            lines.append("")
+            lines.append(stderr_tail)
+        elif detail.get("runner_log_excerpt"):
+            lines.append("")
+            lines.append(str(detail["runner_log_excerpt"]))
+        if detail.get("can_ack"):
+            lines.append("")
+            lines.append(
+                f"提示: 该轮尚待确认查收；核对无误后请调用 collab_pickup(id={detail['id']!r}, run_id={detail['run_id']!r}, snapshot_id={detail['snapshot_id']!r}, ack=True)。"
+            )
+        lines.append(CANCEL_WAIT_NOTE)
+        return _tool_ok("\n".join(lines), data)
+
+    def _format_escalated_result(
+        self,
+        message: dict[str, Any],
+        run_rec: dict[str, Any] | None,
+        *,
+        wait_sec: float,
+        runner_log_path: str | None = None,
+        reused: bool = False,
+    ) -> dict[str, Any]:
+        actual_run_id = run_rec.get("run_id") if run_rec else message.get("active_run_id")
+        actual_status = str((run_rec or {}).get("status") or message.get("status") or "starting")
+        delivery_state = schema.project_delivery_state(message, run_rec)
+        exec_timeout = int((message.get("call") or {}).get("timeout_sec") or schema.DEFAULT_TIMEOUT)
+        log_path = (run_rec or {}).get("runner_log_path") or runner_log_path
+        next_action = "pickup" if actual_status in schema.TERMINAL_STATUSES else "wait"
+        hint = (
+            f"任务仍在后台执行（status={actual_status}，wait_sec={wait_sec:g}s 到期已安全转异步）；"
+            f"请调用 collab_wait(id={message['id']!r}"
+            + (f", run_id={actual_run_id!r}" if actual_run_id else "")
+            + ") 继续等待或稍后用 collab_pickup 查看交付。"
+        )
+        data = {
+            "delivery_mode": "async_escalated",
+            "id": message["id"],
+            "run_id": actual_run_id,
+            "status": actual_status,
+            "delivery_state": delivery_state,
+            "wait_sec": wait_sec,
+            "execution_timeout_sec": exec_timeout,
+            "runner_log_path": log_path,
+            "reused": reused,
+            "next_action": next_action,
+            "hint": hint,
+            "cancel_wait_note": CANCEL_WAIT_NOTE,
+        }
+        lines = [
+            f"async_escalated: {message['id']} run={actual_run_id or '-'} status={actual_status} wait={wait_sec:g}s exec_timeout={exec_timeout}s",
+            hint,
+            CANCEL_WAIT_NOTE,
+        ]
+        return _tool_ok("\n".join(lines), data)
+
+    def _await_run(
+        self,
+        *,
+        msg_path: Path,
+        message_id: str,
+        run_id: str | None,
+        wait_sec: float,
+        started_mono: float,
+        caller: str,
+        is_locked: bool,
+        max_chars: int,
+        runner_log_path: str | None = None,
+        reused: bool = False,
+        wait_handle: _WaitHandle | None = None,
+    ) -> dict[str, Any]:
+        """在连接内存中按单调时钟有界等待指定轮次进入终态；绝不中止 worker，绝不写 acked_at。"""
+        local_event = wait_handle.event if wait_handle is not None else threading.Event()
+        deadline = started_mono + wait_sec
+        last_prog = started_mono
+
+        def _read_snapshot() -> tuple[dict[str, Any], dict[str, Any] | None]:
+            try:
+                cur_msg = schema.load_message(msg_path)
+            except (OSError, ValueError, json.JSONDecodeError):
+                _, cur_msg = schema.find_message(self.root, message_id)
+            cur_run = schema.get_run_record(cur_msg, run_id)
+            return cur_msg, cur_run
+
+        cur_msg, cur_run = _read_snapshot()
+        cur_status = str((cur_run or {}).get("status") or cur_msg.get("status") or "")
+        if cur_status in schema.TERMINAL_STATUSES:
+            return self._format_sync_result(
+                cur_msg, cur_run, caller=caller, is_locked=is_locked, max_chars=max_chars, reused=reused,
+            )
+
+        if wait_sec > 0:
+            while True:
+                if wait_handle is not None and wait_handle.is_cancelled():
+                    return _tool_ok("等待已取消", {"delivery_mode": "cancelled_wait", "id": message_id, "run_id": run_id})
+                now_mono = time.monotonic()
+                remaining = (deadline - _WAIT_RESPONSE_MARGIN_SEC) - now_mono
+                if remaining <= 0:
+                    break
+                if (
+                    wait_handle is not None
+                    and wait_handle.progress_token is not None
+                    and wait_handle.send_progress is not None
+                    and now_mono - last_prog >= _PROGRESS_INTERVAL_SEC
+                ):
+                    elapsed = max(0.0, round(now_mono - started_mono, 2))
+                    wait_handle.send_progress(
+                        wait_handle.progress_token,
+                        elapsed,
+                        wait_sec,
+                        f"waiting {message_id} ({cur_status})",
+                    )
+                    last_prog = now_mono
+                local_event.wait(timeout=min(_WAIT_POLL_INTERVAL_SEC, remaining))
+                if wait_handle is not None and wait_handle.is_cancelled():
+                    return _tool_ok("等待已取消", {"delivery_mode": "cancelled_wait", "id": message_id, "run_id": run_id})
+                cur_msg, cur_run = _read_snapshot()
+                cur_status = str((cur_run or {}).get("status") or cur_msg.get("status") or "")
+                if cur_status in schema.TERMINAL_STATUSES:
+                    return self._format_sync_result(
+                        cur_msg, cur_run, caller=caller, is_locked=is_locked, max_chars=max_chars, reused=reused,
+                    )
+
+        if wait_handle is not None and wait_handle.is_cancelled():
+            return _tool_ok("等待已取消", {"delivery_mode": "cancelled_wait", "id": message_id, "run_id": run_id})
+
+        cur_msg, cur_run = _read_snapshot()
+        cur_status = str((cur_run or {}).get("status") or cur_msg.get("status") or "")
+        if cur_status in schema.TERMINAL_STATUSES:
+            return self._format_sync_result(
+                cur_msg, cur_run, caller=caller, is_locked=is_locked, max_chars=max_chars, reused=reused,
+            )
+        return self._format_escalated_result(
+            cur_msg,
+            cur_run,
+            wait_sec=wait_sec,
+            runner_log_path=runner_log_path,
+            reused=reused,
+        )
+
     def _tool_run(self, args: dict[str, Any]) -> dict[str, Any]:
+        wait_handle = self._current_wait_handle()
+        started_mono = wait_handle.started_mono if wait_handle is not None else time.monotonic()
+
         msg_id = _require_str(args, "id")
         force = _optional_bool(args, "force", default=False)
         no_feedback = _optional_bool(args, "no_feedback", default=False)
         max_chars = args.get("max_output_chars", DEFAULT_OUTPUT_PREVIEW_CHARS)
+        wait_sec = self._resolve_wait_sec(args.get("wait_sec"))
+        raw_expected = _optional_str(args, "expected_run_id")
+        expected_run_id = schema.validate_run_id(raw_expected) if raw_expected is not None else None
+        idempotency_key = _optional_str(args, "idempotency_key")
+
         if self.default_agent is None and force:
             raise PermissionError("共享 MCP 会话未锁定身份，禁止执行 force 重跑；请使用绑定 --agent 的独占会话或本机 CLI collab run --force")
         caller, is_locked = self._resolve_caller(args, "agent")
-        _, target_msg = schema.find_message(self.root, msg_id)
+        msg_path, target_msg = schema.find_message(self.root, msg_id)
         if target_msg.get("kind") != "call":
             raise ValueError("只有 kind=call 的留言可以执行")
         self._require_message_access(
@@ -1010,39 +2024,217 @@ class CollabMCPServer:
         )
         if not is_locked and target_msg.get("status") not in (None, "", "open", "pending"):
             raise PermissionError("共享 MCP 会话仅允许触发默认项目中的首次待执行工单")
-        message = runners.run_saved(self.root, msg_id, force=force, no_feedback=no_feedback)
-        out_path = message.get("call", {}).get("output_path")
-        preview = _read_safe_output(self.root, out_path, limit=max_chars)
-        stderr_tail = ""
-        if message.get("stderr_tail") and message.get("status") != "done":
-            stderr_tail, _ = redact_multiline(str(message["stderr_tail"]), limit=2_000)
-        data = {
-            "id": message["id"],
-            "status": message.get("status"),
-            "exit_code": message.get("exit_code"),
-            "output_path": out_path,
-            "stderr_tail": stderr_tail,
-            "output_preview": preview,
-        }
-        lines = [f"{message.get('status')} exit={message.get('exit_code')} {out_path or ''}"]
-        if preview.get("available") and preview.get("text"):
-            lines.append("")
-            lines.append(str(preview["text"]))
-        elif stderr_tail:
-            lines.append("")
-            lines.append(stderr_tail)
-        return _tool_ok("\n".join(lines), data)
+
+        if wait_handle is not None and not wait_handle.try_admit(msg_id):
+            return _tool_ok("启动前等待已取消", {"delivery_mode": "cancelled_before_start", "id": msg_id})
+
+        started = runners.start_detached_run(
+            self.root,
+            msg_id,
+            force=force,
+            expected_run_id=expected_run_id,
+            idempotency_key=idempotency_key,
+            no_feedback=no_feedback,
+            require_expected_run_id=force,
+        )
+        run_id = str(started["run_id"])
+        if wait_handle is not None:
+            wait_handle.set_run_id(run_id)
+        return self._await_run(
+            msg_path=msg_path,
+            message_id=msg_id,
+            run_id=run_id,
+            wait_sec=wait_sec,
+            started_mono=started_mono,
+            caller=caller,
+            is_locked=is_locked,
+            max_chars=max_chars,
+            runner_log_path=started.get("runner_log_path"),
+            reused=bool(started.get("reused")),
+            wait_handle=wait_handle,
+        )
+
+    def _tool_wait(self, args: dict[str, Any]) -> dict[str, Any]:
+        wait_handle = self._current_wait_handle()
+        started_mono = wait_handle.started_mono if wait_handle is not None else time.monotonic()
+
+        msg_id = _require_str(args, "id")
+        raw_run_id = _optional_str(args, "run_id")
+        run_id = schema.validate_run_id(raw_run_id) if raw_run_id is not None else None
+        wait_sec = self._resolve_wait_sec(args.get("wait_sec"))
+        max_chars = args.get("max_output_chars", DEFAULT_OUTPUT_PREVIEW_CHARS)
+
+        caller, is_locked = self._resolve_caller(args, "agent")
+        msg_path, target_msg = schema.find_message(self.root, msg_id)
+        self._require_message_access(target_msg, caller, is_locked, action="查看")
+        if target_msg.get("kind") != "call":
+            raise ValueError("只有 kind=call 的留言支持 collab_wait")
+
+        runs = schema.get_call_runs(target_msg)
+        if run_id is not None:
+            matched = schema.get_run_record(target_msg, run_id)
+            if matched is None:
+                raise ValueError(f"找不到轮次 {run_id}")
+            target_run_id: str | None = run_id
+            runner_log_path = matched.get("runner_log_path")
+        elif runs:
+            latest = schema.get_run_record(target_msg)
+            target_run_id = latest["run_id"] if latest else None
+            runner_log_path = latest.get("runner_log_path") if latest else None
+        else:
+            target_run_id = None
+            runner_log_path = None
+
+        if wait_handle is not None and not wait_handle.try_admit(msg_id):
+            return _tool_ok("等待已取消", {"delivery_mode": "cancelled_wait", "id": msg_id, "run_id": target_run_id})
+        if wait_handle is not None and target_run_id is not None:
+            wait_handle.set_run_id(target_run_id)
+
+        return self._await_run(
+            msg_path=msg_path,
+            message_id=msg_id,
+            run_id=target_run_id,
+            wait_sec=wait_sec,
+            started_mono=started_mono,
+            caller=caller,
+            is_locked=is_locked,
+            max_chars=max_chars,
+            runner_log_path=runner_log_path,
+            reused=False,
+            wait_handle=wait_handle,
+        )
+
+    def _tool_pickup(self, args: dict[str, Any]) -> dict[str, Any]:
+        ack = _optional_bool(args, "ack", default=False)
+        if ack and self.default_agent is None:
+            raise PermissionError(
+                "共享 MCP 会话未锁定身份，严禁执行 pickup ack=true；请使用绑定 --agent 的锁定发起方会话、Overlay「标记已跟进」或本机 CLI collab followup"
+            )
+        caller, is_locked = self._resolve_caller(args, "agent")
+        msg_id = _optional_str(args, "id")
+        raw_run_id = _optional_str(args, "run_id")
+        raw_snap_id = _optional_str(args, "snapshot_id")
+        project = _optional_str(args, "project")
+        cursor = _optional_str(args, "cursor")
+        limit = args.get("limit", _DEFAULT_PICKUP_LIST_LIMIT)
+        include_output = _optional_bool(args, "include_output", default=True)
+        offset_chars = args.get("offset_chars", 0)
+        max_chars = args.get("max_output_chars", DEFAULT_OUTPUT_PREVIEW_CHARS)
+
+        if msg_id is None:
+            if ack:
+                raise ValueError("列表模式未指定 id 时不能传入 ack=true")
+            if raw_run_id is not None or raw_snap_id is not None or offset_chars > 0:
+                raise ValueError("指定 run_id / snapshot_id / offset_chars 时必须同时提供 id")
+            if not is_locked:
+                if project is not None and project != projects.DEFAULT_ID:
+                    raise PermissionError("共享 MCP 会话未锁定身份，仅允许查看默认共享项目 default 的待查收清单")
+                projects.require_collaborators(self.root, projects.DEFAULT_ID, caller, allow_archived=True)
+                allowed_projects = {projects.DEFAULT_ID}
+            elif project is not None:
+                self._require_project_scope(project, caller, True)
+                allowed_projects = {project}
+            else:
+                allowed_projects = self._agent_project_memberships(caller)
+
+            views = collect_delivery_views(
+                self.root,
+                caller=caller,
+                is_locked=is_locked,
+                allowed_projects=allowed_projects,
+                participant_only=True,
+            )
+            paged = paginate_pending_pickups(views["pending_pickups"], cursor=cursor, limit=limit)
+            active = views["active_runs"][:limit]
+            payload = {
+                "mode": "list",
+                "caller": caller,
+                "identity_mode": "locked" if is_locked else "shared",
+                "pending_pickups": paged["items"],
+                "total_pending": paged["total"],
+                "has_more": paged["has_more"],
+                "next_cursor": paged["next_cursor"],
+                "active_runs": active,
+                "total_active": len(views["active_runs"]),
+                "cancel_wait_note": CANCEL_WAIT_NOTE,
+            }
+            return _tool_ok(format_pickup_list_text(payload), payload)
+
+        if cursor is not None:
+            raise ValueError("指定 id 读取单个交付时不能传入列表 cursor")
+        if project is not None:
+            raise ValueError("指定 id 读取单个交付时不支持 project 过滤参数")
+
+        _, message = schema.find_message(self.root, msg_id)
+        if message.get("kind") != "call":
+            raise ValueError("只有 kind=call 的留言支持 collab_pickup")
+        self._require_message_access(
+            message,
+            caller,
+            is_locked,
+            initiator_only=ack,
+            action="确认查收" if ack else "查看",
+        )
+
+        if ack:
+            if not raw_run_id or not raw_snap_id:
+                raise ValueError("显式确认查收（ack=true）必须同时提供 id、run_id 与 snapshot_id")
+            acked = runners.ack_delivery(
+                self.root,
+                msg_id,
+                run_id=raw_run_id,
+                snapshot_id=raw_snap_id,
+                acked_by=caller,
+            )
+            run_rec = acked["run"]
+            result = {
+                "mode": "ack",
+                "acked": True,
+                "already_acked": bool(acked["already_acked"]),
+                "id": acked["id"],
+                "run_id": acked["run_id"],
+                "snapshot_id": run_rec.get("snapshot_id"),
+                "status": run_rec.get("status"),
+                "delivery_state": "picked_up",
+                "acked_at": run_rec.get("acked_at"),
+                "acked_by": run_rec.get("acked_by"),
+            }
+            verb = "已确认（幂等）" if acked["already_acked"] else "已确认查收"
+            return _tool_ok(
+                f"{verb}: {acked['id']} run={acked['run_id']} snapshot={run_rec.get('snapshot_id')}",
+                result,
+            )
+
+        detail = build_pickup_detail(
+            self.root,
+            message,
+            run_id=raw_run_id,
+            snapshot_id=raw_snap_id,
+            include_output=include_output,
+            offset_chars=offset_chars,
+            max_output_chars=max_chars,
+            viewer=caller,
+            is_locked=is_locked,
+        )
+        detail["mode"] = "read"
+        return _tool_ok(format_pickup_detail_text(detail), detail)
 
     def _tool_cancel(self, args: dict[str, Any]) -> dict[str, Any]:
         if self.default_agent is None:
             raise PermissionError("共享 MCP 会话未锁定身份，禁止中止任务；请使用绑定 --agent 的独占会话、浮层「中止」按钮或本机 CLI collab cancel")
         msg_id = _require_str(args, "id")
+        raw_run_id = _optional_str(args, "run_id")
+        run_id = schema.validate_run_id(raw_run_id) if raw_run_id is not None else None
         caller, is_locked = self._resolve_caller(args, "agent")
         _, target_msg = schema.find_message(self.root, msg_id)
         self._require_message_access(target_msg, caller, is_locked, action="中止")
         reason = _optional_str(args, "reason") or ""
-        message = runners.cancel_call(self.root, msg_id, reason)
-        data = {"id": message["id"], "status": message.get("status")}
+        message = runners.cancel_call(self.root, msg_id, reason, run_id=run_id)
+        data = {
+            "id": message["id"],
+            "run_id": message.get("active_run_id") or message.get("canceled_run_id") or run_id,
+            "status": message.get("status"),
+        }
         return _tool_ok(f"{message.get('status')} {message['id']}", data)
 
     def _tool_api_chat(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1051,11 +2243,47 @@ class CollabMCPServer:
         model = _require_str(args, "model")
         prompt = _require_str(args, "prompt")
         timeout_sec = args.get("timeout_sec", DEFAULT_API_TIMEOUT_SEC)
+        if float(timeout_sec) > self.max_wait_sec:
+            raise ValueError(
+                f"collab_api_chat 的 timeout_sec={timeout_sec}s 超过当前 MCP 服务允许上限 max_wait_sec={self.max_wait_sec:g}s；"
+                f"请改用 collab_post_call(cli='api', model={model!r}, ...) + collab_run 在独立后台 Worker 执行并在需要时通过 collab_pickup 取回结果"
+            )
         reply = runners._complete_api(model, prompt, timeout_sec, root=self.root)
         redacted, _ = redact_multiline(reply, limit=MAX_OUTPUT_PREVIEW_CHARS)
         return _tool_ok(redacted, {"model": model, "text": redacted})
 
-    def call_tool(self, name: str, arguments: Any) -> dict[str, Any]:
+    def _format_exception_result(self, exc: Exception) -> dict[str, Any]:
+        if isinstance(exc, runners.RunConflict):
+            structured: dict[str, Any] = {
+                "error_code": exc.code,
+                "run_id": exc.run_id,
+                "cancel_wait_note": CANCEL_WAIT_NOTE,
+            }
+            msg = str(exc) or "任务执行冲突"
+            if isinstance(exc, runners.AlreadyRunningError):
+                structured["next_action"] = "wait"
+                hint = (
+                    f"；请改用 collab_wait(id=..., run_id={exc.run_id!r}) 观察或续等，勿重复拉起"
+                    if exc.run_id
+                    else "；请改用 collab_wait 观察或续等，勿重复拉起"
+                )
+                msg = f"{msg}{hint}"
+            elif isinstance(exc, runners.ExpectedRunMismatchError):
+                structured["next_action"] = "refresh"
+            elif isinstance(exc, runners.StartUnconfirmedError):
+                structured["next_action"] = "wait"
+            return _redact_obj(_tool_err(msg, structured))
+        return _redact_obj(_tool_err(str(exc) or "MCP 工具执行失败"))
+
+    def call_tool(
+        self,
+        name: str,
+        arguments: Any,
+        *,
+        wait_handle: _WaitHandle | None = None,
+    ) -> dict[str, Any]:
+        prev_handle = getattr(self._tls, "wait_handle", None)
+        self._tls.wait_handle = wait_handle
         try:
             handler = self._handlers.get(name)
             if handler is None:
@@ -1066,11 +2294,18 @@ class CollabMCPServer:
             return _redact_obj(handler(arguments))
         except Exception as exc:
             try:
-                return _redact_obj(_tool_err(str(exc) or "MCP 工具执行失败"))
+                return self._format_exception_result(exc)
             except Exception:
                 return _tool_err("MCP 工具执行失败")
+        finally:
+            self._tls.wait_handle = prev_handle
 
-    def handle_request(self, msg: Any) -> dict[str, Any] | None:
+    def handle_request(
+        self,
+        msg: Any,
+        *,
+        wait_handle: _WaitHandle | None = None,
+    ) -> dict[str, Any] | None:
         req_id = msg.get("id") if isinstance(msg, dict) else None
         if not _valid_id(req_id):
             return _rpc_error(None, -32600, "无效的 JSON-RPC id")
@@ -1113,29 +2348,146 @@ class CollabMCPServer:
             tool_name = params_dict.get("name")
             if not isinstance(tool_name, str) or not tool_name.strip():
                 return _rpc_error(req_id, -32602, "tools/call 缺少 name 参数")
-            return _rpc_result(req_id, self.call_tool(tool_name.strip(), params_dict.get("arguments", {})))
+            return _rpc_result(
+                req_id,
+                self.call_tool(tool_name.strip(), params_dict.get("arguments", {}), wait_handle=wait_handle),
+            )
 
         return _rpc_error(req_id, -32601, "不支持的 JSON-RPC 方法")
 
     def serve_stdio(self, stdin: io.BufferedIOBase | None = None, stdout: io.BufferedIOBase | None = None) -> int:
         in_stream = stdin if stdin is not None else sys.stdin.buffer
         out_stream = stdout if stdout is not None else sys.stdout.buffer
-        write_lock = threading.Lock()
 
-        def send(response: dict[str, Any], mode: str) -> None:
-            with write_lock:
-                write_message(out_stream, response, mode=mode)
+        waiters_lock = threading.Lock()
+        waiters: dict[tuple[str, Any], _WaitHandle] = {}
+        bg_futures: dict[tuple[str, Any], Future[Any]] = {}
+        closing = threading.Event()
+        write_failed = threading.Event()
+        write_q: queue.Queue[Any] = queue.Queue(maxsize=_WRITER_QUEUE_MAX)
 
-        def respond(msg: Any, mode: str) -> None:
+        def _req_key(req_id: Any) -> tuple[str, Any] | None:
+            if req_id is None or isinstance(req_id, bool) or not _valid_id(req_id):
+                return None
+            return (type(req_id).__name__, req_id)
+
+        def _cleanup_waiter(key: tuple[str, Any] | None, handle: _WaitHandle | None) -> None:
+            if key is None:
+                return
+            with waiters_lock:
+                if handle is None or waiters.get(key) is handle:
+                    waiters.pop(key, None)
+                bg_futures.pop(key, None)
+
+        def _abort_all_waiters() -> None:
+            closing.set()
+            with waiters_lock:
+                handles = list(waiters.values())
+                futures = list(bg_futures.values())
+            for fut in futures:
+                fut.cancel()
+            for wh in handles:
+                wh.cancel()
+
+        def _writer_loop() -> None:
+            while True:
+                item = write_q.get()
+                if item is _WRITER_STOP:
+                    break
+                payload, mode, wh, done_ev, key = item
+                try:
+                    if write_failed.is_set():
+                        continue
+                    if wh is not None and not wh.try_commit_response():
+                        continue
+                    write_message(out_stream, payload, mode=mode)
+                except (OSError, ValueError):
+                    write_failed.set()
+                    _abort_all_waiters()
+                finally:
+                    _cleanup_waiter(key, wh)
+                    if done_ev is not None:
+                        done_ev.set()
+
+        writer_thread = threading.Thread(target=_writer_loop, name="collab-mcp-writer", daemon=True)
+        writer_thread.start()
+
+        def send_sync(response: dict[str, Any], mode: str) -> None:
+            if write_failed.is_set():
+                return
+            done_ev = threading.Event()
+            write_q.put((response, mode, None, done_ev, None))
+            while not done_ev.wait(timeout=0.1):
+                if write_failed.is_set() or not writer_thread.is_alive():
+                    break
+
+        def send_async(response: dict[str, Any], mode: str, wh: _WaitHandle | None, key: tuple[str, Any] | None) -> None:
+            if closing.is_set() or write_failed.is_set() or (wh is not None and wh.is_cancelled()):
+                _cleanup_waiter(key, wh)
+                return
             try:
-                response = self.handle_request(msg)
+                write_q.put((response, mode, wh, None, key), timeout=0.5)
+            except queue.Full:
+                write_failed.set()
+                _abort_all_waiters()
+                _cleanup_waiter(key, wh)
+
+        def send_progress(token: str | int, progress: float, total: float | None, message: str, mode: str) -> None:
+            if closing.is_set() or write_failed.is_set():
+                return
+            params: dict[str, Any] = {"progressToken": token, "progress": progress, "message": message}
+            if total is not None:
+                params["total"] = total
+            note = {"jsonrpc": "2.0", "method": "notifications/progress", "params": params}
+            with contextlib.suppress(queue.Full):
+                write_q.put_nowait((note, mode, None, None, None))
+
+        def _handle_cancel_notification(msg: Any) -> None:
+            if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or "id" in msg:
+                return
+            if msg.get("method") != "notifications/cancelled":
+                return
+            params = msg.get("params")
+            if not isinstance(params, dict):
+                return
+            target_id = params.get("requestId")
+            key = _req_key(target_id)
+            if key is None:
+                return
+            with waiters_lock:
+                wh = waiters.get(key)
+                fut = bg_futures.get(key)
+            if wh is not None:
+                wh.cancel()
+            if fut is not None:
+                fut.cancel()
+
+        def respond(
+            msg: Any,
+            mode: str,
+            *,
+            wh: _WaitHandle | None = None,
+            key: tuple[str, Any] | None = None,
+            async_mode: bool = False,
+        ) -> None:
+            if async_mode and (closing.is_set() or write_failed.is_set() or (wh is not None and wh.is_cancelled())):
+                _cleanup_waiter(key, wh)
+                return
+            try:
+                response = self.handle_request(msg, wait_handle=wh)
             except Exception:
                 if isinstance(msg, dict) and "id" not in msg:
+                    _cleanup_waiter(key, wh)
                     return
                 req_id = msg.get("id") if isinstance(msg, dict) else None
                 response = _rpc_error(req_id if _valid_id(req_id) else None, -32603, "JSON-RPC 请求处理失败")
-            if response is not None:
-                send(response, mode)
+            if response is None:
+                _cleanup_waiter(key, wh)
+                return
+            if async_mode:
+                send_async(response, mode, wh, key)
+            else:
+                send_sync(response, mode)
 
         with contextlib.ExitStack() as session:
             # The CLI owns this process. Keep downstream schema path checks and
@@ -1147,27 +2499,87 @@ class CollabMCPServer:
                 else:
                     session.callback(os.environ.__setitem__, "COLLAB_ROOT", prior_root)
                 os.environ["COLLAB_ROOT"] = str(self.root)
+                if threading.current_thread() is threading.main_thread():
+                    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+                    def _on_sigterm(_signum: int, _frame: Any) -> None:
+                        _abort_all_waiters()
+
+                    with contextlib.suppress(ValueError, OSError):
+                        signal.signal(signal.SIGTERM, _on_sigterm)
+                        session.callback(signal.signal, signal.SIGTERM, prev_sigterm)
             # Per-call stdout redirects would race between workers.
             session.enter_context(contextlib.redirect_stdout(sys.stderr))
-            executor = ThreadPoolExecutor(max_workers=4)
+            run_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="collab-mcp-wait")
+            api_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="collab-mcp-api")
             try:
-                while True:
+                while not closing.is_set() and not write_failed.is_set():
                     try:
                         msg, mode = read_message(in_stream)
                     except RpcFrameError as exc:
-                        send(_rpc_error(None, exc.code, exc.message), exc.mode)
+                        send_sync(_rpc_error(None, exc.code, exc.message), exc.mode)
                         if exc.fatal:
                             break
                         continue
                     if msg is _EOF:
                         break
+                    if isinstance(msg, dict) and "id" not in msg and msg.get("method") == "notifications/cancelled":
+                        _handle_cancel_notification(msg)
+                        continue
                     params = msg.get("params") if isinstance(msg, dict) else None
                     name = params.get("name") if isinstance(params, dict) else None
-                    if (isinstance(name, str) and name.strip() in _BACKGROUND_TOOLS
-                            and msg.get("method") == "tools/call" and "id" in msg):
-                        executor.submit(respond, msg, mode)
+                    tool_name = name.strip() if isinstance(name, str) else ""
+                    tool_args = params.get("arguments", {}) if isinstance(params, dict) else None
+                    is_bg_candidate = (
+                        tool_name in _BACKGROUND_TOOLS
+                        and isinstance(msg, dict)
+                        and msg.get("method") == "tools/call"
+                        and "id" in msg
+                    )
+                    if is_bg_candidate:
+                        try:
+                            if not isinstance(tool_args, dict):
+                                raise ValueError("arguments invalid")
+                            _validate_tool_args(tool_args, self._input_schemas[tool_name])
+                        except (KeyError, ValueError):
+                            is_bg_candidate = False
+                    if is_bg_candidate:
+                        req_id = msg.get("id")
+                        key = _req_key(req_id)
+                        if key is None:
+                            respond(msg, mode)
+                            continue
+                        meta = params.get("_meta") if isinstance(params, dict) else None
+                        raw_token = meta.get("progressToken") if isinstance(meta, dict) else None
+                        prog_token = (
+                            raw_token
+                            if (isinstance(raw_token, str) and raw_token)
+                            or (type(raw_token) is int)
+                            else None
+                        )
+                        wh = _WaitHandle(
+                            request_id=req_id,
+                            started_mono=time.monotonic(),
+                            progress_token=prog_token,
+                            send_progress=(lambda tk, p, tot, m, _mode=mode: send_progress(tk, p, tot, m, _mode)),
+                        )
+                        pool = api_executor if tool_name in _API_TOOLS else run_executor
+                        with waiters_lock:
+                            # 先登记 wait_handle 再 submit，避免紧邻 notifications/cancelled 竞态丢失。
+                            waiters[key] = wh
+                        fut = pool.submit(respond, msg, mode, wh=wh, key=key, async_mode=True)
+                        with waiters_lock:
+                            if wh.is_cancelled():
+                                fut.cancel()
+                            else:
+                                bg_futures[key] = fut
                     else:
                         respond(msg, mode)
             finally:
-                executor.shutdown(wait=True)
+                _abort_all_waiters()
+                run_executor.shutdown(wait=False, cancel_futures=True)
+                api_executor.shutdown(wait=False, cancel_futures=True)
+                with contextlib.suppress(queue.Full):
+                    write_q.put(_WRITER_STOP, timeout=0.5)
+                writer_thread.join(timeout=1.0)
         return 0

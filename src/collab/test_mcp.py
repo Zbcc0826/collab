@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -72,6 +73,15 @@ class McpServerTests(unittest.TestCase):
         codex_probe_mod.reset_runtime_state()
 
     def tearDown(self) -> None:
+        with runners._DETACHED_LOCK:
+            procs = list(runners._DETACHED_PROCS)
+        for proc in procs:
+            try:
+                if proc.poll() is None:
+                    proc.wait(timeout=5.0)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        runners._reap_detached_workers()
         for k, val in self._old_env.items():
             if val is None:
                 os.environ.pop(k, None)
@@ -152,7 +162,10 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertEqual(lines[0]["id"], 1)
         self.assertEqual(lines[1]["id"], 2)
-        self.assertEqual(len(lines[1]["result"]["tools"]), 10)
+        tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
+        self.assertEqual(len(tool_names), 12)
+        self.assertIn("collab_wait", tool_names)
+        self.assertIn("collab_pickup", tool_names)
 
         # 2) Content-Length framing
         cl_req = (
@@ -526,51 +539,74 @@ class McpServerTests(unittest.TestCase):
         self.assertNotIn(secret, json.dumps(err))
         self.assertEqual(pong, _PONG)
 
-    def test_same_stdio_session_runs_pings_cancels_and_drains_on_eof(self) -> None:
+    def test_same_stdio_session_runs_pings_cancels_and_exits_promptly_on_eof(self) -> None:
+        ready_file = self.root / "slow_ready.flag"
+        slow_script = self.root / "slow_runner.py"
+        slow_script.write_text(
+            "from pathlib import Path\n"
+            "import signal, sys, time\n"
+            f"Path({str(ready_file)!r}).write_text('ready', encoding='utf-8')\n"
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+            "for _ in range(200):\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        adapters.register_runner(
+            self.root,
+            "slow-cli",
+            [sys.executable, str(slow_script), "{prompt}"],
+            readonly=True,
+            description="MCP slow test runner",
+        )
+
         srv = mcp_server.CollabMCPServer(self.root, default_agent="agy")
         posted = srv.call_tool("collab_post_call", {
-            "to": "codex", "cli": "codex", "subject": "synthetic long task", "prompt": "wait", "force": True,
+            "to": "codex", "cli": "slow-cli", "subject": "synthetic long task", "prompt": "wait", "force": True,
         })
         self.assertFalse(posted["isError"], msg=posted)
         call_id = posted["structuredContent"]["id"]
-        run = _encode_content_length(_tool_request(1, "collab_run", {"id": call_id, "force": True, "no_feedback": True}))
-        cancel = json.dumps(_tool_request(2, "collab_cancel", {"id": call_id, "reason": "test"})).encode() + b"\n"
-        running = threading.Event()
-        eof = threading.Event()
-        observed_states = []
+        run = _encode_content_length(
+            _tool_request(1, "collab_run", {"id": call_id, "force": True, "no_feedback": True, "wait_sec": 30})
+        )
 
         class Input(io.BytesIO):
             def readline(self, *args: Any) -> bytes:
-                if self.tell() == len(run) and not running.wait(5):
-                    raise TimeoutError("collab_run did not enter execution")
-                line = super().readline(*args)
-                if not line:
-                    eof.set()
-                return line
+                if self.tell() == len(run):
+                    deadline = time.monotonic() + 8.0
+                    while not ready_file.exists():
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("collab_run did not launch worker")
+                        time.sleep(0.02)
+                return super().readline(*args)
 
-        def execute(*args: Any, **kwargs: Any) -> tuple[int, str, str]:
-            observed_states.append(schema.find_message(self.root, call_id)[1]["status"])
-            running.set()
-            if not eof.wait(5):
-                raise TimeoutError("stdio did not reach EOF during collab_run")
-            observed_states.append(schema.find_message(self.root, call_id)[1]["status"])
-            return 0, "", ""
-
+        ping_and_cancel = _PING_FRAME + json.dumps(
+            _tool_request(2, "collab_cancel", {"id": call_id, "reason": "test"})
+        ).encode() + b"\n"
         out = io.BytesIO()
-        with patch.object(runners, "execute_call", side_effect=execute):
-            self.assertEqual(srv.serve_stdio(Input(run + _PING_FRAME + cancel), out), 0)
+        start = time.monotonic()
+        self.assertEqual(srv.serve_stdio(Input(run + ping_and_cancel), out), 0)
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 8.0)
+
         out.seek(0)
         self.assertEqual(mcp_server.read_message(out), (_PONG, "ndjson"))
         cancelled, cancel_mode = mcp_server.read_message(out)
-        finished, run_mode = mcp_server.read_message(out)
         self.assertEqual((cancelled["id"], cancel_mode), (2, "ndjson"))
         self.assertFalse(cancelled["result"]["isError"])
         self.assertEqual(cancelled["result"]["structuredContent"]["status"], "cancelling")
-        self.assertEqual((finished["id"], run_mode), (1, "content-length"))
-        self.assertFalse(finished["result"]["isError"])
-        self.assertEqual(finished["result"]["structuredContent"]["status"], "cancelled")
-        self.assertEqual(observed_states, ["running", "cancelling"])
+        # EOF 已关闭 stdio 会话，晚到的 collab_run 响应不再写出。
         self.assertIs(mcp_server.read_message(out)[0], mcp_server._EOF)
+
+        # Detached Worker 仍在后台收敛为 cancelled，不被 EOF 丢弃。
+        deadline = time.monotonic() + 8.0
+        final_status = None
+        while time.monotonic() < deadline:
+            _, latest = schema.find_message(self.root, call_id)
+            if latest.get("status") == "cancelled":
+                final_status = "cancelled"
+                break
+            time.sleep(0.05)
+        self.assertEqual(final_status, "cancelled")
 
     def test_output_preview_blocks_symlink_outside_root_and_redacts_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as outside_tmp:
@@ -663,17 +699,31 @@ class McpServerTests(unittest.TestCase):
             self.assertEqual(json.loads(redacted), dict.fromkeys(samples, "***"))
         self.assertEqual(mcp_server._redact_obj({"outer": [samples]}), {"outer": [dict.fromkeys(samples, "***")]})
 
+        err_script = self.root / "fail_secret_runner.py"
+        err_script.write_text(
+            "import json, sys\n"
+            f"print(json.dumps({{'token': {samples['token']!r}}}))\n"
+            f"print(json.dumps({{'password': 'LEAK_REGION_' * 105, 'authorization': {samples['authorization']!r}}}), file=sys.stderr)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        adapters.register_runner(
+            self.root,
+            "fail-secret-cli",
+            [sys.executable, str(err_script), "{prompt}"],
+            readonly=True,
+            description="MCP secret redaction fail test runner",
+        )
+
         srv = mcp_server.CollabMCPServer(self.root, default_agent="agy")
         posted = srv.call_tool("collab_post_call", {
-            "to": "codex", "cli": "codex", "subject": "synthetic", "force": True,
+            "to": "codex", "cli": "fail-secret-cli", "subject": "synthetic", "force": True,
             "prompt": json.dumps({"secret": samples["secret"]}),
             "body": json.dumps({"api_key": samples["api_key"]}),
         })
         self.assertFalse(posted["isError"], msg=posted)
         call_id = posted["structuredContent"]["id"]
-        stderr = json.dumps({"password": "LEAK_REGION_" * 105, "authorization": samples["authorization"]})
-        with patch.object(runners, "execute_call", return_value=(1, json.dumps({"token": samples["token"]}), stderr)):
-            ran = srv.call_tool("collab_run", {"id": call_id, "force": True, "no_feedback": True})
+        ran = srv.call_tool("collab_run", {"id": call_id, "force": True, "no_feedback": True})
         self.assertFalse(ran["isError"], msg=ran)
         self.assertIn('"token": "***"', ran["structuredContent"]["output_preview"]["text"])
         self.assertIn('"authorization": "***"', ran["structuredContent"]["stderr_tail"])
@@ -703,7 +753,6 @@ class McpServerTests(unittest.TestCase):
         base_url = "https://api.example.test/v1"
         limit = runners.MAX_API_RESPONSE_BYTES
         request = _tool_request(1, "collab_api_chat", {"model": "test-api", "prompt": "ping"})
-        frames = json.dumps(request).encode() + b"\n" + _PING_FRAME
         malformed = (
             (b"[]", "choices"),
             (b'{"choices": {}}', "choices"),
@@ -725,8 +774,28 @@ class McpServerTests(unittest.TestCase):
                     body = io.BytesIO(raw)
                     response = Mock(wraps=body)
                     open_upstream.return_value = response, {}
-                    rows = {item["id"]: item for item in map(json.loads, self._serve(frames).splitlines())}
-                    self.assertTrue(rows[1]["result"]["isError"])
+                    r_fd, w_fd = os.pipe()
+                    in_stream = os.fdopen(r_fd, "rb", buffering=0)
+                    out_buf = io.BytesIO()
+                    srv_inst = mcp_server.CollabMCPServer(self.root, default_agent="agy")
+                    t = threading.Thread(target=lambda: srv_inst.serve_stdio(in_stream, out_buf), daemon=True)
+                    t.start()
+                    try:
+                        os.write(w_fd, json.dumps(request).encode() + b"\n" + _PING_FRAME)
+                        deadline = time.monotonic() + 5.0
+                        parsed: list[dict[str, Any]] = []
+                        while time.monotonic() < deadline:
+                            lines = [ln for ln in out_buf.getvalue().splitlines() if ln.strip()]
+                            if len(lines) >= 2:
+                                parsed = [json.loads(ln) for ln in lines]
+                                break
+                            time.sleep(0.01)
+                    finally:
+                        os.close(w_fd)
+                        t.join(timeout=3.0)
+                        in_stream.close()
+                    rows = {item["id"]: item for item in parsed}
+                    self.assertTrue(rows[1]["result"]["isError"], msg=rows)
                     self.assertIn(error, rows[1]["result"]["content"][0]["text"])
                     self.assertNotIn(secret, json.dumps(rows))
                     self.assertEqual(rows[99], _PONG)
@@ -814,9 +883,22 @@ class McpServerTests(unittest.TestCase):
                 self.assertTrue(res["isError"], msg=res)
                 self.assertIn("身份不匹配", res["content"][0]["text"])
 
+        echo_script = self.root / "locked_echo.py"
+        echo_script.write_text(
+            "import sys\nprint('ok:' + sys.argv[1])\n",
+            encoding="utf-8",
+        )
+        adapters.register_runner(
+            self.root,
+            "locked-echo",
+            [sys.executable, str(echo_script), "{prompt}"],
+            readonly=True,
+            description="MCP auth matrix test runner",
+        )
+
         # 2) codex -> cursor-cli call in default and another in private_proj
         c_def = codex_srv.call_tool("collab_post_call", {
-            "to": "cursor-cli", "cli": "codex", "subject": "默认项目单", "prompt": "hi", "force": True,
+            "to": "cursor-cli", "cli": "locked-echo", "subject": "默认项目单", "prompt": "hi", "force": True,
         })
         self.assertFalse(c_def["isError"], msg=c_def)
         def_id = c_def["structuredContent"]["id"]
@@ -864,18 +946,25 @@ class McpServerTests(unittest.TestCase):
             {m["id"] for m in cursor_srv.call_tool("collab_list_messages", {})["structuredContent"]["messages"]},
             {priv_id, rev_def["structuredContent"]["id"], def_id},
         )
-        with patch.object(runners, "execute_call", return_value=(0, "done-by-peer", "")):
-            run_ok = cursor_srv.call_tool("collab_run", {"id": def_id, "no_feedback": True})
+        run_ok = cursor_srv.call_tool("collab_run", {"id": def_id, "no_feedback": True})
         self.assertFalse(run_ok["isError"], msg=run_ok)
         self.assertEqual(run_ok["structuredContent"]["status"], "done")
+        first_run_id = run_ok["structuredContent"]["run_id"]
 
         rerun_denied = cursor_srv.call_tool("collab_run", {"id": def_id, "force": True, "no_feedback": True})
         self.assertTrue(rerun_denied["isError"], msg=rerun_denied)
         self.assertIn("仅发起方", rerun_denied["content"][0]["text"])
 
-        with patch.object(runners, "execute_call", return_value=(0, "rerun-by-initiator", "")):
-            rerun_ok = codex_srv.call_tool("collab_run", {"id": def_id, "force": True, "no_feedback": True})
+        # CAS: initiator force rerun without expected_run_id fails, with expected_run_id succeeds
+        rerun_missing_cas = codex_srv.call_tool("collab_run", {"id": def_id, "force": True, "no_feedback": True})
+        self.assertTrue(rerun_missing_cas["isError"], msg=rerun_missing_cas)
+        self.assertEqual(rerun_missing_cas["structuredContent"]["error_code"], "expected_run_mismatch")
+
+        rerun_ok = codex_srv.call_tool("collab_run", {
+            "id": def_id, "force": True, "expected_run_id": first_run_id, "no_feedback": True,
+        })
         self.assertFalse(rerun_ok["isError"], msg=rerun_ok)
+        self.assertEqual(rerun_ok["structuredContent"]["status"], "done")
         self.assertFalse(cursor_srv.call_tool("collab_cancel", {"id": priv_id})["isError"])
 
         # 5) Unregistered / disabled locked default_agent: guide succeeds with status, others rejected
@@ -920,11 +1009,23 @@ class McpServerTests(unittest.TestCase):
             ("collab_list_messages", {}),
             ("collab_show_message", {"id": "synthetic-id"}),
             ("collab_run", {"id": "synthetic-id"}),
+            ("collab_wait", {"id": "synthetic-id"}),
+            ("collab_pickup", {}),
         ):
             with self.subTest(missing_identity=tool):
                 res = shared.call_tool(tool, args)
                 self.assertTrue(res["isError"], msg=res)
                 self.assertIn("共享 MCP 会话", res["content"][0]["text"])
+
+        shared_echo = self.root / "shared_echo.py"
+        shared_echo.write_text("import sys\nprint('shared-ok:' + sys.argv[1])\n", encoding="utf-8")
+        adapters.register_runner(
+            self.root,
+            "shared-echo",
+            [sys.executable, str(shared_echo), "{prompt}"],
+            readonly=True,
+            description="MCP shared mode echo runner",
+        )
 
         # Unregistered / disabled self-declared agent rejected
         registry.set_enabled(self.root, "gemini", False)
@@ -939,7 +1040,7 @@ class McpServerTests(unittest.TestCase):
 
         # Create call in default and private project
         c_def = shared.call_tool("collab_post_call", {
-            "sender": "agy", "to": "codex", "cli": "codex", "subject": "共享首跑", "prompt": "ok", "force": True,
+            "sender": "agy", "to": "codex", "cli": "shared-echo", "subject": "共享首跑", "prompt": "ok", "force": True,
         })
         self.assertFalse(c_def["isError"], msg=c_def)
         def_id = c_def["structuredContent"]["id"]
@@ -969,10 +1070,11 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(shared.call_tool("collab_show_message", {"agent": "agy", "id": priv_id})["isError"])
         self.assertTrue(shared.call_tool("collab_run", {"agent": "agy", "id": priv_id})["isError"])
 
-        # Shared cancel & force-rerun are unconditionally disabled (even before existence check)
+        # Shared cancel, pickup(ack=true) & force-rerun are unconditionally disabled (even before existence check)
         for bad_call in (
             shared.call_tool("collab_cancel", {"agent": "agy", "id": "non-existent-id"}),
             shared.call_tool("collab_cancel", {"agent": "agy", "id": def_id}),
+            shared.call_tool("collab_pickup", {"agent": "agy", "id": def_id, "run_id": "run_12345678", "snapshot_id": "snap_12345678", "ack": True}),
             shared.call_tool("collab_run", {"agent": "agy", "id": "non-existent-id", "force": True}),
             shared.call_tool("collab_run", {"agent": "agy", "id": def_id, "force": True}),
         ):
@@ -980,8 +1082,7 @@ class McpServerTests(unittest.TestCase):
             self.assertIn("共享 MCP 会话", bad_call["content"][0]["text"])
 
         # Shared first run succeeds in default for declared participant, and cannot re-run once done
-        with patch.object(runners, "execute_call", return_value=(0, "shared-ok", "")):
-            ran = shared.call_tool("collab_run", {"agent": "agy", "id": def_id, "no_feedback": True})
+        ran = shared.call_tool("collab_run", {"agent": "agy", "id": def_id, "no_feedback": True})
         self.assertFalse(ran["isError"], msg=ran)
         self.assertEqual(ran["structuredContent"]["status"], "done")
         self.assertTrue(shared.call_tool("collab_run", {"agent": "agy", "id": def_id, "no_feedback": True})["isError"])
@@ -989,17 +1090,32 @@ class McpServerTests(unittest.TestCase):
     def test_cli_mcp_agent_flag_precedence_and_empty_rejection(self) -> None:
         import contextlib
 
-        captured: list[str | None] = []
+        captured: list[tuple[str | None, float, float]] = []
 
         class StubServer:
-            def __init__(self, root: Path, *, default_agent: str | None = None) -> None:
-                captured.append(default_agent)
+            def __init__(
+                self,
+                root: Path,
+                *,
+                default_agent: str | None = None,
+                default_wait_sec: float = mcp_server.DEFAULT_WAIT_SEC,
+                max_wait_sec: float = mcp_server.MAX_WAIT_SEC,
+            ) -> None:
+                captured.append((default_agent, default_wait_sec, max_wait_sec))
 
             def serve_stdio(self) -> int:
                 return 0
 
         with patch.object(mcp_server, "CollabMCPServer", StubServer):
-            with patch.dict(os.environ, {"COLLAB_ROOT": str(self.root), "COLLAB_AGENT": "agy"}):
+            with patch.dict(
+                os.environ,
+                {
+                    "COLLAB_ROOT": str(self.root),
+                    "COLLAB_AGENT": "agy",
+                    "COLLAB_MCP_DEFAULT_WAIT_SEC": "20",
+                    "COLLAB_MCP_MAX_WAIT_SEC": "40",
+                },
+            ):
                 err_buf = io.StringIO()
                 with contextlib.redirect_stderr(err_buf):
                     rc_empty = cli.main(["mcp", "--agent", "  "])
@@ -1007,10 +1123,21 @@ class McpServerTests(unittest.TestCase):
                 self.assertIn("--agent 不能为空", err_buf.getvalue())
                 self.assertEqual(captured, [])
                 self.assertEqual(cli.main(["mcp"]), 0)
-                self.assertEqual(cli.main(["mcp", "--agent", "codex"]), 0)
+                self.assertEqual(cli.main(["mcp", "--agent", "codex", "--default-wait-sec", "15", "--max-wait-sec", "30"]), 0)
+                # 仅传 --max-wait-sec 10 与 env default=20 冲突，绝不静默裁剪
+                err_bad_budget = io.StringIO()
+                with contextlib.redirect_stderr(err_bad_budget):
+                    self.assertEqual(cli.main(["mcp", "--max-wait-sec", "10"]), 2)
             with patch.dict(os.environ, {"COLLAB_ROOT": str(self.root), "COLLAB_AGENT": ""}):
                 self.assertEqual(cli.main(["mcp"]), 0)
-        self.assertEqual(captured, ["agy", "codex", None])
+        self.assertEqual(
+            captured,
+            [
+                ("agy", 20.0, 40.0),
+                ("codex", 15.0, 30.0),
+                (None, mcp_server.DEFAULT_WAIT_SEC, mcp_server.MAX_WAIT_SEC),
+            ],
+        )
 
 
 if __name__ == "__main__":
