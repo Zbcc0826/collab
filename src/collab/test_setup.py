@@ -75,15 +75,18 @@ class SetupClientTests(unittest.TestCase):
         self.assertTrue(agy_data["customFlag"])
         self.assertIn("other_srv", agy_data["mcpServers"])
         self.assertEqual(
-            agy_data["mcpServers"]["collab"]["args"][-5:],
-            ["mcp", "--root", str(self.root.resolve()), "--agent", "agy"],
+            agy_data["mcpServers"]["collab"]["args"][-3:],
+            ["mcp", "--root", str(self.root.resolve())],
         )
+        self.assertNotIn("--agent", agy_data["mcpServers"]["collab"]["args"])
+        self.assertIsNone(r_agy["targets"][0]["agent"])
+        self.assertEqual(r_agy["targets"][0]["identity_mode"], "shared")
 
         agy_skill = self.home / ".gemini/config/skills/collab/SKILL.md"
         skill_text = agy_skill.read_text(encoding="utf-8")
         self.assertTrue(skill_text.startswith("---\nname: collab\n"))
         self.assertIn(str(self.root.resolve()), skill_text)
-        self.assertIn("`agy`", skill_text)
+        self.assertIn("Shared MCP Mode", skill_text)
 
         # 2. Idempotent second run -> unchanged
         r_agy_2 = setup_client.run_setup(self.root, clients=["antigravity"], home=self.home, apply=True)
@@ -159,7 +162,7 @@ class SetupClientTests(unittest.TestCase):
         # --client all configures antigravity/codex/cursor cleanly
         report = setup_client.run_setup(self.root, clients=["all"], home=self.home, apply=True)
         self.assertEqual([t["client"] for t in report["targets"]], ["antigravity", "codex", "cursor"])
-        self.assertEqual([t["agent"] for t in report["targets"]], ["agy", "codex", "cursor-cli"])
+        self.assertEqual([t["agent"] for t in report["targets"]], [None, "codex", "cursor-cli"])
         self.assertTrue((self.home / ".gemini/config/skills/collab/SKILL.md").is_file())
         self.assertTrue((self.home / ".codex/skills/collab/SKILL.md").is_file())
         self.assertTrue((self.home / ".cursor/skills/collab/SKILL.md").is_file())
@@ -235,7 +238,7 @@ class SetupClientTests(unittest.TestCase):
         (self.home / ".codex").mkdir(parents=True, exist_ok=True)
         r_det = setup_client.run_setup(self.root, clients=["auto"], home=self.home, apply=True)
         self.assertEqual([t["client"] for t in r_det["targets"]], ["antigravity", "codex"])
-        self.assertEqual([t["agent"] for t in r_det["targets"]], ["agy", "codex"])
+        self.assertEqual([t["agent"] for t in r_det["targets"]], [None, "codex"])
         self.assertFalse((self.home / ".cursor").exists())
         self.assertFalse((self.home / ".claude").exists())
 
@@ -522,6 +525,51 @@ class SetupClientTests(unittest.TestCase):
         guide = next(command for command in skill.split("`") if command.endswith(" guide"))
         self.assertEqual(shlex.split(guide), [f"COLLAB_ROOT={root}", str(launcher), "guide"])
         self.assertFalse(root.exists())
+
+    def test_setup_identity_confirmation_registry_status_and_shared_warning(self) -> None:
+        from collab import registry
+
+        # 1) Antigravity default -> shared mode without --agent
+        r_shared = setup_client.run_setup(self.root, clients=["antigravity"], home=self.home, apply=False)
+        t_shared = r_shared["targets"][0]
+        self.assertIsNone(t_shared["agent"])
+        self.assertEqual(t_shared["identity_mode"], "shared")
+        self.assertIsNone(t_shared["agent_registry_status"])
+        self.assertIsNone(t_shared["shared_config_warning"])
+        self.assertNotIn("--agent", t_shared["mcp_snippet"]["mcpServers"]["collab"]["args"])
+        rendered_shared = setup_client.format_setup_report(r_shared)
+        self.assertIn("共享受限模式", rendered_shared)
+
+        # 2) Uninitialized workspace -> workspace_uninitialized with zero side effects
+        r_uninit = setup_client.run_setup(self.root, clients=["codex"], home=self.home, apply=False)
+        self.assertEqual(r_uninit["targets"][0]["identity_mode"], "locked")
+        self.assertEqual(r_uninit["targets"][0]["agent_registry_status"], "workspace_uninitialized")
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertIn("尚未初始化 agents.json", setup_client.format_setup_report(r_uninit))
+
+        # 3) Explicit --agent on shared antigravity config emits confirmation & shared_config_warning
+        registry.read(self.root)
+        r_agy_locked = setup_client.run_setup(
+            self.root, clients=["antigravity"], agent="agy", home=self.home, apply=False,
+        )
+        t_locked = r_agy_locked["targets"][0]
+        self.assertEqual(t_locked["identity_mode"], "locked")
+        self.assertEqual(t_locked["agent_registry_status"], "registered_enabled")
+        self.assertTrue(t_locked["shared_config_warning"])
+        rendered_locked = setup_client.format_setup_report(r_agy_locked)
+        self.assertIn("已确认绑定身份: agy", rendered_locked)
+        self.assertIn("已注册且启用", rendered_locked)
+        self.assertIn("共用", rendered_locked)
+
+        # 4) Disabled & unregistered status detection
+        registry.set_enabled(self.root, "codex", False)
+        r_dis = setup_client.run_setup(self.root, clients=["codex"], home=self.home, apply=False)
+        self.assertEqual(r_dis["targets"][0]["agent_registry_status"], "registered_disabled")
+        r_ghost = setup_client.run_setup(
+            self.root, clients=["codex"], agent="missing-bot", home=self.home, apply=False,
+        )
+        self.assertEqual(r_ghost["targets"][0]["agent_registry_status"], "unregistered")
+        self.assertIn("未在 agents.json 注册", setup_client.format_setup_report(r_ghost))
 
 
 if __name__ == "__main__":

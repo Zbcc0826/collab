@@ -25,17 +25,19 @@ _SKILL_MARKER = "<!-- collab setup: managed skill -->"
 
 CLIENT_SPECS: dict[str, dict[str, Any]] = {
     "antigravity": {
-        "default_agent": "agy",
+        "default_agent": None,
+        "shared_config": True,
         "skill_rel": ".gemini/config/skills/collab/SKILL.md",
         "mcp_rel": ".gemini/config/mcp_config.json",
         "mcp_format": "json",
         "reload_hint": (
-            "重载 Antigravity MCP 服务（Additional Options (...) > MCP Servers）"
-            "或重启客户端一次即可生效；全局 Skill 在下一次新会话自动生效。"
+            "该配置路径通常由多个兼容客户端共用，默认以共享受限模式接入（不写死 --agent）；"
+            "仅确认独占使用时才显式加 --agent agy。重载客户端 MCP 服务或重启后生效。"
         ),
     },
     "codex": {
         "default_agent": "codex",
+        "shared_config": False,
         "skill_rel": ".codex/skills/collab/SKILL.md",
         "mcp_rel": ".codex/config.toml",
         "mcp_format": "toml",
@@ -43,6 +45,7 @@ CLIENT_SPECS: dict[str, dict[str, Any]] = {
     },
     "cursor": {
         "default_agent": "cursor-cli",
+        "shared_config": False,
         "skill_rel": ".cursor/skills/collab/SKILL.md",
         "mcp_rel": ".cursor/mcp.json",
         "mcp_format": "json",
@@ -50,6 +53,7 @@ CLIENT_SPECS: dict[str, dict[str, Any]] = {
     },
     "claude": {
         "default_agent": "claude",
+        "shared_config": False,
         "skill_rel": ".claude/skills/collab/SKILL.md",
         "mcp_rel": ".claude.json",
         "mcp_format": "json",
@@ -57,10 +61,11 @@ CLIENT_SPECS: dict[str, dict[str, Any]] = {
     },
     "generic": {
         "default_agent": None,
+        "shared_config": True,
         "skill_rel": ".agents/skills/collab/SKILL.md",
         "mcp_rel": None,
         "mcp_format": "json",
-        "reload_hint": "通用 Skill 已就绪；可按输出中的 stdio MCP JSON 片段接入任意兼容客户端。",
+        "reload_hint": "通用 Skill 已就绪（默认共享受限模式）；可按输出中的 stdio MCP JSON 片段接入任意兼容客户端。",
     },
 }
 
@@ -196,9 +201,12 @@ def render_skill_md(
     include_mcp: bool,
 ) -> str:
     identity_line = (
-        f"- **Default Agent Identity**: `{agent}` (registered in this workspace)"
+        f"- **Locked Agent Identity**: `{agent}` (session bound via `--agent {agent}`; "
+        "cross-identity overrides are rejected)"
         if agent
-        else "- **Agent Identity**: run `collab_guide` or check `agent list` before posting"
+        else "- **Shared MCP Mode (Unlocked)**: no default identity bound; pass explicit registered & enabled "
+        "`sender`/`agent` (shared mode is scoped to project `default`; `force`-rerun and `collab_cancel` require "
+        "a locked `--agent` session or local CLI/Overlay)"
     )
     mcp_note = (
         f"- **Preferred Interface (MCP `{server_name}`)**: call `collab_guide`, `collab_context`, "
@@ -899,6 +907,49 @@ def _custom_target(raw: Path | None, input_home: Path, home: Path) -> Path | Non
     return home / relative
 
 
+def _inspect_registered_agent(root: Path, agent: str | None) -> str | None:
+    """无副作用、无锁只读检查绑定的 agent 在 agents.json 中的注册与启用状态。"""
+    if agent is None:
+        return None
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(root, dir_flags)
+    except FileNotFoundError:
+        return "workspace_uninitialized"
+    except OSError:
+        return "unknown"
+
+    try:
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open("agents.json", file_flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return "workspace_uninitialized"
+        except OSError:
+            return "unknown"
+        try:
+            with os.fdopen(fd, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 256 * 1024:
+                    return "unknown"
+                data = json.loads(fh.read().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return "unknown"
+    finally:
+        os.close(dir_fd)
+
+    rows = data.get("agents") if isinstance(data, dict) else data if isinstance(data, list) else None
+    if not isinstance(rows, list):
+        return "unknown"
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row_id = row.get("id")
+        if row_id == agent or (agent == "cursor-cli" and row_id == "cursor"):
+            return "registered_enabled" if row.get("enabled", True) else "registered_disabled"
+    return "unregistered"
+
+
 def run_setup(
     root: Path,
     *,
@@ -976,6 +1027,7 @@ def run_setup(
         if client_id == "custom":
             spec = {
                 "default_agent": None,
+                "shared_config": True,
                 "mcp_format": mcp_format,
                 "reload_hint": "已按自定义路径生成/更新 Skill 与 MCP 配置；请在该 Agent 客户端内刷新配置或新开会话生效。",
             }
@@ -1058,10 +1110,18 @@ def run_setup(
                         status = "written" if apply else "would_write"
                 actions.append({"kind": "mcp", "path": str(mcp_target_path), "status": status, "format": fmt})
 
+        shared_warning = (
+            "警告：该配置文件可能被多个 Agent 客户端共用，显式绑定 --agent 将拦截其他客户端以自身身份操作"
+            if spec.get("shared_config") and bound_agent is not None
+            else None
+        )
         target_reports.append(
             {
                 "client": client_id,
                 "agent": bound_agent,
+                "identity_mode": "locked" if bound_agent else "shared",
+                "agent_registry_status": _inspect_registered_agent(resolved_root, bound_agent),
+                "shared_config_warning": shared_warning,
                 "actions": actions,
                 "mcp_snippet": mcp_snippet,
                 "reload_hint": spec["reload_hint"],
@@ -1085,6 +1145,15 @@ def run_setup(
     }
 
 
+_REGISTRY_STATUS_LABELS = {
+    "registered_enabled": "已注册且启用",
+    "registered_disabled": "已注册但已停用（请先启用后再使用）",
+    "unregistered": "未在 agents.json 注册（请先执行 collab agent register <id>）",
+    "workspace_uninitialized": "协作目录尚未初始化 agents.json",
+    "unknown": "注册状态未能确认",
+}
+
+
 def format_setup_report(report: dict[str, Any]) -> str:
     header = "已应用接入配置" if report["applied"] else "预览接入计划（Dry-Run，未写入任何文件；确认安全后加 --apply 执行）"
     lines = [
@@ -1094,8 +1163,20 @@ def format_setup_report(report: dict[str, Any]) -> str:
         "",
     ]
     for item in report["targets"]:
-        agent_label = item["agent"] or "(未绑定默认身份)"
-        lines.append(f"[{item['client']}] 默认身份: {agent_label}")
+        if item["agent"]:
+            lines.append(f"[{item['client']}] 已确认绑定身份: {item['agent']}（锁定模式：跨身份发单与操作将被拦截）")
+            reg_status = item.get("agent_registry_status")
+            if reg_status:
+                label = _REGISTRY_STATUS_LABELS.get(reg_status, reg_status)
+                if reg_status == "unregistered":
+                    label = label.replace("<id>", item["agent"])
+                lines.append(f"  注册表状态: {label}")
+            if item.get("shared_config_warning"):
+                lines.append(f"  {item['shared_config_warning']}")
+        else:
+            lines.append(
+                f"[{item['client']}] 身份模式: (未绑定默认身份 · 共享受限模式：写操作须显式传 sender，禁止 force 重跑与中止)"
+            )
         for act in item["actions"]:
             path_part = act["path"] or "(仅输出配置片段)"
             lines.append(f"  - {act['kind']}: [{act['status']}] {path_part}")

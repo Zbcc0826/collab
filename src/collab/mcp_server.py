@@ -427,12 +427,18 @@ class CollabMCPServer:
         }
 
     def _instructions(self) -> str:
-        identity = (
-            f"Your registered Collab agent identity in this session is '{self.default_agent}' "
-            f"(used automatically as default sender/viewer when omitted). "
-            if self.default_agent
-            else "Pass your agent id or call collab_guide first to inspect registered collaborators. "
-        )
+        if self.default_agent:
+            identity = (
+                f"Your Collab agent identity in this session is LOCKED to '{self.default_agent}' "
+                "(cross-identity sender/agent overrides are rejected). "
+            )
+        else:
+            identity = (
+                "This session is running in SHARED (unlocked) mode with no default identity "
+                "(call collab_guide first to inspect registered collaborators): "
+                "pass an explicit registered and enabled 'sender'/'agent' on calls (self-declared posting relies on "
+                "trusted local collaborators; scoped to project 'default'; force-rerun and collab_cancel are disabled). "
+            )
         return (
             f"Collab local multi-agent mailbox MCP server for workspace '{self.root}'. "
             f"{identity}"
@@ -464,15 +470,16 @@ class CollabMCPServer:
             {
                 "name": "collab_context",
                 "description": (
-                    "Read a compressed, thread-folded project timeline from an agent's perspective; "
-                    "pass load=[message_ids] to expand full bodies and safe workspace excerpts."
+                    "Read a compressed, thread-folded project timeline from an agent's perspective "
+                    "(locked to --agent when bound; shared mode requires explicit agent and allows project 'default' only); "
+                    "pass load=[message_ids] for participant messages to expand full bodies and safe workspace excerpts."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "project": {"type": "string", "default": projects.DEFAULT_ID},
-                        "agent": {"type": "string", "description": "Viewer agent id (defaults to configured --agent)."},
-                        "load": {"type": "array", "items": {"type": "string"}, "description": "Message IDs to expand."},
+                        "agent": {"type": "string", "description": "Caller/viewer agent id (must match --agent in locked mode; required in shared mode)."},
+                        "load": {"type": "array", "items": {"type": "string"}, "description": "Participant message IDs to expand."},
                         "limit": {"type": "integer", "minimum": 1, "maximum": mail.MAX_LIMIT},
                         "thread": {"type": "string", "description": "Filter by root call or any message id in thread."},
                         "kind": {"type": "string", "enum": list(schema.KINDS)},
@@ -485,10 +492,11 @@ class CollabMCPServer:
             },
             {
                 "name": "collab_list_messages",
-                "description": "List inbox messages across or within a project, filtered by recipient/sender/kind/status.",
+                "description": "List inbox messages in allowed projects where the caller participates, filtered by recipient/sender/kind/status.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "agent": {"type": "string", "description": "Caller agent id (optional and must match --agent in locked mode; required in shared mode)."},
                         "to": {"type": "string"},
                         "sender": {"type": "string"},
                         "kind": {"type": "string", "enum": list(schema.KINDS)},
@@ -502,11 +510,12 @@ class CollabMCPServer:
             },
             {
                 "name": "collab_show_message",
-                "description": "Inspect full envelope metadata for a message ID, optionally previewing workspace-local output safely.",
+                "description": "Inspect full envelope metadata for a participant message ID, optionally previewing workspace-local output safely.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "id": {"type": "string"},
+                        "agent": {"type": "string", "description": "Caller agent id (optional and must match --agent in locked mode; required in shared mode)."},
                         "include_output": {"type": "boolean", "default": False},
                         "max_output_chars": {"type": "integer", "minimum": 200, "maximum": MAX_OUTPUT_PREVIEW_CHARS},
                     },
@@ -519,7 +528,7 @@ class CollabMCPServer:
                 "name": "collab_post_call",
                 "description": (
                     "Post a task call envelope to another agent's inbox. "
-                    "Inline prompt/body is written to a managed project artifact automatically."
+                    "Locked sessions default to and enforce --agent; shared mode requires an explicit registered & enabled sender in project 'default'."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -529,7 +538,7 @@ class CollabMCPServer:
                         "subject": {"type": "string"},
                         "prompt": {"type": "string", "description": "Primary task instructions written to managed input.md."},
                         "body": {"type": "string", "description": "Optional supplementary notes."},
-                        "sender": {"type": "string", "description": "Sender agent id (defaults to configured --agent)."},
+                        "sender": {"type": "string", "description": "Sender agent id (must match --agent in locked mode; required in shared mode)."},
                         "project": {"type": "string"},
                         "cwd": {"type": "string", "description": "Optional working directory (defaults to project cwd)."},
                         "sandbox": {"type": "string", "enum": list(schema.SANDBOXES)},
@@ -557,7 +566,7 @@ class CollabMCPServer:
                         "verdict": {"type": "string", "enum": list(schema.VERDICTS)},
                         "subject": {"type": "string"},
                         "comment": {"type": "string"},
-                        "sender": {"type": "string"},
+                        "sender": {"type": "string", "description": "Sender agent id (must match --agent in locked mode; required in shared mode)."},
                         "body": {"type": "string"},
                         "project": {"type": "string"},
                         "tags": {"type": "array", "items": {"type": "string"}},
@@ -579,7 +588,7 @@ class CollabMCPServer:
                         "stance": {"type": "string", "enum": list(schema.STANCES)},
                         "subject": {"type": "string"},
                         "comment": {"type": "string"},
-                        "sender": {"type": "string"},
+                        "sender": {"type": "string", "description": "Sender agent id (must match --agent in locked mode; required in shared mode)."},
                         "body": {"type": "string"},
                         "project": {"type": "string"},
                         "tags": {"type": "array", "items": {"type": "string"}},
@@ -592,11 +601,12 @@ class CollabMCPServer:
             },
             {
                 "name": "collab_run",
-                "description": "Execute a saved call message safely (single concurrency per message) and return redacted output preview.",
+                "description": "Execute a saved call message safely (single concurrency per message; force rerun requires locked initiator).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "id": {"type": "string"},
+                        "agent": {"type": "string", "description": "Caller agent id (optional and must match --agent in locked mode; required in shared mode)."},
                         "force": {"type": "boolean", "default": False},
                         "no_feedback": {"type": "boolean", "default": False},
                         "max_output_chars": {"type": "integer", "minimum": 200, "maximum": MAX_OUTPUT_PREVIEW_CHARS},
@@ -608,11 +618,12 @@ class CollabMCPServer:
             },
             {
                 "name": "collab_cancel",
-                "description": "Cancel a pending or running call message safely.",
+                "description": "Cancel a pending or running call message safely (requires locked participant session).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "id": {"type": "string"},
+                        "agent": {"type": "string", "description": "Caller agent id (must match --agent in locked mode)."},
                         "reason": {"type": "string"},
                     },
                     "required": ["id"],
@@ -645,11 +656,76 @@ class CollabMCPServer:
     def tool_definitions(self) -> list[dict[str, Any]]:
         return [dict(item) for item in self._tools]
 
+    @staticmethod
+    def _is_participant(message: dict[str, Any], agent: str) -> bool:
+        return message.get("from") == agent or message.get("to") == agent
+
+    def _require_registered_agent(self, agent_id: str, *, require_enabled: bool = True) -> dict[str, Any]:
+        agents = registry.read(self.root)
+        if agent_id not in agents:
+            raise ValueError(f"未注册的 Agent 身份：{agent_id}（请先通过 collab agent register 注册）")
+        row = agents[agent_id]
+        if require_enabled and not row.get("enabled"):
+            raise ValueError(f"Agent 身份已停用：{agent_id}")
+        return row
+
+    def _resolve_caller(
+        self,
+        args: dict[str, Any],
+        key: str = "sender",
+        *,
+        require_enabled: bool = True,
+    ) -> tuple[str, bool]:
+        explicit = _optional_str(args, key)
+        if self.default_agent is not None:
+            self._require_registered_agent(self.default_agent, require_enabled=require_enabled)
+            if explicit is not None and explicit != self.default_agent:
+                raise PermissionError(
+                    f"身份不匹配：当前 MCP 会话已锁定为 {self.default_agent}，"
+                    f"不能以 {explicit} 身份操作（请省略 {key} 或使用 {self.default_agent}）"
+                )
+            return self.default_agent, True
+        if not explicit:
+            raise ValueError(f"共享 MCP 会话未绑定默认身份：请显式传入 {key}（或在独占客户端配置中通过 --agent 锁定身份）")
+        self._require_registered_agent(explicit, require_enabled=require_enabled)
+        return explicit, False
+
     def _resolve_sender(self, args: dict[str, Any], key: str = "sender") -> str:
-        sender = _optional_str(args, key) or self.default_agent
-        if not sender:
-            raise ValueError(f"缺少 {key}（请在参数中指定，或在启动 collab mcp 时传入 --agent）")
-        return sender
+        caller, _ = self._resolve_caller(args, key)
+        return caller
+
+    def _agent_project_memberships(self, agent: str) -> set[str]:
+        rows = projects.list_projects(self.root, include_archived=True)
+        return {str(row["id"]) for row in rows if agent in row.get("collaborators", [])}
+
+    def _require_project_scope(self, project_id: str, caller: str, is_locked: bool) -> None:
+        if not is_locked and project_id != projects.DEFAULT_ID:
+            raise PermissionError(
+                "共享 MCP 会话未锁定身份，仅允许访问默认共享项目 default；访问其他项目请使用绑定 --agent 的独占会话"
+            )
+        projects.require_collaborators(self.root, project_id, caller, allow_archived=True)
+
+    def _require_message_access(
+        self,
+        message: dict[str, Any],
+        caller: str,
+        is_locked: bool,
+        *,
+        initiator_only: bool = False,
+        action: str = "查看",
+    ) -> None:
+        proj_id = projects.project_of(message)
+        if not is_locked and proj_id != projects.DEFAULT_ID:
+            raise PermissionError(f"无权{action}该留言：共享 MCP 会话仅允许访问默认共享项目 default")
+        try:
+            projects.require_collaborators(self.root, proj_id, caller, allow_archived=True)
+        except ValueError as exc:
+            raise PermissionError(f"无权{action}该留言（非本人参与或非项目协作者）") from exc
+        if initiator_only:
+            if message.get("from") != caller:
+                raise PermissionError(f"无权{action}该留言：仅发起方可执行此操作")
+        elif not self._is_participant(message, caller):
+            raise PermissionError(f"无权{action}该留言（非本人参与或非项目协作者）")
 
     def _ensure_recipient_available(self, recipient: str, *, force: bool) -> None:
         if force:
@@ -663,6 +739,7 @@ class CollabMCPServer:
         include_models = _optional_bool(args, "include_models", default=True)
         guide = adapters.build_guide(self.root)
         guide["default_agent"] = self.default_agent
+        guide["identity_mode"] = "locked" if self.default_agent else "shared"
         models_public: list[dict[str, str]] = []
         if include_models:
             for row in helper_models.metadata(self.root).values():
@@ -679,7 +756,26 @@ class CollabMCPServer:
 
         lines = [adapters.format_guide_text(guide)]
         if self.default_agent:
-            lines.insert(0, f"当前 MCP 会话默认身份: {self.default_agent}")
+            agents_map = registry.read(self.root)
+            row = agents_map.get(self.default_agent)
+            registered = row is not None
+            enabled = bool(row.get("enabled")) if row is not None else False
+            guide["identity_registered"] = registered
+            guide["identity_enabled"] = enabled
+            if not registered:
+                lines.insert(
+                    0,
+                    f"警告：当前绑定身份 {self.default_agent} 尚未在 agents.json 注册，请先执行 collab agent register {self.default_agent}",
+                )
+            elif not enabled:
+                lines.insert(0, f"警告：当前绑定身份 {self.default_agent} 已停用，请先启用后再操作")
+            lines.insert(0, f"当前 MCP 会话身份已锁定: {self.default_agent}（禁止跨身份覆盖）")
+        else:
+            lines.insert(
+                0,
+                "当前 MCP 会话处于共享（未锁定）模式：无默认身份，写操作须显式传已注册且启用的 sender/agent"
+                "（依赖本机可信协作者；范围限默认项目 default，禁止 force 重跑与 collab_cancel）",
+            )
         if models_public:
             lines.append("")
             lines.append("已配置外部 API 模型别名 (api_models):")
@@ -689,8 +785,20 @@ class CollabMCPServer:
 
     def _tool_context(self, args: dict[str, Any]) -> dict[str, Any]:
         project = _optional_str(args, "project") or projects.DEFAULT_ID
-        agent = self._resolve_sender(args, "agent")
+        agent, is_locked = self._resolve_caller(args, "agent")
+        self._require_project_scope(project, agent, is_locked)
         load_ids = _optional_str_list(args, "load")
+        if load_ids:
+            project_by_id = {
+                str(item.get("id")): item
+                for item in schema.list_messages(self.root)
+                if projects.project_of(item) == project
+            }
+            for ident in load_ids:
+                schema._check_id(ident)
+                existing = project_by_id.get(ident)
+                if existing is not None and not self._is_participant(existing, agent):
+                    raise PermissionError(f"无权加载非本人参与的留言：{ident}")
         limit = args.get("limit", mail.DEFAULT_LIMIT)
         payload = mail.build_context(
             self.root,
@@ -706,15 +814,38 @@ class CollabMCPServer:
         return _tool_ok(payload["digest"], payload)
 
     def _tool_list_messages(self, args: dict[str, Any]) -> dict[str, Any]:
+        caller, is_locked = self._resolve_caller(args, "agent")
+        filter_to = _optional_str(args, "to")
+        filter_sender = _optional_str(args, "sender")
+        project = _optional_str(args, "project")
+        if not is_locked:
+            if project is not None and project != projects.DEFAULT_ID:
+                raise PermissionError("共享 MCP 会话未锁定身份，仅允许查询默认共享项目 default")
+            project = projects.DEFAULT_ID
+            projects.require_collaborators(self.root, projects.DEFAULT_ID, caller, allow_archived=True)
+            allowed_projects = {projects.DEFAULT_ID}
+        elif project is not None:
+            self._require_project_scope(project, caller, True)
+            allowed_projects = {project}
+        else:
+            allowed_projects = self._agent_project_memberships(caller)
+
+        if filter_sender is not None and filter_to is not None and caller not in (filter_sender, filter_to):
+            raise PermissionError("无权查询非本人参与的留言")
+
         limit = args.get("limit", DEFAULT_LIST_LIMIT)
         rows = schema.list_messages(
             self.root,
-            to=_optional_str(args, "to"),
-            sender=_optional_str(args, "sender"),
+            to=filter_to,
+            sender=filter_sender,
             kind=_optional_str(args, "kind"),
             status=_optional_str(args, "status"),
-            project=_optional_str(args, "project"),
+            project=project,
         )
+        rows = [
+            m for m in rows
+            if projects.project_of(m) in allowed_projects and self._is_participant(m, caller)
+        ]
         selected = rows[-limit:] if len(rows) > limit else rows
         if not selected:
             return _tool_ok("没有留言。", {"total": len(rows), "messages": []})
@@ -727,9 +858,11 @@ class CollabMCPServer:
 
     def _tool_show_message(self, args: dict[str, Any]) -> dict[str, Any]:
         msg_id = _require_str(args, "id")
+        caller, is_locked = self._resolve_caller(args, "agent")
         include_output = _optional_bool(args, "include_output", default=False)
         max_chars = args.get("max_output_chars", DEFAULT_OUTPUT_PREVIEW_CHARS)
         path, message = schema.find_message(self.root, msg_id)
+        self._require_message_access(message, caller, is_locked, action="查看")
         data: dict[str, Any] = {"path": str(path), "message": message}
         if include_output:
             out_path = None
@@ -742,10 +875,13 @@ class CollabMCPServer:
         return _tool_ok(json.dumps(_redact_obj(data), ensure_ascii=False, allow_nan=False, indent=2), data)
 
     def _tool_post_call(self, args: dict[str, Any]) -> dict[str, Any]:
-        sender = self._resolve_sender(args)
+        sender, is_locked = self._resolve_caller(args, "sender")
         to = _require_str(args, "to")
         cli = _require_str(args, "cli")
         subject = _require_str(args, "subject")
+        project = _optional_str(args, "project")
+        if not is_locked and project is not None and project != projects.DEFAULT_ID:
+            raise PermissionError("共享 MCP 会话未锁定身份，仅允许在默认共享项目 default 投递")
         valid_clis = adapters.all_runnable_clis(self.root)
         if cli not in valid_clis:
             raise ValueError(f"不支持的 cli：{cli}；可用：{', '.join(valid_clis)}")
@@ -783,7 +919,6 @@ class CollabMCPServer:
         tags = _optional_str_list(args, "tags")
         if tags is not None:
             raw["tags"] = tags
-        project = _optional_str(args, "project")
         if project is not None:
             raw["project"] = project
 
@@ -800,12 +935,22 @@ class CollabMCPServer:
         return _tool_ok(f"posted call {message['id']} ({sender} -> {to}, cli={cli})\n{msg_path}", result)
 
     def _post_review_or_reply(self, args: dict[str, Any], *, kind: str) -> dict[str, Any]:
-        sender = self._resolve_sender(args)
+        sender, is_locked = self._resolve_caller(args, "sender")
         to = _require_str(args, "to")
         target_id = _require_str(args, "target_id")
         subject = _require_str(args, "subject")
         comment = _require_str(args, "comment")
         force = _optional_bool(args, "force", default=False)
+        project = _optional_str(args, "project")
+        if not is_locked:
+            if project is not None and project != projects.DEFAULT_ID:
+                raise PermissionError("共享 MCP 会话未锁定身份，仅允许在默认共享项目 default 投递")
+            try:
+                _, target_msg = schema.find_message(self.root, target_id)
+            except FileNotFoundError:
+                target_msg = None
+            if target_msg is not None and projects.project_of(target_msg) != projects.DEFAULT_ID:
+                raise PermissionError("共享 MCP 会话未锁定身份，禁止跨项目评价或回应非 default 项目留言")
 
         block: dict[str, Any] = {"target_id": target_id, "comment": comment}
         if kind == "review":
@@ -825,7 +970,6 @@ class CollabMCPServer:
         tags = _optional_str_list(args, "tags")
         if tags is not None:
             raw["tags"] = tags
-        project = _optional_str(args, "project")
         if project is not None:
             raw["project"] = project
 
@@ -851,6 +995,21 @@ class CollabMCPServer:
         force = _optional_bool(args, "force", default=False)
         no_feedback = _optional_bool(args, "no_feedback", default=False)
         max_chars = args.get("max_output_chars", DEFAULT_OUTPUT_PREVIEW_CHARS)
+        if self.default_agent is None and force:
+            raise PermissionError("共享 MCP 会话未锁定身份，禁止执行 force 重跑；请使用绑定 --agent 的独占会话或本机 CLI collab run --force")
+        caller, is_locked = self._resolve_caller(args, "agent")
+        _, target_msg = schema.find_message(self.root, msg_id)
+        if target_msg.get("kind") != "call":
+            raise ValueError("只有 kind=call 的留言可以执行")
+        self._require_message_access(
+            target_msg,
+            caller,
+            is_locked,
+            initiator_only=force,
+            action="重跑" if force else "执行",
+        )
+        if not is_locked and target_msg.get("status") not in (None, "", "open", "pending"):
+            raise PermissionError("共享 MCP 会话仅允许触发默认项目中的首次待执行工单")
         message = runners.run_saved(self.root, msg_id, force=force, no_feedback=no_feedback)
         out_path = message.get("call", {}).get("output_path")
         preview = _read_safe_output(self.root, out_path, limit=max_chars)
@@ -875,13 +1034,20 @@ class CollabMCPServer:
         return _tool_ok("\n".join(lines), data)
 
     def _tool_cancel(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self.default_agent is None:
+            raise PermissionError("共享 MCP 会话未锁定身份，禁止中止任务；请使用绑定 --agent 的独占会话、浮层「中止」按钮或本机 CLI collab cancel")
         msg_id = _require_str(args, "id")
+        caller, is_locked = self._resolve_caller(args, "agent")
+        _, target_msg = schema.find_message(self.root, msg_id)
+        self._require_message_access(target_msg, caller, is_locked, action="中止")
         reason = _optional_str(args, "reason") or ""
         message = runners.cancel_call(self.root, msg_id, reason)
         data = {"id": message["id"], "status": message.get("status")}
         return _tool_ok(f"{message.get('status')} {message['id']}", data)
 
     def _tool_api_chat(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self.default_agent is not None:
+            self._require_registered_agent(self.default_agent, require_enabled=True)
         model = _require_str(args, "model")
         prompt = _require_str(args, "prompt")
         timeout_sec = args.get("timeout_sec", DEFAULT_API_TIMEOUT_SEC)

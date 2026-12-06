@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
-from collab import adapters, helper_models, mcp_server, projects, registry, runners, schema
+from collab import adapters, cli, helper_models, mcp_server, projects, registry, runners, schema
 
 
 def _encode_content_length(payload: dict[str, Any]) -> bytes:
@@ -417,10 +417,24 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(rev_res["isError"], msg=rev_res)
         rev_id = rev_res["structuredContent"]["id"]
 
-        rep_res = srv.call_tool(
+        blocked_rep = srv.call_tool(
             "collab_post_reply",
             {
                 "sender": "demo-bot",
+                "to": "agy",
+                "target_id": rev_id,
+                "stance": "accept",
+                "subject": "越权回应",
+                "comment": "应被拦截",
+            },
+        )
+        self.assertTrue(blocked_rep["isError"], msg=blocked_rep)
+        self.assertIn("身份不匹配", blocked_rep["content"][0]["text"])
+
+        demo_srv = mcp_server.CollabMCPServer(self.root, default_agent="demo-bot")
+        rep_res = demo_srv.call_tool(
+            "collab_post_reply",
+            {
                 "to": "agy",
                 "target_id": rev_id,
                 "stance": "accept",
@@ -778,6 +792,225 @@ class McpServerTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_locked_mode_rejects_cross_identity_and_non_participant_access(self) -> None:
+        projects.ensure_default(self.root)
+        private_proj = projects.create_project(self.root, "私密项目", ["codex", "cursor-cli"])["id"]
+        codex_srv = mcp_server.CollabMCPServer(self.root, default_agent="codex")
+        cursor_srv = mcp_server.CollabMCPServer(self.root, default_agent="cursor-cli")
+        agy_srv = mcp_server.CollabMCPServer(self.root, default_agent="agy")
+
+        # 1) Locked agy rejects sender/agent overrides across post/read/exec/cancel
+        for tool, args in (
+            ("collab_post_call", {"sender": "codex", "to": "cursor-cli", "cli": "codex", "subject": "spoof", "force": True}),
+            ("collab_context", {"agent": "codex"}),
+            ("collab_list_messages", {"agent": "codex"}),
+            ("collab_show_message", {"id": "synthetic-id", "agent": "codex"}),
+            ("collab_run", {"id": "synthetic-id", "agent": "codex"}),
+            ("collab_cancel", {"id": "synthetic-id", "agent": "codex"}),
+        ):
+            with self.subTest(tool=tool):
+                res = agy_srv.call_tool(tool, args)
+                self.assertTrue(res["isError"], msg=res)
+                self.assertIn("身份不匹配", res["content"][0]["text"])
+
+        # 2) codex -> cursor-cli call in default and another in private_proj
+        c_def = codex_srv.call_tool("collab_post_call", {
+            "to": "cursor-cli", "cli": "codex", "subject": "默认项目单", "prompt": "hi", "force": True,
+        })
+        self.assertFalse(c_def["isError"], msg=c_def)
+        def_id = c_def["structuredContent"]["id"]
+
+        rev_def = cursor_srv.call_tool("collab_post_review", {
+            "to": "codex", "target_id": def_id, "verdict": "accept", "subject": "评", "comment": "ok", "force": True,
+        })
+        self.assertFalse(rev_def["isError"], msg=rev_def)
+        for bad_tool, bad_args in (
+            ("collab_post_review", {
+                "sender": "codex", "to": "cursor-cli", "target_id": def_id,
+                "verdict": "accept", "subject": "冒用", "comment": "no", "force": True,
+            }),
+            ("collab_post_reply", {
+                "sender": "codex", "to": "cursor-cli", "target_id": rev_def["structuredContent"]["id"],
+                "stance": "accept", "subject": "冒用", "comment": "no", "force": True,
+            }),
+        ):
+            res = agy_srv.call_tool(bad_tool, bad_args)
+            self.assertTrue(res["isError"], msg=res)
+            self.assertIn("身份不匹配", res["content"][0]["text"])
+
+        c_priv = codex_srv.call_tool("collab_post_call", {
+            "to": "cursor-cli", "cli": "codex", "subject": "私密单", "prompt": "secret",
+            "project": private_proj, "force": True,
+        })
+        self.assertFalse(c_priv["isError"], msg=c_priv)
+        priv_id = c_priv["structuredContent"]["id"]
+
+        # 3) Non-participant locked agy cannot read/list/context-load/run/cancel codex<->cursor-cli calls
+        listed = agy_srv.call_tool("collab_list_messages", {})
+        self.assertFalse(listed["isError"], msg=listed)
+        self.assertEqual(listed["structuredContent"]["messages"], [])
+        self.assertTrue(agy_srv.call_tool("collab_list_messages", {"sender": "codex", "to": "cursor-cli"})["isError"])
+        self.assertTrue(agy_srv.call_tool("collab_show_message", {"id": def_id})["isError"])
+        self.assertTrue(agy_srv.call_tool("collab_context", {"project": "default", "load": [def_id]})["isError"])
+        self.assertTrue(agy_srv.call_tool("collab_run", {"id": def_id})["isError"])
+        self.assertTrue(agy_srv.call_tool("collab_cancel", {"id": def_id})["isError"])
+        self.assertTrue(agy_srv.call_tool("collab_context", {"project": private_proj})["isError"])
+        self.assertTrue(agy_srv.call_tool("collab_show_message", {"id": priv_id})["isError"])
+
+        # 4) Recipient cursor-cli CAN read, list, run(force=False), cancel, but CANNOT run(force=True)
+        self.assertFalse(cursor_srv.call_tool("collab_show_message", {"id": def_id})["isError"])
+        self.assertEqual(
+            {m["id"] for m in cursor_srv.call_tool("collab_list_messages", {})["structuredContent"]["messages"]},
+            {priv_id, rev_def["structuredContent"]["id"], def_id},
+        )
+        with patch.object(runners, "execute_call", return_value=(0, "done-by-peer", "")):
+            run_ok = cursor_srv.call_tool("collab_run", {"id": def_id, "no_feedback": True})
+        self.assertFalse(run_ok["isError"], msg=run_ok)
+        self.assertEqual(run_ok["structuredContent"]["status"], "done")
+
+        rerun_denied = cursor_srv.call_tool("collab_run", {"id": def_id, "force": True, "no_feedback": True})
+        self.assertTrue(rerun_denied["isError"], msg=rerun_denied)
+        self.assertIn("仅发起方", rerun_denied["content"][0]["text"])
+
+        with patch.object(runners, "execute_call", return_value=(0, "rerun-by-initiator", "")):
+            rerun_ok = codex_srv.call_tool("collab_run", {"id": def_id, "force": True, "no_feedback": True})
+        self.assertFalse(rerun_ok["isError"], msg=rerun_ok)
+        self.assertFalse(cursor_srv.call_tool("collab_cancel", {"id": priv_id})["isError"])
+
+        # 5) Unregistered / disabled locked default_agent: guide succeeds with status, others rejected
+        ghost_srv = mcp_server.CollabMCPServer(self.root, default_agent="ghost-agent")
+        g_res = ghost_srv.call_tool("collab_guide", {"include_models": False})
+        self.assertFalse(g_res["isError"], msg=g_res)
+        self.assertFalse(g_res["structuredContent"]["identity_registered"])
+        self.assertFalse(g_res["structuredContent"]["identity_enabled"])
+        self.assertTrue(ghost_srv.call_tool("collab_list_messages", {})["isError"])
+        self.assertTrue(ghost_srv.call_tool("collab_api_chat", {"model": "m", "prompt": "p"})["isError"])
+
+        registry.set_enabled(self.root, "agy", False)
+        g_dis = agy_srv.call_tool("collab_guide", {"include_models": False})
+        self.assertFalse(g_dis["isError"], msg=g_dis)
+        self.assertTrue(g_dis["structuredContent"]["identity_registered"])
+        self.assertFalse(g_dis["structuredContent"]["identity_enabled"])
+        for tool, args in (
+            ("collab_context", {}),
+            ("collab_list_messages", {}),
+            ("collab_post_call", {"to": "codex", "cli": "codex", "subject": "disabled"}),
+            ("collab_api_chat", {"model": "m", "prompt": "p"}),
+        ):
+            self.assertTrue(agy_srv.call_tool(tool, args)["isError"])
+
+    def test_shared_mode_enforces_explicit_identity_and_restricted_matrix(self) -> None:
+        projects.ensure_default(self.root)
+        private_proj = projects.create_project(self.root, "受限项目", ["codex", "agy"])["id"]
+        shared = mcp_server.CollabMCPServer(self.root)
+        self.assertIsNone(shared.default_agent)
+
+        guide = shared.call_tool("collab_guide", {"include_models": False})
+        self.assertFalse(guide["isError"], msg=guide)
+        self.assertEqual(guide["structuredContent"]["identity_mode"], "shared")
+        self.assertIsNone(guide["structuredContent"]["default_agent"])
+
+        # Missing explicit sender/agent rejected
+        for tool, args in (
+            ("collab_post_call", {"to": "codex", "cli": "codex", "subject": "missing sender", "force": True}),
+            ("collab_post_review", {"to": "codex", "target_id": "x", "verdict": "accept", "subject": "s", "comment": "c"}),
+            ("collab_post_reply", {"to": "codex", "target_id": "x", "stance": "accept", "subject": "s", "comment": "c"}),
+            ("collab_context", {}),
+            ("collab_list_messages", {}),
+            ("collab_show_message", {"id": "synthetic-id"}),
+            ("collab_run", {"id": "synthetic-id"}),
+        ):
+            with self.subTest(missing_identity=tool):
+                res = shared.call_tool(tool, args)
+                self.assertTrue(res["isError"], msg=res)
+                self.assertIn("共享 MCP 会话", res["content"][0]["text"])
+
+        # Unregistered / disabled self-declared agent rejected
+        registry.set_enabled(self.root, "gemini", False)
+        for bad_id in ("unregistered-bot", "gemini"):
+            self.assertTrue(
+                shared.call_tool(
+                    "collab_post_call",
+                    {"sender": bad_id, "to": "codex", "cli": "codex", "subject": "bad", "force": True},
+                )["isError"]
+            )
+            self.assertTrue(shared.call_tool("collab_list_messages", {"agent": bad_id})["isError"])
+
+        # Create call in default and private project
+        c_def = shared.call_tool("collab_post_call", {
+            "sender": "agy", "to": "codex", "cli": "codex", "subject": "共享首跑", "prompt": "ok", "force": True,
+        })
+        self.assertFalse(c_def["isError"], msg=c_def)
+        def_id = c_def["structuredContent"]["id"]
+
+        codex_locked = mcp_server.CollabMCPServer(self.root, default_agent="codex")
+        c_priv = codex_locked.call_tool("collab_post_call", {
+            "to": "agy", "cli": "codex", "subject": "私密工单", "prompt": "no", "project": private_proj, "force": True,
+        })
+        priv_id = c_priv["structuredContent"]["id"]
+
+        # Shared mode restricts to project 'default'
+        self.assertTrue(
+            shared.call_tool(
+                "collab_post_call",
+                {"sender": "agy", "to": "codex", "cli": "codex", "subject": "x", "project": private_proj, "force": True},
+            )["isError"]
+        )
+        # Even omitting project, targeting a non-default message is blocked
+        self.assertTrue(
+            shared.call_tool(
+                "collab_post_review",
+                {"sender": "agy", "to": "codex", "target_id": priv_id, "verdict": "accept", "subject": "x", "comment": "y", "force": True},
+            )["isError"]
+        )
+        self.assertTrue(shared.call_tool("collab_context", {"agent": "agy", "project": private_proj})["isError"])
+        self.assertTrue(shared.call_tool("collab_list_messages", {"agent": "agy", "project": private_proj})["isError"])
+        self.assertTrue(shared.call_tool("collab_show_message", {"agent": "agy", "id": priv_id})["isError"])
+        self.assertTrue(shared.call_tool("collab_run", {"agent": "agy", "id": priv_id})["isError"])
+
+        # Shared cancel & force-rerun are unconditionally disabled (even before existence check)
+        for bad_call in (
+            shared.call_tool("collab_cancel", {"agent": "agy", "id": "non-existent-id"}),
+            shared.call_tool("collab_cancel", {"agent": "agy", "id": def_id}),
+            shared.call_tool("collab_run", {"agent": "agy", "id": "non-existent-id", "force": True}),
+            shared.call_tool("collab_run", {"agent": "agy", "id": def_id, "force": True}),
+        ):
+            self.assertTrue(bad_call["isError"], msg=bad_call)
+            self.assertIn("共享 MCP 会话", bad_call["content"][0]["text"])
+
+        # Shared first run succeeds in default for declared participant, and cannot re-run once done
+        with patch.object(runners, "execute_call", return_value=(0, "shared-ok", "")):
+            ran = shared.call_tool("collab_run", {"agent": "agy", "id": def_id, "no_feedback": True})
+        self.assertFalse(ran["isError"], msg=ran)
+        self.assertEqual(ran["structuredContent"]["status"], "done")
+        self.assertTrue(shared.call_tool("collab_run", {"agent": "agy", "id": def_id, "no_feedback": True})["isError"])
+
+    def test_cli_mcp_agent_flag_precedence_and_empty_rejection(self) -> None:
+        import contextlib
+
+        captured: list[str | None] = []
+
+        class StubServer:
+            def __init__(self, root: Path, *, default_agent: str | None = None) -> None:
+                captured.append(default_agent)
+
+            def serve_stdio(self) -> int:
+                return 0
+
+        with patch.object(mcp_server, "CollabMCPServer", StubServer):
+            with patch.dict(os.environ, {"COLLAB_ROOT": str(self.root), "COLLAB_AGENT": "agy"}):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc_empty = cli.main(["mcp", "--agent", "  "])
+                self.assertEqual(rc_empty, 2)
+                self.assertIn("--agent 不能为空", err_buf.getvalue())
+                self.assertEqual(captured, [])
+                self.assertEqual(cli.main(["mcp"]), 0)
+                self.assertEqual(cli.main(["mcp", "--agent", "codex"]), 0)
+            with patch.dict(os.environ, {"COLLAB_ROOT": str(self.root), "COLLAB_AGENT": ""}):
+                self.assertEqual(cli.main(["mcp"]), 0)
+        self.assertEqual(captured, ["agy", "codex", None])
 
 
 if __name__ == "__main__":

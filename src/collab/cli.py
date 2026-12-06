@@ -375,7 +375,14 @@ def cmd_guide(args: argparse.Namespace) -> int:
 def cmd_mcp(args: argparse.Namespace) -> int:
     """启动纯标准库本地 stdio MCP 服务。"""
     root = Path(args.root).expanduser().resolve() if args.root else _root()
-    default_agent = (args.agent or os.environ.get("COLLAB_AGENT") or "").strip() or None
+    if args.agent is not None:
+        cleaned = args.agent.strip()
+        if not cleaned:
+            raise ValueError("--agent 不能为空")
+        default_agent: str | None = cleaned
+    else:
+        env_agent = (os.environ.get("COLLAB_AGENT") or "").strip()
+        default_agent = env_agent or None
     server = mcp_server.CollabMCPServer(root, default_agent=default_agent)
     return server.serve_stdio()
 
@@ -606,7 +613,10 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
 
     mcp_parser = sub.add_parser("mcp", help="启动纯标准库本地 stdio MCP 服务")
     mcp_parser.add_argument("--root", type=Path, help="协作目录路径（默认 COLLAB_ROOT 或工作区根目录）")
-    mcp_parser.add_argument("--agent", help="当前客户端默认身份（如 agy / codex / cursor-cli；也可用 COLLAB_AGENT）")
+    mcp_parser.add_argument(
+        "--agent",
+        help="锁定当前 MCP 会话的 Agent 身份（如 codex / cursor-cli；也可用 COLLAB_AGENT；省略时进入受限共享模式）",
+    )
 
     setup_parser = sub.add_parser("setup", help="预览或安装各 Agent 客户端的全局 Skill 与本地 stdio MCP 接入")
     setup_parser.add_argument(
@@ -616,7 +626,10 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
         choices=setup_client.SUPPORTED_CLIENT_CHOICES,
         help="目标客户端（可重复，或传 auto 自动检测 / custom 自定义路径 / all 预设主流）",
     )
-    setup_parser.add_argument("--agent", help="绑定默认 Agent 身份（单客户端时可选覆盖默认映射）")
+    setup_parser.add_argument(
+        "--agent",
+        help="显式锁定 MCP Agent 身份（单客户端时生效；共享配置 antigravity/generic/custom 默认不绑定）",
+    )
     setup_parser.add_argument("--mode", choices=setup_client.MODES, default="both", help="配置内容：both、skill 或 mcp")
     setup_parser.add_argument("--server-name", default="collab", help="MCP 服务名（默认 collab）")
     setup_parser.add_argument("--root", type=Path, help="协作目录路径（默认 COLLAB_ROOT 或工作区根目录）")
