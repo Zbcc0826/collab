@@ -223,6 +223,8 @@ body:not(.collapsed) #hud.narrow-bar #project{
 .cbtn.danger{border-color:rgba(248,113,113,.35);color:#fca5a5}
 .cbtn.danger:hover{background:rgba(248,113,113,.16);border-color:rgba(248,113,113,.65);color:#fee2e2}
 .cbtn.confirm{background:rgba(239,68,68,.28);border-color:#f87171;color:#fff;font-weight:600}
+.cancel-error{color:#fca5a5;font-size:11px;overflow-wrap:anywhere;user-select:text}
+.cancel-error:empty{display:none}
 /* Row 4: Footer (status summary + suggested poll interval on single line) */
 #footer{
   height:26px;flex-shrink:0;padding:0 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;
@@ -370,6 +372,8 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   const storeDel = k => { try { localStorage.removeItem(k); } catch {} };
 
   const state = { filters: { to: '', kind: '', status: '' }, channels: [], recipients: new Set(), confirmMap: new Map(), qHover: null, qTimer: null, project: storeGet('collab-project') || 'default', viewer: storeGet('collab-viewer') || '', projects: [], agents: [], projSig: '', msgSeq: 0, pulseSeq: 0, refreshing: false, refreshQueued: false, pollTimer: null };
+  const cancelRequests = new Set();
+  const cancelErrors = new Map();
   const PALETTE = { agy: '#6366f1', codex: '#10b981', api: '#f59e0b', user: '#38bdf8' };
   const colorOf = name => PALETTE[String(name || '').toLowerCase()] || `hsl(${[...String(name || 'x')].reduce((a, c) => a + c.charCodeAt(0) * 37, 0) % 360} 55% 48%)`;
   const arcColor = p => p == null ? 'rgba(255,255,255,.22)' : p <= 15 ? '#f87171' : p <= 35 ? '#fbbf24' : '#34d399';
@@ -797,27 +801,55 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
         bOut.addEventListener('click', () => openPreview(m.id, 'output', '产出'));
         acts.append(bTask, bOut);
       }
-      if (kind === 'call' && (st === 'pending' || st === 'running')) {
-        const exp = state.confirmMap.get(m.id) || 0;
-        const armed = exp > now;
-        const bCan = el('button', `cbtn ${armed ? 'confirm' : 'danger'}`, armed ? '确认中止？' : '中止');
+      if (kind === 'call' && ['pending', 'running', 'cancelling'].includes(st)) {
+        const retry = st === 'cancelling';
+        const label = retry ? '重新探测' : '中止';
+        const busyLabel = retry ? '探测中…' : '中止中…';
+        const armed = !retry && (state.confirmMap.get(m.id) || 0) > now;
+        const busy = cancelRequests.has(m.id);
+        const bCan = el('button', `cbtn ${armed ? 'confirm' : 'danger'}`,
+          busy ? busyLabel : armed ? '确认中止？' : label);
+        const error = el('div', 'cancel-error', cancelErrors.get(m.id) || '');
+        error.setAttribute('role', 'alert');
         bCan.type = 'button';
+        bCan.disabled = busy;
         bCan.addEventListener('click', async () => {
-          const t = state.confirmMap.get(m.id) || 0;
-          if (t > Date.now()) {
-            state.confirmMap.delete(m.id);
-            bCan.disabled = true; bCan.textContent = '中止中…';
-            try { await fetch('/api/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: m.id }) }); } catch {}
-            fetchMessages();
-          } else {
+          if (cancelRequests.has(m.id)) return;
+          if (!retry && (state.confirmMap.get(m.id) || 0) <= Date.now()) {
             state.confirmMap.set(m.id, Date.now() + 3000);
             bCan.className = 'cbtn confirm'; bCan.textContent = '确认中止？';
-            setTimeout(() => { if ((state.confirmMap.get(m.id) || 0) <= Date.now()) { state.confirmMap.delete(m.id); bCan.className = 'cbtn danger'; bCan.textContent = '中止'; } }, 3050);
+            setTimeout(() => {
+              if (cancelRequests.has(m.id) || (state.confirmMap.get(m.id) || 0) > Date.now()) return;
+              state.confirmMap.delete(m.id);
+              bCan.className = 'cbtn danger'; bCan.textContent = label;
+            }, 3050);
+            return;
           }
+          state.confirmMap.delete(m.id);
+          cancelRequests.add(m.id);
+          cancelErrors.delete(m.id);
+          error.textContent = '';
+          bCan.disabled = true; bCan.className = 'cbtn danger'; bCan.textContent = busyLabel;
+          try {
+            const response = await fetch('/api/cancel', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: m.id })
+            });
+            const data = await response.json();
+            if (!response.ok || !data.ok) cancelErrors.set(m.id, data.error || '中止请求失败');
+          } catch {
+            cancelErrors.set(m.id, '中止请求失败');
+          }
+          cancelRequests.delete(m.id);
+          bCan.disabled = false; bCan.textContent = label;
+          error.textContent = cancelErrors.get(m.id) || '';
+          fetchMessages();
         });
         acts.append(bCan);
+        mc.append(acts, error);
+      } else {
+        cancelErrors.delete(m.id);
+        if (acts.childElementCount) mc.append(acts);
       }
-      if (acts.childElementCount) mc.append(acts);
       card.append(mc);
       feed.append(card);
     }

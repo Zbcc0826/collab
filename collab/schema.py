@@ -22,7 +22,10 @@ REPORT_STATUSES = ("done", "error", "cancelled")
 REPORT_SUMMARY_MAX = 400
 STATUS_FILTERS = ("pending", "running", "done", "error", "cancelling", "cancelled")
 CANCEL_REASON_MAX = 500
-RUN_FIELDS = {"runner_pid", "run_token", "relay_job_id", "relay_dir", "cancel_reason", "cancel_requested_at"}
+RUN_FIELDS = {
+    "runner_stage", "runner_pid", "run_token", "relay_job_id", "relay_dir",
+    "cancel_reason", "cancel_requested_at",
+}
 VERDICTS = ("accept", "revise", "reject")
 STANCES = ("accept", "clarify", "disagree")
 SANDBOXES = ("read-only", "workspace-write")

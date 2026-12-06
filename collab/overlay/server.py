@@ -183,6 +183,20 @@ def make_handler_class(
                 raise ValueError("请求必须是 JSON 对象")
             return body
 
+        def _cancel_call(self, body: dict[str, Any]) -> None:
+            try:
+                msg = runners.cancel_call(root, body.get("id"), body.get("reason", ""))
+            except runners.RunConflict as exc:
+                self._send_json(409, {"ok": False, "error": str(exc)})
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "请求处理失败"})
+            except RuntimeError:
+                self._send_json(409, {"ok": False, "error": "请求处理失败"})
+            except Exception:
+                self._send_json(500, {"ok": False, "error": "请求处理失败"})
+            else:
+                self._send_json(200, {"ok": True, "id": msg["id"], "status": msg["status"]})
+
         def do_POST(self) -> None:
             path = urlparse(self.path or "/").path
             if path not in ("/api/cancel", "/api/projects", "/api/projects/update"):
@@ -191,8 +205,7 @@ def make_handler_class(
             try:
                 body = self._read_json_body()
                 if path == "/api/cancel":
-                    msg = runners.cancel_call(root, body.get("id"), body.get("reason", ""))
-                    self._send_json(200, {"ok": True, "id": msg["id"], "status": msg["status"]})
+                    self._cancel_call(body)
                     return
                 if path == "/api/projects/update":
                     kwargs: dict[str, Any] = {}

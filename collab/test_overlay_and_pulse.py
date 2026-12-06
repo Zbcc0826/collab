@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import http.client
 import io
 import json
@@ -139,6 +140,7 @@ class OverlayDataTests(OverlayAndPulseCase):
         m3["status"] = "error"
         m3["exit_code"] = 99
         m3["stderr_tail"] = "old error"
+        m3.update(runner_stage="spawned", runner_pid=12345, run_token="old")
         schema.write_message(p3, m3)
 
         done = runners.run_saved(self.root, c3["id"], force=True, api_complete=lambda _m, _p, _t: "ok")
@@ -146,6 +148,9 @@ class OverlayDataTests(OverlayAndPulseCase):
         self.assertEqual(done["exit_code"], 0)
         self.assertTrue(done.get("started_at"))
         self.assertEqual(done.get("stderr_tail"), "")
+        self.assertNotEqual(done["run_token"], "old")
+        self.assertNotIn("runner_stage", done)
+        self.assertNotIn("runner_pid", done)
 
     def test_safe_preview_blocks_escape_symlink_and_binary(self) -> None:
         c = self._post_call()
@@ -305,29 +310,29 @@ class PulseTests(OverlayAndPulseCase):
 
 
 class OverlayHttpTests(OverlayAndPulseCase):
+    def _post_cancel(self, body, headers=None):
+        if headers is None:
+            headers = ["Host: 127.0.0.1:18790", "Origin: http://127.0.0.1:18790"]
+        data = json.dumps(body).encode()
+        lines = ["POST /api/cancel HTTP/1.1", *headers, "Content-Type: application/json",
+                 f"Content-Length: {len(data)}", "", ""]
+        client, peer = socket.socketpair()
+        with client, peer:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+            client.settimeout(5)
+            client.sendall("\r\n".join(lines).encode() + data)
+            client.shutdown(socket.SHUT_WR)
+            handler = overlay_server.make_handler_class(self.root, quiet=True)
+            handler(peer, ("127.0.0.1", 1), SimpleNamespace(server_address=("127.0.0.1", 18790)))
+            response = http.client.HTTPResponse(client)
+            response.begin()
+            return response.status, json.loads(response.read())
+
     def test_cancel_http_headers_limits_and_states(self):
         call = self._post_call()
         authority = "127.0.0.1:18790"
         host = f"Host: {authority}"
         origin = f"Origin: http://{authority}"
-
-        def post(headers, body):
-            data = json.dumps(body).encode()
-            lines = ["POST /api/cancel HTTP/1.1", *headers, "Content-Type: application/json",
-                     f"Content-Length: {len(data)}", "", ""]
-            with contextlib.ExitStack() as stack:
-                client, peer = socket.socketpair()
-                stack.enter_context(client)
-                stack.enter_context(peer)
-                client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
-                client.settimeout(5)
-                client.sendall("\r\n".join(lines).encode() + data)
-                client.shutdown(socket.SHUT_WR)
-                handler = overlay_server.make_handler_class(self.root, quiet=True)
-                handler(peer, ("127.0.0.1", 1), SimpleNamespace(server_address=("127.0.0.1", 18790)))
-                response = http.client.HTTPResponse(client)
-                response.begin()
-                return response.status, json.loads(response.read())
 
         body = {"id": call["id"]}
         for headers in ([host], [origin], [], [host, host, origin], [host, origin, origin],
@@ -335,16 +340,51 @@ class OverlayHttpTests(OverlayAndPulseCase):
                         [host, "Origin: http://localhost:18790"], [host, "Origin: http://127.0.0.1:18791"],
                         ["Host: localhost:18790", origin]):
             with self.subTest(headers=headers):
-                self.assertEqual(post(headers, body)[0], 403)
+                self.assertEqual(self._post_cancel(body, headers)[0], 403)
         for invalid, expected in (({"id": "x"*81}, 400), ({**body, "reason": "a"*501}, 400),
                                   ({**body, "reason": "x"*8200}, 413)):
-            self.assertEqual(post([host, origin], invalid)[0], expected)
+            self.assertEqual(self._post_cancel(invalid)[0], expected)
         review = schema.post_message(self.root, {"v": 1, "kind": "review", "from": "codex", "to": "gemini",
             "subject": "评价", "review": {"target_id": call["id"], "verdict": "accept", "comment": "好"}})
-        self.assertEqual(post([host, origin], {"id": review["id"]})[0], 400)
-        result = post([host, origin], body)
+        self.assertEqual(self._post_cancel({"id": review["id"]})[0], 400)
+        result = self._post_cancel(body)
         self.assertEqual(result, (200, {"ok": True, "id": call["id"], "status": "cancelled"}))
         self.assertEqual(overlay_data.build_messages_payload(self.root, status="cancelled")["messages"][0]["state_label"], "已中止")
+
+    def test_cancel_http_reports_conflict_and_reprobes_cancelling_call(self):
+        call = self._post_call()
+        path = schema.message_path(self.root, call)
+        call.update(status="running", run_token="a" * 32, runner_stage="spawned", runner_pid=12345)
+        schema.write_message(path, call)
+        body = {"id": call["id"]}
+
+        with path.with_suffix(".owner.lock").open("w", encoding="ascii") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            owner.write(call["run_token"])
+            owner.flush()
+            self.assertEqual(self._post_cancel({**body, "reason": "首次请求"}),
+                             (200, {"ok": True, **body, "status": "cancelling"}))
+
+        prior = schema.load_message(path)
+        with patch.object(runners.os, "killpg", side_effect=PermissionError("/private/owner-token")) as probe:
+            self.assertEqual(self._post_cancel(body), (409, {
+                "ok": False, "error": "无法确认停止：无权探测目标进程组，请人工核查",
+            }))
+            probe.assert_called_once_with(12345, 0)
+        self.assertEqual(schema.load_message(path), prior)
+        with patch.object(runners.os, "killpg", side_effect=ProcessLookupError) as probe:
+            self.assertEqual(self._post_cancel(body), (200, {"ok": True, **body, "status": "cancelled"}))
+            probe.assert_called_once_with(12345, 0)
+        cancelled = schema.load_message(path)
+        self.assertEqual(cancelled["cancel_reason"], "首次请求")
+        self.assertEqual(cancelled["cancel_requested_at"], prior["cancel_requested_at"])
+
+    def test_cancel_http_masks_unexpected_failure_details(self):
+        for failure, code in ((RuntimeError, 409), (ValueError, 400), (PermissionError, 500)):
+            with self.subTest(failure=failure):
+                with patch.object(runners, "cancel_call", side_effect=failure("token=/private/secret")):
+                    self.assertEqual(self._post_cancel({"id": "call-id"}),
+                                     (code, {"ok": False, "error": "请求处理失败"}))
 
     def test_http_endpoints_host_origin_and_400_404(self) -> None:
         self._post_call(subject="HTTP冒烟")

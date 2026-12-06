@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -74,6 +75,15 @@ class CollabCase(unittest.TestCase):
 
 
 class CancelTests(CollabCase):
+    def orphaned_call(self, **fields):
+        msg = self.post_call()
+        path = schema.message_path(self.root, msg)
+        msg.update(status="running", run_token="a" * 32)
+        path.with_suffix(".owner.lock").write_text(msg["run_token"], encoding="ascii")
+        msg.update(fields)
+        schema.write_message(path, msg)
+        return path, msg
+
     def test_pending_legacy_idempotence_and_force(self):
         for state in (None, "", "open", "pending"):
             msg = self.post_call()
@@ -92,9 +102,10 @@ class CancelTests(CollabCase):
         self.assertFalse(self.output.exists())
 
     def test_external_handles_and_unknown_owner(self):
-        for key in ("runner_pid", "run_token", "relay_job_id"):
-            with self.assertRaises(ValueError):
-                self.post_call(**{key: "forged"})
+        for key in sorted(schema.RUN_FIELDS):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ValueError, "外部投递不能指定"):
+                    self.post_call(**{key: "forged"})
         msg = self.post_call()
         path = schema.message_path(self.root, msg)
         for metadata in ({}, {"runner_pid": os.getpid(), "run_token": "stale"},
@@ -104,6 +115,198 @@ class CancelTests(CollabCase):
             with self.assertRaisesRegex((ValueError, RuntimeError), "无法确认停止"):
                 runners.cancel_call(self.root, msg["id"])
             self.assertEqual(schema.load_message(path), record)
+
+    def test_orphan_before_spawn_can_cancel_without_pid(self):
+        msg = self.post_call()
+        path = schema.message_path(self.root, msg)
+        write = schema.write_message
+
+        def interrupt_before_spawn(path, record):
+            if record.get("runner_stage") == "spawning":
+                raise KeyboardInterrupt
+            write(path, record)
+
+        with patch.object(schema, "write_message", side_effect=interrupt_before_spawn):
+            with patch.object(runners.subprocess, "Popen") as popen:
+                with self.assertRaises(KeyboardInterrupt):
+                    runners.run_saved(self.root, msg["id"], force=True)
+                popen.assert_not_called()
+
+        record = schema.load_message(path)
+        self.assertEqual(record["runner_stage"], "pre_spawn")
+        self.assertNotIn("runner_pid", record)
+        with patch.object(runners.os, "killpg") as probe:
+            cancelled = runners.cancel_call(self.root, msg["id"], "尚未启动")
+            probe.assert_not_called()
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(cancelled["cancel_reason"], "尚未启动")
+        self.assertTrue(cancelled["finished_at"])
+        self.assertTrue(cancelled["cancel_requested_at"])
+        self.assertEqual(schema.load_message(path), cancelled)
+
+    def test_orphan_during_spawn_without_pid_conflicts(self):
+        msg = self.post_call()
+        path = schema.message_path(self.root, msg)
+        with patch.object(runners.subprocess, "Popen", side_effect=KeyboardInterrupt) as popen:
+            with self.assertRaises(KeyboardInterrupt):
+                runners.run_saved(self.root, msg["id"], force=True)
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+        record = schema.load_message(path)
+        self.assertEqual(record["runner_stage"], "spawning")
+        self.assertNotIn("runner_pid", record)
+        with patch.object(runners.os, "killpg") as probe:
+            with self.assertRaisesRegex(RuntimeError, "子进程可能已启动"):
+                runners.cancel_call(self.root, msg["id"])
+            probe.assert_not_called()
+        self.assertEqual(schema.load_message(path), record)
+
+    def test_orphan_with_exited_process_group_can_cancel(self):
+        for state in ("running", "cancelling"):
+            with self.subTest(state=state):
+                request = ({"cancel_requested_at": schema.now_iso(), "cancel_reason": "首次"}
+                           if state == "cancelling" else {})
+                path, msg = self.orphaned_call(status=state, runner_stage="spawned",
+                                               runner_pid=12345, **request)
+                with patch.object(runners.os, "killpg", side_effect=ProcessLookupError) as probe:
+                    cancelled = runners.cancel_call(self.root, msg["id"], "本次")
+                    probe.assert_called_once_with(12345, 0)
+                self.assertEqual(cancelled["status"], "cancelled")
+                self.assertTrue(cancelled["finished_at"])
+                self.assertTrue(cancelled["cancel_requested_at"])
+                self.assertEqual(cancelled["cancel_reason"], request.get("cancel_reason", "本次"))
+                if request:
+                    self.assertEqual(cancelled["cancel_requested_at"], request["cancel_requested_at"])
+                self.assertEqual(schema.load_message(path), cancelled)
+
+    def test_orphan_process_group_alive_or_probe_denied_conflicts(self):
+        for error, expected in ((None, "仍存活"), (PermissionError, "无权探测")):
+            with self.subTest(error=error):
+                path, msg = self.orphaned_call(runner_stage="spawned", runner_pid=12345)
+                with patch.object(runners.os, "killpg", side_effect=error) as probe:
+                    with self.assertRaisesRegex(RuntimeError, expected):
+                        runners.cancel_call(self.root, msg["id"])
+                    probe.assert_called_once_with(12345, 0)
+                self.assertEqual(schema.load_message(path), msg)
+
+    def test_orphan_group_with_live_member_after_leader_exits_conflicts(self):
+        script = ("import subprocess, sys\n"
+                  "subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'])\n")
+        with subprocess.Popen([sys.executable, "-c", script], start_new_session=True,
+                              stdin=subprocess.PIPE) as leader:
+            self.assertEqual(leader.wait(timeout=5), 0)
+            path, msg = self.orphaned_call(runner_stage="spawned", runner_pid=leader.pid)
+            with self.assertRaisesRegex(RuntimeError, "仍存活"):
+                runners.cancel_call(self.root, msg["id"])
+            self.assertEqual(schema.load_message(path), msg)
+
+    def test_old_or_untrusted_handles_are_not_probed(self):
+        cases = (
+            {"runner_pid": 12345},
+            {"runner_stage": "unknown", "runner_pid": 12345},
+            {"runner_stage": "spawned", "runner_pid": 0},
+            {"runner_stage": "spawned", "runner_pid": -1},
+            {"runner_stage": "spawned", "runner_pid": True},
+            {"runner_stage": "spawned", "runner_pid": "12345"},
+            {"runner_stage": "spawned", "runner_pid": 2**31},
+            {"runner_stage": "pre_spawn", "runner_pid": 12345},
+            {"runner_stage": "pre_spawn", "relay_dir": str(self.root / "queue")},
+        )
+        for metadata in cases:
+            with self.subTest(metadata=metadata):
+                path, msg = self.orphaned_call(**metadata)
+                with patch.object(runners.os, "killpg") as probe:
+                    with self.assertRaisesRegex(RuntimeError, "缺少可核实"):
+                        runners.cancel_call(self.root, msg["id"])
+                    probe.assert_not_called()
+                self.assertEqual(schema.load_message(path), msg)
+
+        path, msg = self.orphaned_call(runner_stage="pre_spawn")
+        msg["call"]["cli"] = "api"
+        schema.write_message(path, msg)
+        with patch.object(runners.os, "killpg") as probe:
+            with self.assertRaisesRegex(RuntimeError, "缺少可核实"):
+                runners.cancel_call(self.root, msg["id"])
+            probe.assert_not_called()
+        self.assertEqual(schema.load_message(path), msg)
+
+    def test_stop_group_failure_requires_exit_evidence_before_cancelling(self):
+        for probe_effect, expected_status in (
+            (None, "cancelling"),
+            (PermissionError, "cancelling"),
+            (ProcessLookupError, "cancelled"),
+        ):
+            with self.subTest(probe_effect=probe_effect):
+                msg = self.post_call()
+                root = self.root
+                call_id = msg["id"]
+
+                class FakePopen:
+                    def __init__(self, argv, **_kwargs):
+                        self.pid = 12345
+                        self.returncode = None
+                        self._argv = argv
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, exc_type, exc, tb):
+                        return False
+
+                    def communicate(self, timeout=None):
+                        runners.cancel_call(root, call_id, "取消")
+                        raise subprocess.TimeoutExpired(self._argv, timeout or 0.1)
+
+                with patch.object(runners.subprocess, "Popen", FakePopen), \
+                     patch.object(runners, "_stop_group", side_effect=PermissionError("denied")), \
+                     patch.object(runners.os, "killpg", side_effect=probe_effect) as probe:
+                    with self.assertRaises(PermissionError):
+                        runners.run_saved(self.root, call_id)
+                probe.assert_called_once_with(12345, 0)
+                record = schema.find_message(self.root, call_id)[1]
+                self.assertEqual(record["status"], expected_status)
+                if expected_status == "cancelling":
+                    self.assertNotIn("finished_at", record)
+                else:
+                    self.assertTrue(record.get("finished_at"))
+                reports = [
+                    m for m in schema.list_messages(self.root)
+                    if m.get("kind") == "report" and m.get("report", {}).get("target_id") == call_id
+                ]
+                if expected_status == "cancelling":
+                    self.assertEqual(reports, [])
+                else:
+                    self.assertEqual(len(reports), 1)
+                self.assertFalse(self.output.exists())
+
+    def test_spawn_exception_while_cancelling_keeps_cancelling(self):
+        msg = self.post_call()
+
+        def fail_spawn(*_args, **_kwargs):
+            runners.cancel_call(self.root, msg["id"], "取消")
+            raise OSError("spawn interrupted")
+
+        with patch.object(runners.subprocess, "Popen", side_effect=fail_spawn), \
+             patch.object(runners.os, "killpg") as probe:
+            with self.assertRaisesRegex(OSError, "spawn interrupted"):
+                runners.run_saved(self.root, msg["id"])
+        probe.assert_not_called()
+        record = schema.find_message(self.root, msg["id"])[1]
+        self.assertEqual(record["status"], "cancelling")
+        self.assertEqual(record["runner_stage"], "spawning")
+        self.assertNotIn("finished_at", record)
+
+    def test_owner_token_mismatch_conflicts_with_lock_held_or_free(self):
+        path, msg = self.orphaned_call(runner_stage="spawned", runner_pid=12345, run_token="b" * 32)
+        with path.with_suffix(".owner.lock").open("r") as owner, patch.object(runners.os, "killpg") as probe:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(RuntimeError, "无法核实运行宿主归属"):
+                runners.cancel_call(self.root, msg["id"])
+            fcntl.flock(owner, fcntl.LOCK_UN)
+            with self.assertRaisesRegex(RuntimeError, "无法核实运行宿主归属"):
+                runners.cancel_call(self.root, msg["id"])
+            probe.assert_not_called()
+        self.assertEqual(schema.load_message(path), msg)
 
     def test_cancel_between_spawn_and_pid_registration(self):
         msg = self.post_call()
@@ -130,7 +333,9 @@ class CancelTests(CollabCase):
                 while not ready.exists() and time.monotonic() < deadline:
                     time.sleep(.01)
                 self.assertTrue(ready.exists())
-                self.assertNotIn("runner_pid", schema.find_message(self.root, msg["id"])[1])
+                record = schema.find_message(self.root, msg["id"])[1]
+                self.assertEqual(record["runner_stage"], "spawning")
+                self.assertNotIn("runner_pid", record)
                 # A separate CLI process must see the live claim before PID registration.
                 with popen([str(Path(__file__).resolve().parents[1] / "bin/collab"), "cancel", msg["id"], "--reason", "中止"],
                            stdout=subprocess.PIPE, text=True) as cli_proc:
@@ -139,7 +344,10 @@ class CancelTests(CollabCase):
                 self.assertIn("cancelling", stdout)
             finally:
                 release.set()
-            self.assertEqual(result.result(timeout=6)["status"], "cancelled")
+            done = result.result(timeout=6)
+            self.assertEqual(done["status"], "cancelled")
+            self.assertEqual(done["runner_stage"], "spawned")
+            self.assertEqual(done["runner_pid"], children[0].pid)
         self.assertEqual(children[0].returncode, -9)
         self.assertFalse(self.output.exists())
 

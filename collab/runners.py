@@ -15,6 +15,7 @@ import urllib.error
 import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
@@ -41,6 +42,16 @@ _MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 Clock = Callable[[], float]
 Sleeper = Callable[[float], None]
+
+
+class RunConflict(RuntimeError):
+    """运行状态冲突，消息可直接返回给调用者。"""
+
+
+class _OwnerStatus(Enum):
+    ACTIVE = "active"
+    EXITED = "exited"
+    UNKNOWN = "unknown"
 
 
 def _find_standard_bin(name: str, fallback: str) -> str:
@@ -159,7 +170,7 @@ def _locked_message(path: Path, token: str | None = None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         msg = schema.load_message(path)
         if token is not None and msg.get("run_token") != token:
-            raise RuntimeError("调用已由另一轮执行接管")
+            raise RunConflict("调用已由另一轮执行接管")
         yield msg
 
 
@@ -178,7 +189,7 @@ class _Run:
 
 def _job_id(value: str) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
-        raise ValueError("无法确认停止：relay_job_id 不是有效 UUID")
+        raise RunConflict("无法确认停止：relay 作业句柄无效")
     return value
 
 
@@ -186,14 +197,44 @@ def _cancelled(msg):
     msg.update(status="cancelled", finished_at=schema.now_iso())
 
 
-def _owner_active(path, token):
-    with path.with_suffix(".owner.lock").open("a+") as owner:
+def _owner_status(path: Path, token: str | None) -> _OwnerStatus:
+    # 调用方持有状态锁，run_saved 无法在检查期间发布新的 owner。
+    with path.with_suffix(".owner.lock").open("a+b") as owner:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            owner.seek(0)
-            return bool(token) and owner.read() == token
-        return False
+            status = _OwnerStatus.ACTIVE
+        else:
+            status = _OwnerStatus.EXITED
+        owner.seek(0)
+        if not isinstance(token, str) or not token or not token.isascii():
+            return _OwnerStatus.UNKNOWN
+        if owner.read(len(token) + 1) != token.encode("ascii"):
+            return _OwnerStatus.UNKNOWN
+        return status
+
+
+def _confirm_local_exit(msg: dict[str, Any]) -> None:
+    call = msg.get("call")
+    if not isinstance(call, dict) or call.get("cli") in (None, "", "api") or "relay_dir" in msg:
+        raise RunConflict("无法确认停止：缺少可核实的本地运行句柄，请人工核查")
+    stage = msg.get("runner_stage")
+    if stage == "pre_spawn" and "runner_pid" not in msg:
+        return
+    if stage == "spawning":
+        raise RunConflict("无法确认停止：子进程可能已启动，缺少可核实的进程组，请人工核查")
+    pgid = msg.get("runner_pid")
+    if stage != "spawned" or type(pgid) is not int or not 0 < pgid < 2**31:
+        raise RunConflict("无法确认停止：缺少可核实的本地运行句柄，请人工核查")
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return
+    except PermissionError as exc:
+        raise RunConflict("无法确认停止：无权探测目标进程组，请人工核查") from exc
+    except OSError as exc:
+        raise RunConflict("无法确认停止：进程组探测失败，请人工核查") from exc
+    raise RunConflict("无法确认停止：目标进程组仍存活，请人工核查")
 
 
 def _relay_finished(queue, job):
@@ -217,10 +258,13 @@ def cancel_call(root: Path, message_id: str, reason: str = "") -> dict[str, Any]
         if state in (None, "", "open", "pending"):
             _cancelled(msg)
         elif state in ("running", "cancelling"):
+            owner = _owner_status(path, msg.get("run_token"))
+            if owner is _OwnerStatus.UNKNOWN:
+                raise RunConflict("无法确认停止：无法核实运行宿主归属，请人工核查")
             if "relay_job_id" in msg:
                 job = _job_id(msg["relay_job_id"])
-                if not msg.get("relay_dir") or not msg.get("run_token"):
-                    raise RuntimeError("无法确认停止：缺少 relay 归属信息")
+                if not msg.get("relay_dir"):
+                    raise RunConflict("无法确认停止：缺少 relay 归属信息，请人工核查")
                 queue = Path(msg["relay_dir"])
                 try:
                     (queue / "inbox" / f"{job}.json").unlink()
@@ -234,14 +278,20 @@ def cancel_call(root: Path, message_id: str, reason: str = "") -> dict[str, Any]
                         msg["status"] = "cancelling"
                 else:
                     _cancelled(msg)
-            elif _owner_active(path, msg.get("run_token")):
+            elif owner is _OwnerStatus.ACTIVE:
                 msg["status"] = "cancelling"
             else:
-                raise RuntimeError("无法确认停止：缺少可核实的运行句柄")
+                _confirm_local_exit(msg)
+                _cancelled(msg)
+        elif state in ("done", "error"):
+            raise RunConflict(f"当前状态 {state} 不可中止")
         else:
-            raise RuntimeError(f"当前状态 {state} 不可中止")
+            raise RunConflict("当前状态不可中止")
         if state != "cancelling":
             msg.update(cancel_requested_at=schema.now_iso(), cancel_reason=reason)
+        elif msg["status"] == "cancelled":
+            msg.setdefault("cancel_requested_at", schema.now_iso())
+            msg.setdefault("cancel_reason", reason)
         schema.write_message(path, msg)
         return msg
 
@@ -474,14 +524,23 @@ def _stop_group(proc):
 
 
 def _owned_process(argv, cwd, timeout, run):
-    if not run.active():
-        return 1, "", "已请求中止"
+    with run.locked() as msg:
+        if msg["status"] != "running":
+            return 1, "", "已请求中止"
+        msg["runner_stage"] = "pre_spawn"
+        schema.write_message(run.path, msg)
     deadline = time.monotonic() + timeout
+    with run.locked() as msg:
+        if msg["status"] != "running":
+            return 1, "", "已请求中止"
+        # Popen 可能已经创建子进程，但宿主来不及登记进程组。
+        msg["runner_stage"] = "spawning"
+        schema.write_message(run.path, msg)
     with subprocess.Popen(argv, cwd=cwd, start_new_session=True, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
             with run.locked() as msg:
-                msg["runner_pid"] = proc.pid
+                msg.update(runner_stage="spawned", runner_pid=proc.pid)
                 schema.write_message(run.path, msg)
             while run.active():
                 remaining = deadline - time.monotonic()
@@ -959,7 +1018,15 @@ def run_saved(
                 if msg["status"] == "running":
                     msg.update(status="error", finished_at=schema.now_iso())
                 elif msg["status"] == "cancelling" and "relay_job_id" not in msg:
-                    _cancelled(msg)
+                    if msg.get("runner_stage") in ("spawning", "spawned"):
+                        try:
+                            _confirm_local_exit(msg)
+                        except RunConflict:
+                            pass
+                        else:
+                            _cancelled(msg)
+                    else:
+                        _cancelled(msg)
                 schema.write_message(path, msg)
                 target_agent = msg.get("to")
                 final_status = msg.get("status")
