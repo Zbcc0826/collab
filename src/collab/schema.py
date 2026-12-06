@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -19,13 +20,27 @@ from collab import adapters, projects, registry
 RUNNABLE_CLIS = adapters.BUILTIN_CLIS
 KINDS = ("call", "review", "reply", "report")
 REPORT_STATUSES = ("done", "error", "cancelled")
+TERMINAL_STATUSES = REPORT_STATUSES
 REPORT_SUMMARY_MAX = 400
-STATUS_FILTERS = ("pending", "running", "done", "error", "cancelling", "cancelled")
+STATUS_FILTERS = ("pending", "starting", "running", "done", "error", "cancelling", "cancelled")
+DISPATCH_MODES = ("auto", "manual")
+_LEGACY_DISPATCH_MODE = {"sync": "auto", "async": "manual"}
+DELIVERY_STATES = ("none", "running_async", "awaiting_pickup", "picked_up")
+DELIVERY_STATE_LABELS = {
+    "none": "",
+    "running_async": "后台运行",
+    "awaiting_pickup": "待查收",
+    "picked_up": "已查收",
+}
+RUN_ID_RE = re.compile(r"^run_[A-Za-z0-9_-]{8,64}$")
+SNAPSHOT_ID_RE = re.compile(r"^snap_[0-9a-f]{8,64}$")
 CANCEL_REASON_MAX = 500
-RUN_FIELDS = {
+TRANSIENT_RUN_FIELDS = {
     "runner_stage", "runner_pid", "run_token", "relay_job_id", "relay_dir",
     "cancel_reason", "cancel_requested_at",
+    "starting_expires_at", "canceled_run_id",
 }
+RUN_FIELDS = TRANSIENT_RUN_FIELDS | {"active_run_id", "runs", "idempotency_keys"}
 VERDICTS = ("accept", "revise", "reject")
 STANCES = ("accept", "clarify", "disagree")
 SANDBOXES = ("read-only", "workspace-write")
@@ -240,6 +255,7 @@ def validate_call(
     overwrite = raw.get("overwrite")
     if overwrite not in (None, False, True):
         raise ValueError("overwrite 必须是布尔值")
+    dispatch_mode = normalize_dispatch_mode(raw.get("dispatch_mode"), strict=True)
     return {
         "cli": cli,
         "input_path": input_path,
@@ -250,7 +266,84 @@ def validate_call(
         "mode": mode or None,
         "model": model,
         "overwrite": bool(overwrite),
+        "dispatch_mode": dispatch_mode,
     }
+
+
+def validate_run_id(value: Any) -> str:
+    """校验运行轮次 run_id 格式。"""
+    if not isinstance(value, str) or not RUN_ID_RE.fullmatch(value):
+        raise ValueError("无效的 run_id")
+    return value
+
+
+def validate_snapshot_id(value: Any) -> str:
+    """校验交付快照 snapshot_id 格式。"""
+    if not isinstance(value, str) or not SNAPSHOT_ID_RE.fullmatch(value):
+        raise ValueError("无效的 snapshot_id")
+    return value
+
+
+def normalize_dispatch_mode(raw: Any, *, strict: bool = False) -> str:
+    """规范化 dispatch_mode，读取时兼容旧值 sync->auto、async->manual。"""
+    if raw is None or raw == "":
+        return "auto"
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            return "auto"
+        if cleaned in DISPATCH_MODES:
+            return cleaned
+        if cleaned in _LEGACY_DISPATCH_MODE:
+            return _LEGACY_DISPATCH_MODE[cleaned]
+    if strict:
+        raise ValueError("dispatch_mode 只能是 auto 或 manual（兼容旧值 sync / async）")
+    return "auto"
+
+
+def get_call_runs(message: dict[str, Any]) -> list[dict[str, Any]]:
+    """安全提取 kind=call 消息上的运行清单列表。"""
+    raw = message.get("runs")
+    if not isinstance(raw, list):
+        return []
+    return [row for row in raw if isinstance(row, dict) and isinstance(row.get("run_id"), str)]
+
+
+def get_run_record(message: dict[str, Any], run_id: str | None = None) -> dict[str, Any] | None:
+    """查找指定 run_id 或当前活动/最近一轮交付记录。"""
+    runs = get_call_runs(message)
+    if not runs:
+        return None
+    if run_id is not None:
+        for row in runs:
+            if row.get("run_id") == run_id:
+                return row
+        return None
+    active_id = message.get("active_run_id")
+    if isinstance(active_id, str):
+        for row in runs:
+            if row.get("run_id") == active_id:
+                return row
+    return runs[-1]
+
+
+def project_delivery_state(message: dict[str, Any], run: dict[str, Any] | None = None) -> str:
+    """唯一读路径交付状态投影：由 status 与 acked_at 投影，不依赖持久化多态枚举。"""
+    if message.get("kind") != "call":
+        return "none"
+    runs = get_call_runs(message)
+    target = run if run is not None else get_run_record(message)
+    if target is None or not target.get("managed"):
+        return "none"
+    run_status = target.get("status")
+    if run_status in ("starting", "running", "cancelling"):
+        return "running_async"
+    if run_status in TERMINAL_STATUSES:
+        acked = target.get("acked_at")
+        if not acked and runs and target.get("run_id") == runs[-1].get("run_id"):
+            acked = message.get("followup_acked_at")
+        return "picked_up" if acked else "awaiting_pickup"
+    return "none"
 
 
 def validate_review(raw: Any) -> dict[str, Any]:
@@ -287,7 +380,7 @@ def validate_report(raw: Any) -> dict[str, Any]:
     """校验完工回执块。"""
     if not isinstance(raw, dict):
         raise ValueError("report 必须是对象")
-    expected_keys = {"target_id", "status", "exit_code", "duration_sec", "output_path", "summary"}
+    expected_keys = {"target_id", "run_id", "status", "exit_code", "duration_sec", "output_path", "summary"}
     unknown = set(raw) - expected_keys
     if unknown:
         raise ValueError("report 含有无法识别的字段：" + "、".join(sorted(unknown)))
@@ -315,7 +408,7 @@ def validate_report(raw: Any) -> dict[str, Any]:
         summary = raw_summary.strip()
     if len(summary) > REPORT_SUMMARY_MAX:
         raise ValueError(f"report.summary 最长 {REPORT_SUMMARY_MAX} 字")
-    return {
+    result: dict[str, Any] = {
         "target_id": _check_id(raw.get("target_id")),
         "status": status,
         "exit_code": exit_code,
@@ -323,6 +416,10 @@ def validate_report(raw: Any) -> dict[str, Any]:
         "output_path": output_path,
         "summary": summary,
     }
+    raw_run_id = raw.get("run_id")
+    if raw_run_id not in (None, ""):
+        result["run_id"] = validate_run_id(raw_run_id)
+    return result
 
 
 def validate_envelope(raw: Any, agents=None) -> dict[str, Any]:
@@ -650,6 +747,18 @@ def list_messages(
         rows.append(item)
     rows.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("id") or "")))
     return rows
+
+
+def mark_summary_dirty(root: Path, project_id: str) -> None:
+    """在业务锁释放后写入可持久重试的摘要脏标记；绝不持有或反向申请业务锁。"""
+    if not isinstance(project_id, str) or not projects._ID_RE.fullmatch(project_id):
+        return
+    try:
+        target = root.resolve() / "projects" / project_id / ".summary.dirty"
+        payload = json.dumps({"dirty_at": now_iso(), "nonce": uuid.uuid4().hex[:12]}, ensure_ascii=False)
+        _write_managed_text(target, payload)
+    except OSError:
+        return
 
 
 def _write_managed_text(target: Path, text: str) -> None:

@@ -187,6 +187,9 @@ def watch_once(
                 continue
 
             call_block = msg.get("call") if isinstance(msg.get("call"), dict) else {}
+            if schema.normalize_dispatch_mode(call_block.get("dispatch_mode")) == "manual":
+                skipped.append({"id": mid, "to": recipient, "reason": "dispatch_mode_manual"})
+                continue
             if not allow_writes and not is_readonly_call(call_block, root=root):
                 skipped.append({"id": mid, "to": recipient, "reason": "write_requires_approval"})
                 continue
@@ -212,12 +215,16 @@ def watch_once(
                     mid,
                     runner=runner,
                     plan_complete=plan_complete,
+                    reject_manual=True,
                 )
+            except runners.ManualDispatchError:
+                skipped.append({"id": mid, "to": recipient, "reason": "dispatch_mode_manual"})
+                continue
+            except runners.AlreadyRunningError:
+                skipped.append({"id": mid, "to": recipient, "reason": "already_running"})
+                continue
             except RuntimeError as exc:
                 msg_text = str(exc)
-                if "正在执行" in msg_text:
-                    skipped.append({"id": mid, "to": recipient, "reason": "already_running"})
-                    continue
                 cur_errors += 1
                 dispatched.append({"id": mid, "to": recipient, "status": "error", "error": msg_text})
                 if cur_errors >= max_errors:

@@ -204,9 +204,28 @@ def cmd_check(path: Path) -> int:
     return 0
 
 
-def cmd_run(message_id: str, force: bool, *, no_feedback: bool = False) -> int:
+def cmd_run(
+    message_id: str,
+    force: bool,
+    *,
+    no_feedback: bool = False,
+    worker: bool = False,
+    run_id: str | None = None,
+) -> int:
     """执行一条 call。"""
-    message = runners.run_saved(_root(), message_id, force=force, no_feedback=no_feedback)
+    if worker:
+        if not run_id:
+            raise ValueError("--worker 必须配合 --run-id 使用")
+        message = runners.run_saved(
+            _root(),
+            message_id,
+            force=force,
+            no_feedback=no_feedback,
+            claim_run_id=run_id,
+            managed=True,
+        )
+    else:
+        message = runners.run_saved(_root(), message_id, force=force, no_feedback=no_feedback)
     print(f"{message['status']} exit={message.get('exit_code')} {message['call']['output_path']}")
     if message.get("stderr_tail") and message.get("status") != "done":
         print(message["stderr_tail"], file=sys.stderr)
@@ -559,6 +578,8 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     run.add_argument("id")
     run.add_argument("--force", action="store_true", help="已完成时重跑，并允许覆盖产出")
     run.add_argument("--no-feedback", action="store_true", help="执行结束后不自动向发起方投递 report 回执")
+    run.add_argument("--worker", action="store_true", help="[内部入口] Detached Worker 认领预占位并执行（勿手动调用）")
+    run.add_argument("--run-id", help="[内部参数] 配合 --worker 指定预占位轮次 run_id")
 
     pulse_parser = sub.add_parser("pulse", help="检测收件箱变化并计算自适应轮询间隔")
     pulse_parser.add_argument("--agent", help="仅检测指定收件人的收件箱")
@@ -731,7 +752,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{message['status']} {message['id']}")
             return 0
         if args.command == "run":
-            return cmd_run(args.id, args.force, no_feedback=args.no_feedback)
+            return cmd_run(
+                args.id,
+                args.force,
+                no_feedback=args.no_feedback,
+                worker=args.worker,
+                run_id=args.run_id,
+            )
         if args.command == "pulse":
             return cmd_pulse(args)
         if args.command == "watch":

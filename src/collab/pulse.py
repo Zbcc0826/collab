@@ -109,8 +109,8 @@ def _scan_inbox(
             except OSError as exc:
                 errors.append(f"无法读取留言 {rel}: {exc}")
                 continue
-            sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
-            msg_id = path.stem
+            data: Any = None
+            raw_id = path.stem
             kind = ""
             status: str | None = None
             subject = ""
@@ -120,7 +120,7 @@ def _scan_inbox(
             try:
                 data = json.loads(raw_bytes.decode("utf-8"))
                 if isinstance(data, dict):
-                    msg_id = str(data.get("id") or msg_id)
+                    raw_id = str(data.get("id") or raw_id)
                     kind = str(data.get("kind") or "")
                     status = data.get("status") if isinstance(data.get("status"), str) else None
                     subject = str(data.get("subject") or "")[:80]
@@ -128,14 +128,22 @@ def _scan_inbox(
                     recipient = str(data.get("to") or ag)
                     msg_project = projects.project_of(data)
             except (UnicodeDecodeError, json.JSONDecodeError):
-                pass
+                data = None
+            msg_id = raw_id
             if project is not None and msg_project != project:
                 continue
             if kind == "call":
                 if status in (None, "", "open", "pending"):
                     pending_calls += 1
-                elif status == "running":
+                elif status in ("starting", "running"):
                     running_calls += 1
+            sha = _semantic_sha16(data, raw_bytes)
+            active_run_id = (
+                data.get("active_run_id")
+                if isinstance(data, dict) and isinstance(data.get("active_run_id"), str)
+                else None
+            )
+            delivery_state = schema.project_delivery_state(data) if isinstance(data, dict) else "none"
             entries[rel] = {
                 "id": msg_id,
                 "project": msg_project,
@@ -144,11 +152,31 @@ def _scan_inbox(
                 "to": recipient,
                 "status": status,
                 "subject": subject,
+                "active_run_id": active_run_id,
+                "delivery_state": delivery_state,
                 "mtime_ns": int(st.st_mtime_ns),
                 "size": int(st.st_size),
                 "sha16": sha,
             }
     return entries, pending_calls, running_calls, errors
+
+
+def _semantic_sha16(data: Any, raw_bytes: bytes) -> str:
+    """对 call 忽略已查收、回执投递态与日志路径改动，避免确认查收后重复发完成提醒。"""
+    if isinstance(data, dict) and data.get("kind") == "call" and isinstance(data.get("runs"), list):
+        norm = json.loads(json.dumps(data, ensure_ascii=False))
+        cleaned_runs = []
+        for row in norm.get("runs") or []:
+            if not isinstance(row, dict):
+                continue
+            item = dict(row)
+            for ignored in ("acked_at", "acked_by", "report_id", "report_delivery_state", "runner_log_path"):
+                item.pop(ignored, None)
+            cleaned_runs.append(item)
+        norm["runs"] = cleaned_runs
+        encoded = json.dumps(norm, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()[:16]
+    return hashlib.sha256(raw_bytes).hexdigest()[:16]
 
 
 def _event_id(project: str, rel: str, chg_type: str, status: Any, sha16: str) -> str:
@@ -167,38 +195,89 @@ def _diff_entries(
         proj = str(cur.get("project") or projects.DEFAULT_ID)
         sha16 = str(cur.get("sha16") or "")
         if prev is None:
-            changes.append({
-                "event_id": _event_id(proj, rel, "added", cur.get("status"), sha16),
-                "type": "added",
-                "project": proj,
-                "path": rel,
-                "id": cur["id"],
-                "kind": cur["kind"],
-                "from": cur["from"],
-                "to": cur["to"],
-                "status": cur["status"],
-                "subject": cur["subject"],
-            })
+            active_run_id = cur.get("active_run_id")
+            if cur.get("delivery_state") == "awaiting_pickup" and active_run_id:
+                ev_id = _event_id(proj, cur["id"], "entered_awaiting_pickup", active_run_id, "awaiting_pickup")
+                changes.append({
+                    "event_id": ev_id,
+                    "type": "added",
+                    "project": proj,
+                    "path": rel,
+                    "id": cur["id"],
+                    "kind": cur["kind"],
+                    "from": cur["from"],
+                    "to": cur["to"],
+                    "status": cur["status"],
+                    "subject": cur["subject"],
+                    "run_id": active_run_id,
+                    "delivery_state": "awaiting_pickup",
+                    "dedupe_key": f"{cur['id']}:{active_run_id}:entered_awaiting_pickup",
+                })
+            else:
+                changes.append({
+                    "event_id": _event_id(proj, rel, "added", cur.get("status"), sha16),
+                    "type": "added",
+                    "project": proj,
+                    "path": rel,
+                    "id": cur["id"],
+                    "kind": cur["kind"],
+                    "from": cur["from"],
+                    "to": cur["to"],
+                    "status": cur["status"],
+                    "subject": cur["subject"],
+                })
             continue
         if prev.get("status") != cur.get("status"):
-            changes.append({
-                "event_id": _event_id(proj, rel, "status_changed", cur.get("status"), sha16),
-                "type": "status_changed",
-                "project": proj,
-                "path": rel,
-                "id": cur["id"],
-                "kind": cur["kind"],
-                "from": cur["from"],
-                "to": cur["to"],
-                "old_status": prev.get("status"),
-                "status": cur.get("status"),
-                "subject": cur["subject"],
-            })
+            active_run_id = cur.get("active_run_id")
+            if (
+                cur.get("delivery_state") == "awaiting_pickup"
+                and prev.get("delivery_state") != "awaiting_pickup"
+                and active_run_id
+            ):
+                ev_id = _event_id(proj, cur["id"], "entered_awaiting_pickup", active_run_id, "awaiting_pickup")
+                ev = {
+                    "event_id": ev_id,
+                    "type": "status_changed",
+                    "project": proj,
+                    "path": rel,
+                    "id": cur["id"],
+                    "kind": cur["kind"],
+                    "from": cur["from"],
+                    "to": cur["to"],
+                    "old_status": prev.get("status"),
+                    "status": cur.get("status"),
+                    "subject": cur["subject"],
+                    "run_id": active_run_id,
+                    "delivery_state": "awaiting_pickup",
+                    "dedupe_key": f"{cur['id']}:{active_run_id}:entered_awaiting_pickup",
+                }
+            else:
+                ev = {
+                    "event_id": _event_id(proj, rel, "status_changed", cur.get("status"), sha16),
+                    "type": "status_changed",
+                    "project": proj,
+                    "path": rel,
+                    "id": cur["id"],
+                    "kind": cur["kind"],
+                    "from": cur["from"],
+                    "to": cur["to"],
+                    "old_status": prev.get("status"),
+                    "status": cur.get("status"),
+                    "subject": cur["subject"],
+                }
+            changes.append(ev)
         elif (
             prev.get("sha16") != cur.get("sha16")
             or prev.get("mtime_ns") != cur.get("mtime_ns")
             or prev.get("size") != cur.get("size")
         ):
+            if (
+                prev.get("kind") == "call"
+                and cur.get("kind") == "call"
+                and prev.get("sha16") == sha16
+                and prev.get("active_run_id") == cur.get("active_run_id")
+            ):
+                continue
             changes.append({
                 "event_id": _event_id(proj, rel, "modified", cur.get("status"), sha16),
                 "type": "modified",
