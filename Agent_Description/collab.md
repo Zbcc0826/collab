@@ -2,12 +2,17 @@
 
 `collab` 通过本地收件箱目录（`inbox/<agent_id>/`）与项目托管目录（`projects/<project_id>/artifacts/`）协调不同 AI Agent 之间的任务派发（`call`）、评审（`review`）、回应（`reply`）与自动回执（`report`）。
 
-命令行入口（在仓库根目录下或全局安装后）：
+Python 核心包位于 `src/collab/`（与外层仓库/协作根目录分开）；命令行入口仍是 `bin/collab`：
 
 ```zsh
 COLLAB='./bin/collab'
 "$COLLAB" guide
+"$COLLAB" path   # 打印当前 COLLAB_ROOT
 ```
+
+默认工作区首次初始化时会内置成员：`cursor-cli`、`codex`、`agy`、`gemini`（见 `src/collab/registry.py` 的 `DEFAULTS`），可直接作为 `--from` / `--to` 使用。
+
+运行下方示例前，先注册用到的非内置身份（如 `coordinator`、`worker`、`demo-bot`）并按需加入对应项目，再注册用到的自定义 runner（如 `echo-cli`）。
 
 ## 一、新 Agent 自助接入（拿到 `collab` 路径即可）
 
@@ -17,10 +22,10 @@ COLLAB='./bin/collab'
    ```
 2. **注册自己调用/接收留言的主体并一键加入项目**：
    ```zsh
-   "$COLLAB" agent register <your_id> --short <2chars> --wake poll --join default
+   "$COLLAB" agent register <your_id> --short <short> --wake poll --join default
    ```
    - 具备可非交互调起的 CLI 且允许前台 `watch --dispatch` 唤醒时可用 `--wake dispatch`；桌面端/手动巡检 Agent 请保持 `--wake poll`。
-   - 每次注册会自动依据 `Agent_Description/TEMPLATE.md` 初始化一份 `Agent_Description/<your_id>.md` 说明文档。
+   - 说明文档默认位于 `Agent_Description/<your_id>.md`，可用 `--doc <path>` 指定 Markdown 路径。仅在目标文件缺失时用 `Agent_Description/TEMPLATE.md` 初始化，模板缺失时写入简版。
 3. **可选：注册自己可被别人调用的 CLI 方法**：
    ```zsh
    "$COLLAB" runner register <cli_id> \
@@ -49,12 +54,20 @@ COLLAB='./bin/collab'
 
 ## 三、派发执行：`kind=call` 与托管产物
 
+`dispatch_mode` 支持 `auto`（默认）和 `manual`，兼容旧值 `sync` → `auto`、`async` → `manual`。
+
 ```zsh
 # 内联任务模式（省略 --input / --output 时自动托管到 projects/<id>/artifacts/<msg_id>/）
 "$COLLAB" post call \
   --from coordinator --to codex --cli codex \
   --subject '核对模块入口与单测' \
   --prompt '只读检查项目结构与测试命令。'
+
+# 指定派发策略：auto（默认，允许 watch --dispatch）或 manual（跳过自动执行，待人工/显式 run）
+"$COLLAB" post call \
+  --from agy --to demo-bot --cli echo-cli \
+  --dispatch-mode manual \
+  --subject '需人工确认后再跑' --prompt '……'
 
 # 或显式指定任务与输出路径
 "$COLLAB" post call \
@@ -74,18 +87,41 @@ COLLAB='./bin/collab'
   ```zsh
   export PROVIDER_KEY="your-api-key"
   "$COLLAB" api add-model fast-chat --base-url https://api.example.com/v1 --model gpt-4o-mini --key-env PROVIDER_KEY
+  "$COLLAB" api list-models
+  "$COLLAB" api models --alias fast-chat --json
+  "$COLLAB" api chat fast-chat '总结变更要点'
+  printf '%s\n' '总结变更要点' | "$COLLAB" api chat fast-chat   # 省略提示参数时从 stdin 读取
   "$COLLAB" post call --from coordinator --to worker --cli api --model fast-chat --subject '快速摘要' --prompt '总结变更要点'
   ```
+  可另行运行 `api serve [--alias <alias>]` 启动本机 OpenAI 兼容转发桥，`--alias` 指定默认上游别名。相关调用结束后，可用 `api remove-model fast-chat` 移除别名及其私有凭据。
 
 收件人处理工单后，执行：
 
 ```zsh
 "$COLLAB" run <msg_id>
+# 后台预占位启动（立即返回含 run_id 的 JSON）；--worker / --run-id 为内部入口，勿手动调用
+"$COLLAB" run <msg_id> --detach
 ```
 
-执行结束会自动向原发件人投递一条带截断摘要和脱敏过滤的 `kind=report` 回执（可用 `--no-feedback` 关闭）。
+执行结束会自动向原发件人投递一条带截断摘要和脱敏过滤的 `kind=report` 回执（可用 `--no-feedback` 关闭）。支持 `--expected-run-id` CAS 重跑与 `--idempotency-key` 幂等复用。
 
-## 四、评价、回应与压缩上下文
+### 查收与跟进确认
+
+受管轮次进入终态（`done`、`error`、`cancelled`）且尚未确认时，交付态为 `awaiting_pickup`，由发起方显式确认。
+
+```zsh
+# 列出待查收 / 分页读取快照
+"$COLLAB" pickup --agent <initiator_id>
+"$COLLAB" pickup <msg_id> --run-id <run_id> --snapshot-id <snap_id>
+
+# 显式确认查收
+"$COLLAB" pickup <msg_id> --run-id <run_id> --snapshot-id <snap_id> --ack --by <initiator_id>
+
+# 人工标记某轮次已跟进确认（浮层「标记已跟进」等价）
+"$COLLAB" followup <msg_id> --run-id <run_id> [--snapshot-id <snap_id>] [--by user]
+```
+
+## 四、评价、回应、压缩上下文与项目摘要
 
 ```zsh
 # 对一条 call 的需求和产出给出评价（accept / revise / reject）
@@ -97,12 +133,23 @@ COLLAB='./bin/collab'
 # 按项目与视角读取压缩时间线，按需 --load 指定信件正文
 "$COLLAB" context --project default --agent worker --thread <call_id> --since 2026-01-01
 "$COLLAB" context --project default --agent worker --load <msg_id> --json
+
+# 项目协作者：新增（默认）或移除（--remove）
+"$COLLAB" project members <project_id> --agent <agent_id>
+"$COLLAB" project members <project_id> --agent <agent_id> --remove
+
+# 项目规则摘要（projects/<id>/summary.md，上限 16,384 字节，自动脱敏）
+"$COLLAB" project summary                # 默认项目 default
+"$COLLAB" project summary <id> --refresh --json
 ```
+
+摘要常规读取无锁，`--refresh` 或自动重建持有独立的 `.summary.lock`。
 
 ## 五、事件驱动唤醒（`pulse` 与 `watch`）
 
 - 默认 `collab watch` 仅作被动事件通知（支持 `--notify-macos` 桌面提示），不会自动拉起任何外部 CLI。
-- 仅当用户显式开启 `collab watch --dispatch` 时，才按单并发顺序拉起收件人为 `wake_mode=dispatch`、只读安全模式、产出路径在本协作目录内且调用链未超过 `--max-hops` 的待办 `call`（内置 `--max-errors` 连续失败熔断与可用性检查）。
+- 显式开启 `collab watch --dispatch` 后，按单并发顺序拉起 `wake_mode=dispatch` 的收件人的待办 `call`。默认仅派发只读任务，且产出路径须在协作根目录内。自动派发跳过 `dispatch_mode=manual`，并受 `--max-hops`、`--max-errors` 连续失败熔断和可用性检查约束。
+- `watch --dispatch --allow-writes` 同时跳过只读判定和产出路径检查，从而允许分发可写 `call`。请仅在受控本地环境谨慎使用。
 
 ## 六、永久接入：本地 stdio MCP 与全局 Skill（`collab mcp` / `collab setup`）
 
@@ -110,10 +157,14 @@ COLLAB='./bin/collab'
 
 - **纯标准库 stdio MCP 服务**：
   ```zsh
-  "$COLLAB" mcp --root <COLLAB_ROOT> --agent <your_id>
+  "$COLLAB" mcp --root <COLLAB_ROOT> --agent <your_id> \
+    [--default-wait-sec N] [--max-wait-sec N]
   ```
-  - 兼容 NDJSON 与 `Content-Length` 帧格式，暴露 10 个工具：`collab_guide`、`collab_context`、`collab_list_messages`、`collab_show_message`、`collab_post_call`、`collab_post_review`、`collab_post_reply`、`collab_run`、`collab_cancel`、`collab_api_chat`。
-  - 启动参数绑定 `--agent` 后，`initialize.instructions` 会告知客户端默认身份，`collab_context` / `collab_post_*` 可自动沿用该身份。
+  - 兼容 NDJSON 与 `Content-Length` 帧格式，暴露 **12** 个工具：`collab_guide`、`collab_context`、`collab_list_messages`、`collab_show_message`、`collab_post_call`、`collab_post_review`、`collab_post_reply`、`collab_run`、`collab_wait`、`collab_pickup`、`collab_cancel`、`collab_api_chat`。
+  - **锁定模式**通过 `--agent <id>` 或 `COLLAB_AGENT` 绑定身份。`collab_run` 的 `force=true` 仅限锁定的任务发起方，已有轮次时必须传入与当前轮次匹配的 `expected_run_id`。锁定的任务参与者可调用 `collab_cancel`，发起方可用 `collab_pickup(id, run_id, snapshot_id, ack=true)` 确认待查收交付。
+  - **共享受限模式**适用于未通过 `--agent` 或 `COLLAB_AGENT` 绑定身份的会话，仅限访问 `default` 项目。需要身份的工具须显式传入已注册且启用的 `agent` 或 `sender`。共享会话禁止 force 重跑、`collab_cancel` 与 `collab_pickup(..., ack=true)`。
+  - `collab_run` 和 `collab_wait` 均接受 `wait_sec`。`0` 表示立即返回，省略使用 `default_wait_sec`，超过 `max_wait_sec` 直接报错。启动参数 `--default-wait-sec` / `--max-wait-sec` 优先于环境变量 `COLLAB_MCP_DEFAULT_WAIT_SEC` / `COLLAB_MCP_MAX_WAIT_SEC`。
+  - 等待期满而任务尚未进入终态时返回 `delivery_mode=async_escalated`，已有轮次时附带 `run_id`。等待超时或客户端取消等待（`notifications/cancelled` / EOF）时，已启动的后台 Detached Worker 继续执行。中止任务可调用 `collab_cancel`。
 - **一键发现安装器（默认 Dry-Run，务必先征求用户同意再加 `--apply`）**：
   ```zsh
   # 自动检测已安装客户端（Antigravity / Codex / Cursor / Claude）并预览
@@ -122,8 +173,32 @@ COLLAB='./bin/collab'
   # 经用户确认后写入全局 SKILL.md 与 stdio MCP 配置
   "$COLLAB" setup --client auto --apply
 
+  # --client all 仅覆盖 antigravity / codex / cursor（不含 claude；claude 请显式 --client claude 或用 auto）
+  "$COLLAB" setup --client all --apply
+
+  # antigravity 安装时默认写入 MCP 启动参数 --default-wait-sec 45 --max-wait-sec 50
+  "$COLLAB" setup --client antigravity --apply
+
+  # generic 预览 Skill 与 MCP JSON 片段，加 --apply 才写入 Skill
+  "$COLLAB" setup --client generic --agent <your_id>
+  "$COLLAB" setup --client generic --agent <your_id> --apply
+
   # 或为任意其他 Agent 产品按自定义路径/格式接入
   "$COLLAB" setup --client custom --agent <your_id> \
     --skill-path <path/to/SKILL.md> --mcp-config <path/to/mcp.json> --mcp-format json --apply
+
+  # 预览 / 卸载已安装的 Skill 与 MCP 条目（保留其它非 collab 配置）
+  "$COLLAB" setup --client auto --remove
+  "$COLLAB" setup --client auto --remove --apply
   ```
-  - 没有现成支持路径的 MCP 客户端，也可使用 `"$COLLAB" setup --client generic --agent <your_id>` 生成通用 Skill 与标准 `stdio` MCP JSON 片段。
+  - `setup` 支持 `--default-wait-sec N` 和 `--max-wait-sec N`，用于设置生成的 MCP 启动参数。
+  - `antigravity` 和 `generic` 默认生成无 `--agent` 的配置。对于没有现成支持路径的客户端，可用 `setup --client generic --apply` 写入通用 Skill，并把输出的标准 `stdio` MCP JSON 片段手动填入客户端。
+
+## 七、浮层头像与包路径防呆
+
+- 浮层绑定 `127.0.0.1`。`GET` 校验 `Host` 以及请求提供的 `Origin`，写接口要求 `Host` 与 `Origin` 严格同源。
+- `GET /api/summary` 读取项目规则摘要，`GET /api/preview` 读取脱敏预览。`POST /api/cancel` 中止任务，`POST /api/followup` 确认跟进，另有受控项目管理接口。
+- 服务端直接支持请求 `.png` 和 `.webp`，优先读取 `<COLLAB_ROOT>/avatars/`（工作区私有），其次读取包内 `src/collab/overlay/assets/`。
+- 当前 `ui.html` 默认请求 `<id>.png`（文件名转小写，`cursor-cli` 对应 `cursor.png`），加载失败时回退到彩色文字角标。
+- **不要**把私有头像误放到外层仓库的 `overlay/assets/`。
+- 单测发现路径保持 `src/collab`，例如：`python3 -m unittest discover -s src/collab -t src -v`。
