@@ -676,6 +676,14 @@ class OverlayHttpTests(OverlayAndPulseCase):
             },
         )
 
+    def test_overlay_dual_track_and_latest_call_icon_state(self) -> None:
+        ui_text = overlay_server.UI_HTML_PATH.read_text(encoding="utf-8")
+        for needle in ("quota_tracks", "high_water", "how_to_fetch", ".qbar"):
+            self.assertIn(needle, ui_text)
+        self.assertNotIn("counts.error ? 'state-err'", ui_text)
+        self.assertNotIn("dot.className", ui_text)
+        self.assertNotIn("innerHTML", ui_text)
+
     def test_api_messages_kind_report_rendering(self) -> None:
         call = self._post_call(**{"from": "cursor-cli", "to": "codex", "subject": "浮层回执测试"})
         with patch.object(runners, "execute_call", return_value=(0, "浮层回执摘要正文", "")):

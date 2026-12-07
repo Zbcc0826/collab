@@ -79,6 +79,7 @@ body:not(.collapsed) #hud.narrow-top .acts{gap:3px}
 .ch-btn.no-dual:hover,.ch-btn.no-dual.active{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.2)}
 .ch-btn.unavailable{border-color:rgba(239,68,68,.68);background:rgba(127,29,29,.45);color:#fecaca}
 .ch-btn.unavailable:hover,.ch-btn.unavailable.active{border-color:rgba(248,113,113,.9);background:rgba(153,27,27,.58)}
+.ch-btn.stale{border-color:rgba(251,191,36,.38)}
 .ch-av{
   position:relative;z-index:1;width:20px;height:20px;border-radius:50%;overflow:hidden;
   display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 1px rgba(16,19,26,.78);pointer-events:none;
@@ -116,6 +117,15 @@ body:not(.collapsed) #hud.narrow-top .acts{gap:3px}
   border:1px solid rgba(251,191,36,.45);border-radius:7px;padding:5px 7px;margin-bottom:7px;line-height:1.4;
   display:flex;align-items:center;justify-content:space-between;gap:6px;
 }
+.qp-stale{font-size:10.5px;font-weight:600;color:#fde68a;background:rgba(217,119,6,.16);border:1px solid rgba(251,191,36,.4);border-radius:7px;padding:4px 7px;margin-bottom:6px;line-height:1.4}
+.qp-err{font-size:10.5px;color:#fca5a5;background:rgba(153,27,27,.28);border:1px solid rgba(248,113,113,.38);border-radius:7px;padding:4px 7px;margin-bottom:6px;line-height:1.4;word-break:break-word}
+.qp-hint{font-size:10.5px;color:var(--fg2);font-family:var(--mono);background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.08);border-radius:7px;padding:6px 8px;margin-top:8px;line-height:1.45;white-space:pre-wrap;word-break:break-word;user-select:text}
+.qbar{height:4px;border-radius:99px;background:rgba(255,255,255,.1);overflow:hidden;margin:3px 0 6px}
+.qbar-fill{height:100%;border-radius:99px;background:linear-gradient(90deg,#38bdf8,#34d399);transition:width .2s ease}
+.qbar-fill.warn{background:#fbbf24}
+.qbar-fill.err{background:#f87171}
+.qbar-fill.hw{background:linear-gradient(90deg,#34d399,#818cf8)}
+.qpill{display:inline-block;margin-left:5px;padding:0 5px;border-radius:999px;font-size:9.5px;line-height:1.45;border:1px solid rgba(255,255,255,.18);color:var(--fg2);background:rgba(255,255,255,.05)}
 /* Hover Codex-style Quota Popover */
 #qpop{
   position:absolute;top:86px;left:10px;width:226px;max-width:calc(100% - 20px);z-index:40;display:none;
@@ -507,11 +517,92 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     return m ? m[1] : '--:--';
   }
 
+  // 格式化有限数字：最多 2 位小数并去掉尾随 0
+  function fmtNum(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '--';
+    return String(parseFloat(n.toFixed(2)));
+  }
+
+  // 周期轨道文案（已用%/剩余% + 可选重置时刻）
+  function fmtCycleValue(item, withReset) {
+    let text = '--';
+    if (item && item.mode === 'used' && item.used_pct != null) text = `已用 ${fmtNum(item.used_pct)}%`;
+    else if (item && item.remaining_pct != null) text = `剩余 ${fmtNum(item.remaining_pct)}%`;
+    if (withReset && item && item.reset_at) text += ` · 重置 ${formatRecoverHHMM(item.reset_at)}`;
+    return text;
+  }
+
+  // 额度轨道文案（spend / balance / credits / tokens）
+  function fmtBudgetValue(item, compact) {
+    if (!item) return '--';
+    const unit = item.unit ? String(item.unit) : '';
+    if (item.kind === 'spend') {
+      if (item.limit != null) {
+        return `${fmtNum(item.used ?? 0)} / ${fmtNum(item.limit)} ${unit}${!compact && item.used_pct != null ? `（已用 ${fmtNum(item.used_pct)}%）` : ''}`.trim();
+      }
+      if (item.used != null) return `${fmtNum(item.used)} ${unit}`.trim();
+      return '--';
+    }
+    if (item.baseline_mode === 'high_water' && item.baseline != null) {
+      return `${compact ? '' : '余 '}${fmtNum(item.remaining ?? 0)} / ${fmtNum(item.baseline)} ${unit}${!compact && item.remaining_pct != null ? `（${fmtNum(item.remaining_pct)}%）` : ''}`.trim();
+    }
+    if (item.limit != null) return `余 ${fmtNum(item.remaining ?? 0)} / ${fmtNum(item.limit)} ${unit}`.trim();
+    if (item.remaining != null) return `余 ${fmtNum(item.remaining)} ${unit}`.trim();
+    return '--';
+  }
+
+  // 进度条：pct 0..100；usedMode 表示已用升高，否则表示剩余下降
+  function makeTrackBar(pct, opts) {
+    const p = clampPct(pct) ?? 0;
+    const bar = el('div', 'qbar');
+    const fill = el('div', 'qbar-fill');
+    fill.style.width = `${p}%`;
+    if (opts?.highWater) fill.classList.add('hw');
+    if (opts?.usedMode) {
+      if (p >= 90) fill.classList.add('err');
+      else if (p >= 75) fill.classList.add('warn');
+    } else {
+      if (p <= 10) fill.classList.add('err');
+      else if (p <= 25) fill.classList.add('warn');
+    }
+    bar.append(fill);
+    return bar;
+  }
+
   function normChannel(raw, key) {
     const id = String(raw?.id || raw?.channel || raw?.name || key || '').toLowerCase();
     const p5 = clampPct(raw?.quota_5h_remaining_pct ?? raw?.remaining_5h_pct ?? raw?.five_hour_remaining_pct ?? raw?.quota_5h_pct);
     const p7 = clampPct(raw?.quota_week_remaining_pct ?? raw?.remaining_7d_pct ?? raw?.weekly_remaining_pct ?? raw?.quota_7d_pct);
-    const dual = p5 != null || p7 != null || ['agy', 'codex'].includes(raw?.quota_provider ?? id);
+    const tracks = (raw?.quota_tracks && typeof raw.quota_tracks === 'object') ? raw.quota_tracks : null;
+    const cycles = Array.isArray(tracks?.cycles) ? tracks.cycles : null;
+    const budget = Array.isArray(tracks?.budget) ? tracks.budget : null;
+    const hasTrack = cycles !== null || budget !== null;
+    const isCustom = Boolean(tracks && tracks.mode && !['none', 'builtin'].includes(tracks.mode));
+    let arcTop = null;
+    let arcBot = null;
+    let arcCount = 2;
+    if (!isCustom) {
+      arcTop = p5;
+      arcBot = p7;
+      arcCount = 2;
+    } else {
+      const vals = [];
+      for (const it of (cycles || [])) {
+        const v = it.remaining_pct != null ? clampPct(it.remaining_pct)
+          : (it.used_pct != null ? clampPct(100 - Number(it.used_pct)) : null);
+        if (v != null) vals.push(v);
+      }
+      for (const it of (budget || [])) {
+        const v = it.remaining_pct != null ? clampPct(it.remaining_pct)
+          : (it.used_pct != null ? clampPct(100 - Number(it.used_pct)) : null);
+        if (v != null) vals.push(v);
+      }
+      arcTop = vals[0] ?? null;
+      arcBot = vals[1] ?? null;
+      arcCount = Math.min(2, Math.max(1, (cycles?.length || 0) + (budget?.length || 0)));
+    }
+    const dual = p5 != null || p7 != null || ['agy', 'codex'].includes(raw?.quota_provider ?? id) || hasTrack;
     const calls = raw?.inbox_calls_total ?? raw?.today_calls ?? raw?.calls ?? 0;
     const todayTok = raw?.today_tokens;
     const shortName = raw?.short_name || SHORT_NAMES[id] || id.slice(0, 2).toUpperCase();
@@ -531,7 +622,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       todayTok,
       resetAt: raw?.reset_at || null,
       resetWeekAt: raw?.reset_week_at || null,
-      planType: raw?.plan_type || null,
+      planType: raw?.plan_type || tracks?.plan_type || null,
       quotaGroups: Array.isArray(raw?.quota_groups) ? raw.quota_groups : [],
       models: (raw?.models && typeof raw.models === 'object') ? raw.models : {},
       helperModels,
@@ -539,6 +630,13 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       available,
       unavailableReason: raw?.unavailable_reason || null,
       availableAt: raw?.available_at || null,
+      tracks,
+      cycles,
+      budget,
+      isCustom,
+      arcTop,
+      arcBot,
+      arcCount,
     };
   }
 
@@ -560,14 +658,16 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     const svg = svgEl('svg', { class: 'ch-arcs', viewBox: '0 0 32 32', fill: 'none', 'aria-hidden': 'true' });
     const topD = 'M 3.0 12.76 A 13.4 13.4 0 0 1 29.0 12.76';
     const botD = 'M 3.0 19.24 A 13.4 13.4 0 0 0 29.0 19.24';
-    for (const d of [topD, botD]) {
-      svg.append(svgEl('path', { d, stroke: trackStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round' }));
+    const showBot = !ch.isCustom || ch.arcCount >= 2;
+    svg.append(svgEl('path', { d: topD, stroke: trackStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round' }));
+    if (showBot) {
+      svg.append(svgEl('path', { d: botD, stroke: trackStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round' }));
     }
-    if (ch.p5 != null && ch.p5 > 0) {
-      svg.append(svgEl('path', { d: topD, pathLength: 100, stroke: activeStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-dasharray': `${ch.p5} 100` }));
+    if (ch.arcTop != null && ch.arcTop > 0) {
+      svg.append(svgEl('path', { d: topD, pathLength: 100, stroke: activeStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-dasharray': `${ch.arcTop} 100` }));
     }
-    if (ch.p7 != null && ch.p7 > 0) {
-      svg.append(svgEl('path', { d: botD, pathLength: 100, stroke: activeStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-dasharray': `${ch.p7} 100` }));
+    if (showBot && ch.arcBot != null && ch.arcBot > 0) {
+      svg.append(svgEl('path', { d: botD, pathLength: 100, stroke: activeStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-dasharray': `${ch.arcBot} 100` }));
     }
     return svg;
   }
@@ -577,7 +677,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     const box = $('channels');
     box.replaceChildren();
     for (const ch of channels) {
-      const cls = `ch-btn${ch.dual ? '' : ' no-dual'}${ch.available === false ? ' unavailable' : ''}`;
+      const cls = `ch-btn${ch.dual ? '' : ' no-dual'}${ch.available === false ? ' unavailable' : ''}${ch.tracks?.stale ? ' stale' : ''}`;
       const btn = el('button', cls);
       btn.type = 'button';
       const countNum = Number(ch.calls) || 0;
@@ -642,11 +742,41 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       pNotice.append(pFilter);
       pop.append(pNotice);
     }
+    if (ch.isCustom && ch.tracks?.stale) {
+      pop.append(el('div', 'qp-stale', '快照已过期（可触发 CLI 刷新或重新上报）'));
+    }
+    if (ch.isCustom && ch.tracks?.last_error) {
+      pop.append(el('div', 'qp-err', `探针异常：${ch.tracks.last_error}`));
+    }
     pop.append(el('div', 'qp-title', ch.label), el('div', 'qp-src', `额度来源：${ch.status}`), el('div', 'qp-div'));
     const addRow = (k, v) => { const r = el('div', 'qp-row'); r.append(el('span', '', k), el('span', '', v)); pop.append(r); };
-    addRow('5 小时用量上限', ch.dual ? (ch.p5 != null ? `剩余 ${ch.p5}%` : '--') : '无上限');
-    addRow('每周限额', ch.dual ? (ch.p7 != null ? `剩余 ${ch.p7}%` : '--') : '无上限');
-    addRow(ch.dual ? '今日用量' : '留言调用', String(ch.calls));
+    if (ch.isCustom) {
+      if (ch.cycles !== null) {
+        if (ch.cycles.length) {
+          for (const item of ch.cycles.slice(0, 3)) {
+            addRow(item.label || item.id || '周期', fmtCycleValue(item, false));
+          }
+        } else {
+          addRow('周期额度', '待上报快照');
+        }
+      }
+      if (ch.budget !== null) {
+        if (ch.budget.length) {
+          for (const item of ch.budget.slice(0, 3)) {
+            addRow(item.label || item.id || '额度', fmtBudgetValue(item, true));
+          }
+        } else {
+          addRow('额度预算', '待上报快照');
+        }
+      }
+      addRow('留言调用', String(ch.calls));
+    } else if (ch.dual) {
+      addRow('5 小时用量上限', ch.p5 != null ? `剩余 ${ch.p5}%` : '--');
+      addRow('每周限额', ch.p7 != null ? `剩余 ${ch.p7}%` : '--');
+      addRow('今日用量', String(ch.calls));
+    } else {
+      addRow('留言调用', String(ch.calls));
+    }
     if (ch.helperModels.length) {
       const names = ch.helperModels.slice(0, 3).map(m => m.alias).join(', ');
       addRow('已接入模型', `${ch.helperModels.length} 个（${names}${ch.helperModels.length > 3 ? '…' : ''}）`);
@@ -682,18 +812,93 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     if (ch.available === false) {
       c.append(el('div', 'qp-alert', `状态：额度已耗尽（暂不可用，预计 ${formatRecoverHHMM(ch.availableAt)} 恢复）`));
     }
+    let badge = '计数';
+    if (ch.isCustom) {
+      badge = (ch.cycles !== null && ch.budget !== null) ? '双轨'
+        : (ch.cycles !== null ? '周期' : (ch.budget !== null ? '额度' : '追踪'));
+    } else if (ch.dual) {
+      badge = '双额度';
+    }
     const h = el('div', 'qp-row qcard-hd');
-    h.append(el('span', '', `${ch.label} · ${ch.status}`), el('span', '', ch.dual ? '双额度' : '计数'));
+    h.append(el('span', '', `${ch.label} · ${ch.status}`), el('span', '', badge));
     c.append(h, el('div', 'qp-div'));
     const addRow = (k, v) => { const r = el('div', 'qp-row'); r.append(el('span', '', k), el('span', '', v)); c.append(r); };
-    const p5Val = ch.dual ? (ch.p5 != null ? `剩余 ${ch.p5}%${ch.resetAt ? ` · 重置 ${formatRecoverHHMM(ch.resetAt)}` : ''}` : '--') : '无上限';
-    const p7Val = ch.dual ? (ch.p7 != null ? `剩余 ${ch.p7}%${ch.resetWeekAt ? ` · 重置 ${formatRecoverHHMM(ch.resetWeekAt)}` : ''}` : '--') : '无上限';
-    addRow('5 小时用量上限', p5Val);
-    addRow('每周限额', p7Val);
-    addRow(ch.dual ? '今日用量 / 留言' : '留言调用', ch.calls7d != null ? `${ch.calls}（近 7 天 ${ch.calls7d}）` : String(ch.calls));
-    if (ch.todayTok != null) addRow('今日 Token', String(ch.todayTok));
+
+    if (ch.isCustom) {
+      if (ch.tracks?.stale) c.append(el('div', 'qp-stale', '快照已过期（可触发 CLI 刷新或重新上报）'));
+      if (ch.tracks?.last_error) c.append(el('div', 'qp-err', `探针异常：${ch.tracks.last_error}`));
+      if (ch.planType) addRow('订阅档位', String(ch.planType));
+      if (ch.tracks?.updated_at) addRow('更新时间', formatRecoverHHMM(ch.tracks.updated_at));
+
+      if (ch.cycles !== null) {
+        c.append(el('div', 'qsec-h', '周期轨道'));
+        if (ch.cycles.length) {
+          for (const item of ch.cycles) {
+            const labelWrap = el('span', '');
+            labelWrap.append(document.createTextNode(item.label || item.id || '周期'));
+            if (item.period_label) labelWrap.append(document.createTextNode(` · ${item.period_label}`));
+            if (item.blocking) labelWrap.append(el('span', 'qpill', '拦单'));
+            const row = el('div', 'qp-row');
+            row.append(labelWrap, el('span', '', fmtCycleValue(item, true)));
+            c.append(row);
+            const pct = item.mode === 'used' && item.used_pct != null
+              ? clampPct(item.used_pct)
+              : (item.remaining_pct != null ? clampPct(item.remaining_pct) : null);
+            if (pct != null) {
+              c.append(makeTrackBar(pct, { usedMode: item.mode === 'used' }));
+            }
+          }
+        } else {
+          c.append(el('div', 'qp-src', '暂无周期快照'));
+        }
+      }
+
+      if (ch.budget !== null) {
+        c.append(el('div', 'qsec-h', '额度轨道'));
+        if (ch.budget.length) {
+          for (const item of ch.budget) {
+            const labelWrap = el('span', '');
+            labelWrap.append(document.createTextNode(item.label || item.id || '额度'));
+            if (item.baseline_mode === 'high_water') labelWrap.append(el('span', 'qpill', '高水位'));
+            if (item.blocking) labelWrap.append(el('span', 'qpill', '拦单'));
+            const row = el('div', 'qp-row');
+            row.append(labelWrap, el('span', '', fmtBudgetValue(item, false)));
+            c.append(row);
+            if (item.note) c.append(el('div', 'qp-src', String(item.note)));
+            if (item.reset_at) c.append(el('div', 'qp-src', `重置 ${formatRecoverHHMM(item.reset_at)}`));
+            const usedMode = item.kind === 'spend';
+            const pct = usedMode
+              ? (item.used_pct != null ? clampPct(item.used_pct) : null)
+              : (item.remaining_pct != null ? clampPct(item.remaining_pct) : null);
+            if (pct != null) {
+              c.append(makeTrackBar(pct, { usedMode, highWater: item.baseline_mode === 'high_water' }));
+            }
+          }
+        } else {
+          c.append(el('div', 'qp-src', '暂无额度快照'));
+        }
+      }
+
+      addRow('留言调用', ch.calls7d != null ? `${ch.calls}（近 7 天 ${ch.calls7d}）` : String(ch.calls));
+      if (focusedFlag && ch.tracks?.how_to_fetch) {
+        c.append(el('div', 'qp-hint', `获取方式（0 token）：${ch.tracks.how_to_fetch}`));
+      }
+    } else if (ch.dual) {
+      const p5Val = ch.p5 != null ? `剩余 ${ch.p5}%${ch.resetAt ? ` · 重置 ${formatRecoverHHMM(ch.resetAt)}` : ''}` : '--';
+      const p7Val = ch.p7 != null ? `剩余 ${ch.p7}%${ch.resetWeekAt ? ` · 重置 ${formatRecoverHHMM(ch.resetWeekAt)}` : ''}` : '--';
+      addRow('5 小时用量上限', p5Val);
+      if (ch.p5 != null) c.append(makeTrackBar(ch.p5));
+      addRow('每周限额', p7Val);
+      if (ch.p7 != null) c.append(makeTrackBar(ch.p7));
+      addRow('今日用量 / 留言', ch.calls7d != null ? `${ch.calls}（近 7 天 ${ch.calls7d}）` : String(ch.calls));
+      if (ch.todayTok != null) addRow('今日 Token', String(ch.todayTok));
+    } else {
+      addRow('留言调用', ch.calls7d != null ? `${ch.calls}（近 7 天 ${ch.calls7d}）` : String(ch.calls));
+      if (ch.todayTok != null) addRow('今日 Token', String(ch.todayTok));
+    }
+
     if (focusedFlag) {
-      if (ch.quotaGroups.length) {
+      if (!ch.isCustom && ch.dual && ch.quotaGroups.length) {
         c.append(el('div', 'qsec-h', `额度分组（${ch.quotaGroups.length}）`));
         const gList = el('div', 'qmodels');
         for (const g of ch.quotaGroups) {
@@ -1089,11 +1294,40 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     $('stats').textContent = sum;
     $('stats').title = sum;
     $('mini-summary').textContent = sum;
+    // Split-Prism 仅跟随当前项目最新一条 call，避免历史 error 永久染红
+    let latestCall = null;
+    for (const m of state.allMessages) {
+      if (m.kind !== 'call') continue;
+      if (!latestCall) { latestCall = m; continue; }
+      const a = Date.parse(m.created_at || m.ts || '');
+      const b = Date.parse(latestCall.created_at || latestCall.ts || '');
+      if (Number.isFinite(a) && Number.isFinite(b)) {
+        if (a > b) latestCall = m;
+        else if (a === b) {
+          const as = String(m.created_at || m.ts || m.id || '');
+          const bs = String(latestCall.created_at || latestCall.ts || latestCall.id || '');
+          if (as > bs) latestCall = m;
+        }
+      } else {
+        const as = String(m.created_at || m.ts || m.id || '');
+        const bs = String(latestCall.created_at || latestCall.ts || latestCall.id || '');
+        if (as > bs) latestCall = m;
+      }
+    }
+    const latestSt = latestCall ? String(latestCall.state || latestCall.status || '').toLowerCase() : '';
+    const nextState = latestSt === 'error' ? 'state-err'
+      : (latestSt === 'running' || latestSt === 'starting') ? 'state-busy'
+      : 'state-idle';
     const dot = $('sdot');
     if (dot) {
-      const nextState = counts.error ? 'state-err' : activeRunCnt ? 'state-busy' : 'state-idle';
       dot.classList.remove('state-idle', 'state-busy', 'state-err');
       dot.classList.add(nextState);
+    }
+    const brand = document.querySelector('.brand');
+    if (brand) {
+      brand.title = latestCall
+        ? `最新工单：${latestCall.subject || latestCall.id}（${latestSt || 'done'}）`
+        : 'COLLAB · 暂无工单';
     }
 
     const visibleList = state.pickupFromFilter

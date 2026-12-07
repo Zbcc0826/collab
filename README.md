@@ -160,8 +160,9 @@ collab guide
 | `path` | 打印当前 `COLLAB_ROOT` |
 | `mcp [--root <dir>] [--agent <id>] [--default-wait-sec N] [--max-wait-sec N]` | 启动纯标准库本地 stdio MCP 服务（暴露上述 12 个工具） |
 | `setup --client <auto\|antigravity\|codex\|cursor\|claude\|generic\|custom\|all> [--apply] [--remove] [--default-wait-sec N] [--max-wait-sec N]` | 安全预览（默认 Dry-Run）或写入/卸载全局 `SKILL.md` 与本地 stdio MCP 配置。`--client all` 仅覆盖 antigravity/codex/cursor |
-| `agent register <id> --short <1–2 个字符> [--wake poll\|dispatch] [--join <project>]` | 注册 Agent 收发主体（可选唤醒模式与一键加入项目） |
-| `agent list\|enable\|disable\|wake` | 查看 Agent 状态/额度、启停与切换唤醒模式 |
+| `agent register <id> --short <1–2 个字符> [--wake poll\|dispatch] [--join <project>] [--quota <provider>]` | 注册 Agent 收发主体（可选唤醒模式、额度提供方与一键加入项目） |
+| `agent list\|enable\|disable\|wake\|quota` | 查看 Agent 状态/额度、启停、切换唤醒模式，或绑定 `quota_provider` |
+| `quota provider\|report\|refresh\|show` | 管理双轨零 Token 额度提供方与本地快照（详见下方「双轨额度」） |
 | `runner list\|register\|remove` | 管理自定义非交互 CLI 执行器（写入 `runners.json`） |
 | `project list\|create\|members\|cwd\|rename\|archive\|unarchive\|summary` | 管理多项目、协作者名单、默认工作目录、归档与规则摘要 |
 | `project members <id> --agent <id> [--remove]` | 新增（默认）或移除（`--remove`）项目协作者 |
@@ -183,6 +184,38 @@ collab guide
 - 默认 `collab watch` 仅作被动事件通知（可加 `--notify-macos`），不会自动拉起外部 CLI。
 - `watch --dispatch` 默认仅自动派发 `wake_mode=dispatch` 的只读任务，产出路径须在协作根目录内，并受 `--max-hops` / `--max-errors` 约束。
 - 显式加 `--allow-writes` 会同时跳过只读判定和产出路径检查，从而允许分发可写 `call`。请仅在受控本地环境谨慎使用。
+
+### 双轨零 Token 额度（`quota_provider`）
+
+额度提供方独立存放在 `quota_providers.json`，每 Agent 快照在 `.collab_quotas/<agent>.json`；`agents.json` 只保留字符串 `quota_provider` ID 引用，并兼容内置 `"none"` / `"agy"` / `"codex"`。
+
+- **双轨模型**：`cycles`（周期用量窗口）+ `budget`（花费/余额/积分/Token）。任一轨设为 `none` 即隐藏该轨。
+- **模式**：`builtin`（agy/codex 实时接口）、`push`（外部上报快照）、`command`（本机探针，`shell=False`，占位符仅 `{agent}` / `{root}`）。配置与快照禁止明文凭据/Cookie。
+- **CLI-only、0 LLM Token**：仅通过 `collab agent quota <id> <provider>` 与 `collab quota provider|report|refresh|show` 管理；MCP 固定 **12** 个工具，**不**提供 Agent 自报/查询额度工具，查额度不消耗 LLM Token。
+
+```zsh
+# 示例 1：Cursor 计费周期（cycles used_pct）+ 按需花费（budget spend USD，blocking=false）
+./bin/collab quota provider register cursor-meter --mode push \
+  --label 'Cursor billing' --how-to-fetch 'Export billing snapshot from account page' \
+  --cycles '[{"id":"billing","label":"Billing cycle","mode":"used","window_sec":2592000}]' \
+  --budget '[{"id":"on-demand","label":"On-demand","kind":"spend","unit":"USD","blocking":false}]'
+./bin/collab agent quota cursor-cli cursor-meter
+./bin/collab quota report cursor-cli --json-data '{"cycles":[{"id":"billing","used_pct":42.5}],"budget":[{"id":"on-demand","used":12.4,"limit":50}]}'
+
+# 示例 2：纯预充值 API 余额（kind=balance 默认 baseline_mode=high_water）
+# 首次 remaining 记为 100%；充值/查询得到更大余额时自动抬高水位；可用 --reset-baseline 重置
+./bin/collab quota provider register prepaid-api --mode push \
+  --label 'Prepaid API' --budget '[{"id":"funds","label":"Balance","kind":"balance","unit":"USD"}]'
+./bin/collab agent quota api-bot prepaid-api
+./bin/collab quota report api-bot --json-data '{"budget":[{"id":"funds","remaining":20}]}'
+./bin/collab quota report api-bot --json-data '{"budget":[{"id":"funds","remaining":64}]}'  # 抬高高水位
+./bin/collab quota report api-bot --json-data '{"budget":[{"id":"funds","remaining":10}]}' --reset-baseline
+./bin/collab quota show api-bot --json
+```
+
+### 无沙箱启动警告
+
+**不要**在受限/离线终端沙箱内启动长驻的 `collab overlay start`，也不要在沙箱内直接跑会联网的 `collab run`（`codex` / `cursor-cli`）。子进程会继承 OS 沙箱对回环/网络的阻断，导致本机 Hub 额度（如 `agy` 实时额度）读空或外部 CLI 调用失败。请始终在**未沙箱**的宿主机 shell 启动 `collab overlay start`；外部 CLI Agent 通过宿主机 collab MCP（`collab_run`）或未沙箱的 runner 派发。
 
 ---
 
@@ -256,12 +289,13 @@ COLLAB_API_MODEL="fast-chat-v1" \
 
 ## 群聊浮层与 macOS 原生托盘外壳
 
-浮层是绑定 `127.0.0.1` 的本地 HUD，以状态观察为主，同时提供中止任务、项目管理和交付跟进确认等受控写操作。`GET` 校验 `Host` 以及请求提供的 `Origin`，写接口要求 `Host` 与 `Origin` 严格同源。
+浮层是绑定 `127.0.0.1` 的本地 HUD，以状态观察为主，同时提供中止任务、项目管理和交付跟进确认等受控写操作。`GET` 校验 `Host` 以及请求提供的 `Origin`，写接口要求 `Host` 与 `Origin` 严格同源。生命周期由单属主 `.collab_overlay.pid` 管理（同根目录仅允许一个 daemon）。
 
-- **启动本地 Web 浮层**：
+- **启动本地 Web 浮层**（须在未沙箱宿主机 shell；见上方「无沙箱启动警告」）：
   ```zsh
   ./bin/collab overlay start --port 18790
   ```
+- **HUD 概览**：两行顶栏（窄窗仍保留可见的 `COLLAB` 品牌）+ Split-Prism 图标跟随**当前项目最新一条 `call`** 的状态（idle / busy / err），并与单色 macOS 菜单栏图标同步；通道条支持双轨额度悬停卡与详情弹窗（`cycles` / `budget`、过期/探针异常提示、进度条）。
 - **主要能力简述**：
   - 待查收计数徽标与按发起方筛选的待查收条
   - 状态标识：后台异步运行（`running_async`）、待查收（`awaiting_pickup`）、已查收（`picked_up`）、手动待推进（`dispatch_mode=manual` 且仍 `pending`）
@@ -286,9 +320,9 @@ COLLAB_API_MODEL="fast-chat-v1" \
 
 ## 安全边界与已知局限
 
-1. **禁止 shell 执行与越权绕过**：所有内置和自定义 runner 都通过参数列表直调进程（`shell=False`），禁止注册 shell/包装器、解释器内联执行参数以及 `--force` / `--yolo` / `--dangerously-skip-permissions` 等越权跳过标志。
+1. **禁止 shell 执行与越权绕过**：所有内置和自定义 runner 都通过参数列表直调进程（`shell=False`），禁止注册 shell/包装器、解释器内联执行参数以及 `--force` / `--yolo` / `--dangerously-skip-permissions` 等越权跳过标志。额度 `command` 探针同样 `shell=False`，占位符仅 `{agent}` / `{root}`，且拒绝明文凭据。
 2. **自定义 runner 的 `readonly` 自声明边界**依赖注册者如实声明。`watch --dispatch` 默认拦截未标记只读或产出路径超出协作根目录的任务，`--allow-writes` 会同时跳过这两项检查。`watch --dispatch` 与 `runner register` 均假定协作者处于本机受控工作环境中。
-3. **浮层与回环服务**绑定 `127.0.0.1`。`GET` 校验 `Host` 和提供的 `Origin`，中止任务、项目管理和交付跟进确认（`POST /api/followup`）等写接口严格校验同源。仓库中的浮层资源不包含个人图片，页面在 PNG 加载失败时显示彩色文字角标。
+3. **浮层与回环服务**绑定 `127.0.0.1`。`GET` 校验 `Host` 和提供的 `Origin`，中止任务、项目管理和交付跟进确认（`POST /api/followup`）等写接口严格校验同源。仓库中的浮层资源不包含个人图片，页面在 PNG 加载失败时显示彩色文字角标。**不要**在受限终端沙箱内启动 `collab overlay start` 或联网的 `collab run`（见「无沙箱启动警告」）。
 4. **`visibility` 是协议层隔离，不是 OS 级加密**：`collab` 基于本地文件系统；具备本机 shell/读盘权限的 Agent 物理上仍可读取 `inbox/`。`visibility` 提供 MCP/上下文/摘要隔离（防误操、降低无关上下文、多 Agent 盲审防透题），而非操作系统级加密隔离。
 5. **单元测试运行**（包路径为 `src/collab`）：
    ```zsh
