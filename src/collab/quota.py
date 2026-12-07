@@ -952,11 +952,29 @@ def _run_slash_pty(root: Path, agent: str, slash_spec: dict[str, Any]) -> tuple[
                 continue
 
     def signal_group(sig: int) -> bool:
+        if proc is None:
+            return False
         try:
             os.killpg(proc.pid, sig)
         except (ProcessLookupError, PermissionError):
             return False
         return True
+
+    def signal_proc(sig: int) -> None:
+        if not signal_group(sig) and proc is not None and proc.poll() is None:
+            try:
+                os.kill(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def close_master() -> None:
+        nonlocal master_fd
+        if master_fd is not None:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            master_fd = None
 
     try:
         size = struct.pack("HHHH", slash_spec["rows"], slash_spec["cols"], 0, 0)
@@ -988,7 +1006,7 @@ def _run_slash_pty(root: Path, agent: str, slash_spec: dict[str, Any]) -> tuple[
     finally:
         try:
             if proc is not None:
-                if proc.poll() is None:
+                if proc.poll() is None and master_fd is not None:
                     for key in slash_spec["exit_keys"]:
                         try:
                             os.write(master_fd, SAFE_EXIT_KEYS[key] if key in SAFE_EXIT_KEYS else key.encode("ascii") + b"\r")
@@ -998,9 +1016,11 @@ def _run_slash_pty(root: Path, agent: str, slash_spec: dict[str, Any]) -> tuple[
                         proc.wait(timeout=0.5)
                     except subprocess.TimeoutExpired:
                         pass
+                # Release PTY master before signals so Darwin ttydrain never stalls exit.
+                close_master()
                 # Descendants may still hold the PTY even after the CLI exits.
                 if proc.poll() is None or signal_group(0):
-                    signal_group(signal.SIGTERM)
+                    signal_proc(signal.SIGTERM)
                     term_deadline = time.monotonic() + 1.0
                     try:
                         proc.wait(timeout=1.0)
@@ -1009,15 +1029,18 @@ def _run_slash_pty(root: Path, agent: str, slash_spec: dict[str, Any]) -> tuple[
                     while time.monotonic() < term_deadline and signal_group(0):
                         time.sleep(min(0.025, max(0.0, term_deadline - time.monotonic())))
                 if proc.poll() is None or signal_group(0):
-                    signal_group(signal.SIGKILL)
-                    proc.wait(timeout=1.0)
-        finally:
-            for fd in (slave_fd, master_fd):
-                if fd is not None:
+                    signal_proc(signal.SIGKILL)
                     try:
-                        os.close(fd)
-                    except OSError:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
                         pass
+        finally:
+            if slave_fd is not None:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
+            close_master()
 
     tail_text = _strip_ansi(bytes(raw_buf[after_submit_offset:]))
     return tail_text or _strip_ansi(bytes(raw_buf)), max(0.0, end_time - time.monotonic())

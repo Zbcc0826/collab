@@ -948,6 +948,52 @@ class QuotaTests(unittest.TestCase):
         self.assertFalse(fresh["probing"])
         self.assertEqual(fresh["plan_type"], "Pro")
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX PTY support")
+    def test_slash_closes_pty_master_before_sigterm_and_sigkill_reap(self):
+        script = self.root / "stubborn_pty.py"
+        script.write_text(
+            "import os, signal, time, tty\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "tty.setraw(0)\n"
+            "Path('stubborn-pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+            "buf = b''\n"
+            "while len(buf) < 7:\n"
+            "    buf += os.read(0, 7 - len(buf))\n"
+            "os.write(1, b'Plan: Ultra\\r\\nIncluded 79% used\\r\\nEsc to close\\r\\n')\n"
+            "os.write(1, b'X' * 32768)\n"
+            "while True:\n"
+            "    time.sleep(0.2)\n",
+            encoding="utf-8",
+        )
+        spec = {
+            "mode": "slash",
+            "tracks": {"cycles": [{"id": "included", "label": "Included", "mode": "used"}], "budget": None},
+            "slash": {
+                "argv": [sys.executable, script.name],
+                "command": "/usage",
+                "timeout_sec": 4,
+                "startup_delay_sec": 0.05,
+                "confirm_delay_sec": 0.02,
+                "done_pattern": "^Esc to close$",
+                "settle_sec": 0.02,
+                "exit_keys": ["esc", "ctrl_c"],
+                "extract": {
+                    "plan_type_regex": "^Plan: (.+)$",
+                    "cycles": [{"id": "included", "used_pct_regex": r"^Included (\d+)% used$"}],
+                },
+            },
+        }
+        self.register_slash(spec)
+        snapshot = quota.probe_agent(self.root, "cursor-cli", now=self.now)
+        self.assertIsNone(snapshot["last_error"])
+        self.assertTrue(snapshot["available"])
+        self.assertEqual(snapshot["plan_type"], "Ultra")
+        self.assertEqual(snapshot["cycles"][0]["used_pct"], 79.0)
+        pid = int((self.root / "stubborn-pid").read_text(encoding="utf-8"))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
     def test_command_probe_errors_and_force_refresh(self):
         self.register_command(f"print('x' * {quota.MAX_PROBE_STDOUT_BYTES + 1})\n")
         result = self.resolve(allow_command=True)
