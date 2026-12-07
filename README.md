@@ -149,6 +149,8 @@ collab guide
 - 等待期满而任务尚未进入终态时返回 `delivery_mode=async_escalated`，已有轮次时附带 `run_id`。等待超时或客户端取消等待（`notifications/cancelled` / EOF）时，已启动的后台 Detached Worker 继续执行。中止任务可调用 `collab_cancel` 或使用浮层「中止」。
 - 受管轮次进入终态（`done`、`error`、`cancelled`）且尚未确认时，交付态为 `awaiting_pickup`。发起方可在锁定会话显式调用 `collab_pickup(id, run_id, snapshot_id, ack=true)` 确认收尾。
 - 支持多轮次 `run_id` / `snapshot_id`、`expected_run_id` CAS 重跑与 `idempotency_key` 幂等复用。
+- `post call` 省略 `--timeout` 时，`codex` 默认 900 秒，其余 CLI 默认 600 秒。执行失败且 `exit_code=124` 时标记为「执行超时」。错误和超时回执保留脱敏后的 `stderr` 尾部摘要。
+- `accept` 与 `call.status` 独立。已结束但非 `done`（如 `error`/超时/`cancelled`）的工单在最新评价为 `accept` 时，`context`、`summary.md` 和浮层显示「部分完成」，原始执行状态保持不变。
 
 ---
 

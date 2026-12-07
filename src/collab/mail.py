@@ -45,6 +45,34 @@ def _parent_id(message: dict[str, Any]) -> str | None:
     return None
 
 
+def _latest_verdicts_by_call(messages: list[dict[str, Any]]) -> dict[str, str]:
+    reviews = sorted(
+        (m for m in messages if m.get("kind") == "review"),
+        key=lambda m: (str(m.get("created_at") or ""), str(m.get("id") or "")),
+    )
+    verdicts: dict[str, str] = {}
+    for message in reviews:
+        review = message.get("review")
+        if isinstance(review, dict):
+            tid = review.get("target_id")
+            verdict = review.get("verdict")
+            if isinstance(tid, str) and tid and verdict:
+                verdicts[tid] = str(verdict)
+    return verdicts
+
+
+def _latest_verdict_for(
+    message: dict[str, Any], latest_verdicts: dict[str, str] | None,
+) -> str | None:
+    if latest_verdicts is not None:
+        kind = message.get("kind")
+        if kind == "call":
+            return latest_verdicts.get(str(message.get("id") or ""))
+        if kind == "report":
+            return latest_verdicts.get(_parent_id(message) or "")
+    return None
+
+
 def _thread_root(msg_id: str, by_id: dict[str, dict[str, Any]]) -> str:
     cur = msg_id
     seen = {cur}
@@ -114,9 +142,16 @@ def _managed_input_text(root: Path, message: dict[str, Any]) -> str:
     return chunk.decode("utf-8", errors="replace")
 
 
-def _matches_search(root: Path, message: dict[str, Any], needle_low: str, *, viewer: str) -> bool:
+def _matches_search(
+    root: Path,
+    message: dict[str, Any],
+    needle_low: str,
+    *,
+    viewer: str,
+    latest_verdicts: dict[str, str] | None = None,
+) -> bool:
     kind = message.get("kind")
-    status, status_label, _ = _timeline_status(message)
+    status, status_label, _ = _timeline_status(message, latest_verdict=_latest_verdict_for(message, latest_verdicts))
     fields = [str(value or "") for value in (
         message.get("id"), message.get("from"), message.get("to"), kind, status, status_label,
     )]
@@ -138,7 +173,7 @@ def _matches_search(root: Path, message: dict[str, Any], needle_low: str, *, vie
     return any(needle_low in text.lower() for text in fields if text)
 
 
-def _timeline_status(message: dict[str, Any]) -> tuple[str, str, str]:
+def _timeline_status(message: dict[str, Any], *, latest_verdict: str | None = None) -> tuple[str, str, str]:
     kind = message.get("kind")
     if kind == "call":
         raw_status = str(message.get("status") or "pending")
@@ -146,17 +181,31 @@ def _timeline_status(message: dict[str, Any]) -> tuple[str, str, str]:
         delivery_state = schema.project_delivery_state(message)
         call = message.get("call") if isinstance(message.get("call"), dict) else {}
         dispatch_mode = schema.normalize_dispatch_mode(call.get("dispatch_mode"))
-        if status == "pending" and dispatch_mode == "manual":
+        is_to = schema.is_timeout_error(status, message.get("exit_code"))
+        comp = schema.project_completion_state(status, latest_verdict)
+        label = "timeout" if is_to else status
+        if comp == "partial":
+            label = f"{label}·部分完成"
+        elif status == "pending" and dispatch_mode == "manual":
             label = "pending·manual"
-        elif status in schema.TERMINAL_STATUSES and delivery_state == "awaiting_pickup":
-            label = f"{status}·待查收"
-        elif status in schema.TERMINAL_STATUSES and delivery_state == "picked_up":
-            label = f"{status}·已查收"
-        else:
-            label = status
+        if status in schema.TERMINAL_STATUSES:
+            if delivery_state == "awaiting_pickup":
+                label = f"{label}·待查收"
+            elif delivery_state == "picked_up":
+                label = f"{label}·已查收"
         return status, label, delivery_state
 
-    field = {"review": "verdict", "reply": "stance", "report": "status"}.get(kind) if isinstance(kind, str) else None
+    if kind == "report":
+        block = message.get("report") if isinstance(message.get("report"), dict) else {}
+        status = str(block.get("status") or kind)
+        is_to = schema.is_timeout_error(status, block.get("exit_code"))
+        comp = schema.project_completion_state(status, latest_verdict)
+        label = "timeout" if is_to else status
+        if comp == "partial":
+            label = f"{label}·部分完成"
+        return status, label, "none"
+
+    field = {"review": "verdict", "reply": "stance"}.get(kind) if isinstance(kind, str) else None
     block = message.get(kind) if field else None
     status = str((block.get(field) if isinstance(block, dict) else None) or kind or "")
     return status, status, "none"
@@ -229,12 +278,14 @@ def _excerpt_file(root: Path, raw_path: Any) -> dict[str, Any] | None:
     }
 
 
-def _timeline_row(message: dict[str, Any], viewer: str, *, thread_id: str) -> dict[str, Any]:
+def _timeline_row(
+    message: dict[str, Any], viewer: str, *, thread_id: str, latest_verdict: str | None = None,
+) -> dict[str, Any]:
     lane = lane_for(message, viewer)
     visibility = schema.effective_visibility(message)
     readable = schema.can_read_message(message, viewer)
-    status, status_label, delivery_state = _timeline_status(message)
-    return {
+    status, status_label, delivery_state = _timeline_status(message, latest_verdict=latest_verdict)
+    row = {
         "id": message.get("id"),
         "thread_id": thread_id,
         "at": message.get("created_at") or "",
@@ -253,9 +304,16 @@ def _timeline_row(message: dict[str, Any], viewer: str, *, thread_id: str) -> di
         "work_files": _work_names(message) if readable else [],
         "relates_to": message.get("relates_to"),
     }
+    if message.get("kind") == "call":
+        row["is_timeout"] = schema.is_timeout_error(status, message.get("exit_code"))
+        row["completion_state"] = schema.project_completion_state(status, latest_verdict)
+        row["latest_verdict"] = latest_verdict
+    return row
 
 
-def _loaded_row(root: Path, message: dict[str, Any], *, thread_id: str) -> dict[str, Any]:
+def _loaded_row(
+    root: Path, message: dict[str, Any], *, thread_id: str, latest_verdict: str | None = None,
+) -> dict[str, Any]:
     row: dict[str, Any] = {
         "id": message.get("id"),
         "thread_id": thread_id,
@@ -272,6 +330,9 @@ def _loaded_row(root: Path, message: dict[str, Any], *, thread_id: str) -> dict[
     if kind == "call":
         call = message.get("call") if isinstance(message.get("call"), dict) else {}
         row["status"] = message.get("status")
+        row["is_timeout"] = schema.is_timeout_error(row["status"], message.get("exit_code"))
+        row["completion_state"] = schema.project_completion_state(row["status"], latest_verdict)
+        row["latest_verdict"] = latest_verdict
         row["cli"] = call.get("cli")
         row["work"] = [
             item
@@ -294,6 +355,8 @@ def _loaded_row(root: Path, message: dict[str, Any], *, thread_id: str) -> dict[
     elif kind == "report":
         block = message.get("report") if isinstance(message.get("report"), dict) else {}
         row["status"] = block.get("status")
+        row["is_timeout"] = schema.is_timeout_error(row["status"], block.get("exit_code"))
+        row["completion_state"] = schema.project_completion_state(row["status"], latest_verdict)
         row["summary"] = _clip(block.get("summary"), LOAD_CHARS)
         row["target_id"] = block.get("target_id")
         excerpt = _excerpt_file(root, block.get("output_path"))
@@ -306,6 +369,8 @@ def _build_threads(
     rows: list[dict[str, Any]],
     by_id: dict[str, dict[str, Any]],
     viewer: str,
+    *,
+    latest_verdicts: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
@@ -343,7 +408,9 @@ def _build_threads(
             root_msg.get("subject") or readable[-1].get("subject") or tid, 80,
         )
         visibility = "participants" if any(schema.effective_visibility(m) == "participants" for m in msgs) else "project"
-        latest_status = _timeline_status(latest_msg)[1]
+        latest_status = _timeline_status(
+            latest_msg, latest_verdict=_latest_verdict_for(latest_msg, latest_verdicts),
+        )[1]
         lane_label = _LANE_LABEL[best_lane]
         summary_label = f"{lane_label}·私密" if redacted else lane_label
         msg_ids = [str(m.get("id")) for m in msgs]
@@ -472,6 +539,7 @@ def build_context(
         for item in schema.list_messages(root)
         if projects.project_of(item) == project["id"]
     ]
+    latest_verdicts = _latest_verdicts_by_call(project_msgs)
     active_calls = [
         item for item in project_msgs
         if item.get("kind") == "call" and item.get("status") in ("starting", "running", "cancelling")
@@ -494,7 +562,9 @@ def build_context(
             dt = _msg_dt(item, default_tz)
             if dt is None or dt < since_dt:
                 continue
-        if norm_search is not None and not _matches_search(root, item, norm_search, viewer=agent):
+        if norm_search is not None and not _matches_search(
+            root, item, norm_search, viewer=agent, latest_verdicts=latest_verdicts,
+        ):
             continue
         matched.append(item)
 
@@ -526,7 +596,10 @@ def build_context(
                 break
 
     rows = [
-        _timeline_row(by_id[ident], agent, thread_id=thread_map.get(ident, ident))
+        _timeline_row(
+            by_id[ident], agent, thread_id=thread_map.get(ident, ident),
+            latest_verdict=_latest_verdict_for(by_id[ident], latest_verdicts),
+        )
         for ident in sorted(chosen_ids, key=lambda ident: (
             _LANE_ORDER[lane_for(by_id[ident], agent)],
             str(by_id[ident].get("created_at") or ""),
@@ -534,7 +607,7 @@ def build_context(
         ))
         if ident in by_id
     ][:limit]
-    threads = _build_threads(rows, by_id, agent)
+    threads = _build_threads(rows, by_id, agent, latest_verdicts=latest_verdicts)
 
     loaded = []
     missing = []
@@ -545,7 +618,10 @@ def build_context(
             continue
         if enforce_visibility and not schema.can_read_message(item, agent):
             raise PermissionError(f"无权加载仅双方可见的留言：{ident}")
-        loaded.append(_loaded_row(root, item, thread_id=thread_map.get(ident, ident)))
+        loaded.append(_loaded_row(
+            root, item, thread_id=thread_map.get(ident, ident),
+            latest_verdict=_latest_verdict_for(item, latest_verdicts),
+        ))
 
     has_filter = bool(target_thread or norm_kind or since_dt or norm_search)
     return {

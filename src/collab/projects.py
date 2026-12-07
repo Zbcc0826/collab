@@ -30,6 +30,7 @@ _ID_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
 SUMMARY_FILENAME = "summary.md"
 _SUMMARY_VISIBILITY_MARKER = "<!-- collab summary visibility v1 -->"
+_SUMMARY_FORMAT_MARKER = "<!-- collab summary format v2 -->"
 SUMMARY_DIRTY_FILENAME = ".summary.dirty"
 SUMMARY_LOCK_FILENAME = ".summary.lock"
 SUMMARY_MAX_BYTES = 16_384
@@ -589,8 +590,14 @@ def render_project_summary_md(
         managed_runs = [r for r in runs if r.get("managed")]
 
         revs = reviews_by_call.get(cid, [])
+        revs.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("id") or "")))
+        latest_verdict = str((revs[-1].get("review") or {}).get("verdict") or "") if revs else None
         rep_cnt = sum(len(replies_by_review.get(str(rv.get("id") or ""), [])) for rv in revs)
         activity = f" [reviews={len(revs)}, replies={rep_cnt}]" if (revs or rep_cnt) else ""
+
+        def _tag(st_val: str, exit_val: Any) -> str:
+            base = "timeout" if schema.is_timeout_error(st_val, exit_val) else st_val
+            return f"{base}·部分完成" if schema.project_completion_state(st_val, latest_verdict) == "partial" else base
 
         if st in (None, "", "open", "pending") and dmode == "manual":
             manual_lines.append(f"- `[{privacy_label}手动·待推进]` `{cid}` ({frm} -> {to}) {subj} | 运行：`collab run {cid}`")
@@ -600,12 +607,13 @@ def render_project_summary_md(
                 rid = str(run.get("run_id") or "")
                 dstate = schema.project_delivery_state(m, run)
                 rst = str(run.get("status") or st)
+                status_tag = _tag(rst, run.get("exit_code"))
                 snap = str(run.get("snapshot_id") or "-")
                 rsummary = "" if private else runners._redact_summary(str(run.get("summary") or ""))
                 fin = str(run.get("finished_at") or m.get("finished_at") or m.get("created_at") or "")
                 if dstate == "awaiting_pickup":
                     awaiting_lines.append(
-                        f"- `[{privacy_label}待 {frm} 查收 · {rst}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}"
+                        f"- `[{privacy_label}待 {frm} 查收 · {status_tag}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}"
                         + (f" — {rsummary}" if rsummary else "")
                     )
                 elif dstate == "running_async":
@@ -615,15 +623,16 @@ def render_project_summary_md(
                 if rst in schema.TERMINAL_STATUSES:
                     tag = "已查收" if dstate == "picked_up" else "待查收"
                     line = (
-                        f"- `[{privacy_label}{tag} · {rst}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}"
+                        f"- `[{privacy_label}{tag} · {status_tag}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}"
                         + activity
                         + (f" — {rsummary}" if rsummary else "")
                     )
                     recent_deliveries.append(((fin, cid, rid), line))
         elif st in schema.TERMINAL_STATUSES:
             fin = str(m.get("finished_at") or m.get("created_at") or "")
+            status_tag = _tag(st, m.get("exit_code"))
             recent_deliveries.append(
-                ((fin, cid, ""), f"- `[{privacy_label}历史 · {st}]` `{cid}` {frm} -> {to}: {subj}{activity}")
+                ((fin, cid, ""), f"- `[{privacy_label}历史 · {status_tag}]` `{cid}` {frm} -> {to}: {subj}{activity}")
             )
 
         if st == "done" and not revs:
@@ -631,10 +640,9 @@ def render_project_summary_md(
         elif revs:
             latest_rev = revs[-1]
             rev_id = str(latest_rev.get("id") or "")
-            verdict = str((latest_rev.get("review") or {}).get("verdict") or "")
-            if verdict in ("revise", "reject") and not replies_by_review.get(rev_id):
+            if latest_verdict in ("revise", "reject") and not replies_by_review.get(rev_id):
                 review_action_lines.append(
-                    f"- `[{privacy_label}需修订 · {verdict}]` `{cid}` 审阅 `{rev_id}` ({latest_rev.get('from')} -> {latest_rev.get('to')}): {subj}"
+                    f"- `[{privacy_label}需修订 · {latest_verdict}]` `{cid}` 审阅 `{rev_id}` ({latest_rev.get('from')} -> {latest_rev.get('to')}): {subj}"
                 )
 
     recent_deliveries.sort(key=lambda pair: pair[0], reverse=True)
@@ -667,6 +675,7 @@ def render_project_summary_md(
     arch = " | 状态：已归档" if project.get("archived") else ""
     parts = [
         _SUMMARY_VISIBILITY_MARKER,
+        _SUMMARY_FORMAT_MARKER,
         f"# 项目摘要：{title} (`{project['id']}`)",
         "",
         f"- 协作者：{collabs}{arch}",
@@ -759,8 +768,8 @@ def read_project_summary(root: Path | str, project_id: str, *, refresh: bool = F
             if b"\x00" in raw:
                 raise ValueError("summary.md 包含非法空字节")
             text = raw.decode("utf-8")
-            # 旧缓存可能包含历史留言的标题和摘要。
-            if text.startswith(_SUMMARY_VISIBILITY_MARKER + "\n"):
+            # 旧缓存可能包含历史留言的标题和摘要，或缺少新版状态标签。
+            if text.startswith(f"{_SUMMARY_VISIBILITY_MARKER}\n{_SUMMARY_FORMAT_MARKER}\n"):
                 return {
                     "project_id": project_id,
                     "path": str((base / rel_path).resolve()),

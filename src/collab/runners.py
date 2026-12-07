@@ -1181,11 +1181,15 @@ def _redact_text(text: str) -> str:
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", cleaned)
 
 
-def _redact_summary(text: str) -> str:
+def _redact_summary(text: str, *, keep_tail: bool = False, max_chars: int = _REPORT_SUMMARY_CHARS) -> str:
     cleaned = _redact_text(text)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if len(cleaned) > _REPORT_SUMMARY_CHARS:
-        cleaned = cleaned[: _REPORT_SUMMARY_CHARS - 3] + "..."
+    limit = max(1, min(max_chars, schema.REPORT_SUMMARY_MAX))
+    if len(cleaned) > limit:
+        if keep_tail:
+            cleaned = "..." + cleaned[-(limit - 3):] if limit > 3 else cleaned[-limit:]
+        else:
+            cleaned = cleaned[: limit - 3] + "..." if limit > 3 else cleaned[:limit]
     return cleaned[: schema.REPORT_SUMMARY_MAX]
 
 
@@ -1245,13 +1249,28 @@ def _extract_report_summary(root: Path, final_msg: dict[str, Any], *, stdout: st
         return _redact_summary(raw)
 
     if status == "error":
+        code = final_msg.get("exit_code")
+        is_timeout = schema.is_timeout_error(status, code)
         tail = str(final_msg.get("stderr_tail") or "").strip() or (stderr or "").strip()
         if not tail and stdout and not outside_output:
             tail = _extract_json_text(stdout, error_mode=True) or stdout.strip()
-        if not tail:
-            code = final_msg.get("exit_code")
-            tail = f"执行失败 (exit_code={code})" if code is not None else "执行失败"
-        return _redact_summary(tail)
+        if is_timeout:
+            dur = _calc_duration_sec(final_msg.get("started_at"), final_msg.get("finished_at"))
+            if dur is None:
+                dur = (final_msg.get("call") or {}).get("timeout_sec")
+            prefix = (
+                f"执行超时 ({dur}s, exit_code=124)"
+                if isinstance(dur, int) and not isinstance(dur, bool)
+                else "执行超时 (exit_code=124)"
+            )
+            if tail and tail.strip() != "执行超时":
+                budget = _REPORT_SUMMARY_CHARS - len(prefix) - 1
+                if budget >= 16:
+                    return f"{prefix}：{_redact_summary(tail, keep_tail=True, max_chars=budget)}"[: schema.REPORT_SUMMARY_MAX]
+            return prefix[: schema.REPORT_SUMMARY_MAX]
+        if tail:
+            return _redact_summary(tail, keep_tail=True)
+        return f"执行失败 (exit_code={code})" if code is not None else "执行失败"
 
     if outside_output:
         return "已完成（产出位于协作目录外，不摘录正文）"

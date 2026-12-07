@@ -67,9 +67,10 @@ def cmd_post_call(args: argparse.Namespace) -> int:
     """投递一条调用 CLI 的留言。"""
     call: dict[str, Any] = {
         "cli": args.cli,
-        "timeout_sec": args.timeout,
         "overwrite": args.overwrite,
     }
+    if args.timeout is not None:
+        call["timeout_sec"] = args.timeout
     if args.input:
         call["input_path"] = args.input
     if args.output:
@@ -939,7 +940,7 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
         help="agy: plan/accept-edits；cursor: plan/ask/edit（默认 plan 只读）",
     )
     call.add_argument("--model", help="agy、cursor-cli、api 或自定义 runner 的模型名 / 别名")
-    call.add_argument("--timeout", type=int, default=schema.DEFAULT_TIMEOUT)
+    call.add_argument("--timeout", type=int, default=None, help="硬超时秒数（省略时 codex 默认 900，其余默认 600）")
     call.add_argument(
         "--dispatch-mode",
         choices=("auto", "manual", "sync", "async"),

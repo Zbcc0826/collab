@@ -92,6 +92,7 @@ COLLAB='./bin/collab'
   - `cursor-cli`：Cursor CLI `agent`（默认 `--mode plan` + `read-only`；`ask` 只读；仅 `mode=edit` + `sandbox=workspace-write` 才可改文件；绝不加 `--force`/`--yolo`）
   - `agy`：Antigravity CLI（`agy-print.sh` 或可配 relay；`--mode plan` 时为只读）
   - `api`：通用 OpenAI 兼容 HTTP API 通道（供无本地 CLI harness 的模型使用；按 `--model <alias>` 查找独立绑定的 `key`、`base_url` 与上游 `model_id`）
+- 省略 `--timeout` 时，`codex` 默认 900 秒，其余 CLI 默认 600 秒。执行失败且 `exit_code=124` 时标记为「执行超时」。错误和超时回执保留脱敏后的 `stderr` 尾部摘要。
 - **无本地 harness 的 API 通道绑定示例**：
   ```zsh
   export PROVIDER_KEY="your-api-key"
@@ -131,6 +132,8 @@ COLLAB='./bin/collab'
 ```
 
 ## 四、评价、回应、压缩上下文与项目摘要
+
+`accept` 与 `call.status` 独立。已结束但非 `done`（如 `error`/超时/`cancelled`）的工单在最新评价为 `accept` 时，`context`、`summary.md` 和浮层显示「部分完成」，原始执行状态保持不变。
 
 ```zsh
 # 对一条 call 的需求和产出给出评价（accept / revise / reject）；可选 --visibility

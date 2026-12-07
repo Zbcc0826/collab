@@ -19,7 +19,7 @@ from pathlib import Path
 
 from datetime import datetime, timedelta
 
-from collab import availability, cli, runners, schema
+from collab import availability, cli, mail, projects, runners, schema
 
 
 class CollabCase(unittest.TestCase):
@@ -480,6 +480,36 @@ class CancelTests(CollabCase):
 
 
 class SchemaTests(CollabCase):
+    def test_validate_call_timeout_defaults_and_override(self) -> None:
+        for runner_cli, default in (("codex", 900), ("cursor-cli", 600), ("api", 600)):
+            with self.subTest(cli=runner_cli):
+                raw = {"cli": runner_cli, "input_path": str(self.task), "output_path": str(self.output)}
+                self.assertEqual(schema.validate_call(raw, root=self.root)["timeout_sec"], default)
+                self.assertEqual(schema.validate_call({**raw, "timeout_sec": None}, root=self.root)["timeout_sec"], default)
+                for explicit in (30, 3600):
+                    validated = schema.validate_call({**raw, "timeout_sec": explicit}, root=self.root)
+                    self.assertEqual(validated["timeout_sec"], explicit)
+                for invalid in (29, 3601, True):
+                    with self.assertRaises(ValueError):
+                        schema.validate_call({**raw, "timeout_sec": invalid}, root=self.root)
+
+    def test_post_call_timeout_defaults_and_override(self) -> None:
+        for runner_cli, default in (("codex", 900), ("cursor-cli", 600), ("api", 600)):
+            for flags, expected in (([], default), (["--timeout", "75"], 75)):
+                with self.subTest(cli=runner_cli, timeout=expected):
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        self.assertEqual(cli.main([
+                            "post", "call", "--from", "cursor-cli", "--to", "codex",
+                            "--cli", runner_cli, "--subject", "执行时限", "--force",
+                            "--input", str(self.task), "--output", str(self.output), *flags,
+                        ]), 0)
+                    _, message = schema.find_message(self.root, output.getvalue().splitlines()[0])
+                    self.assertEqual(message["call"]["timeout_sec"], expected)
+        self.assertIsNone(schema.project_completion_state("running", "accept"))
+        self.assertIsNone(schema.project_completion_state("pending", "accept"))
+        self.assertEqual(schema.project_completion_state("error", "accept"), "partial")
+
     def test_visibility_validation_and_related_call_inheritance(self) -> None:
         for raw in (None, ""):
             self.assertIsNone(schema.normalize_visibility(raw, strict=True))
@@ -1567,6 +1597,92 @@ class AvailabilityTests(CollabCase):
 
 
 class ReportFeedbackTests(CollabCase):
+    def test_error_report_summary_redacts_before_keeping_tail(self) -> None:
+        sensitive_value = "x" * 350 + "example-suffix"
+        stderr = "前置日志\n" * 100 + sensitive_value + "\nRan 34 tests\n\nOK"
+        with patch.dict(os.environ, {"COLLAB_TEST_SECRET": sensitive_value}):
+            summary = runners._extract_report_summary(
+                self.root, {"status": "error", "exit_code": 1}, stderr=stderr,
+            )
+        self.assertTrue(summary.startswith("..."))
+        self.assertTrue(summary.endswith("*** Ran 34 tests OK"))
+        self.assertNotIn("example-suffix", summary)
+
+    def test_timeout_report_summary_uses_duration_and_keeps_tail(self) -> None:
+        message = {
+            "status": "error",
+            "exit_code": 124,
+            "started_at": "2026-12-01T10:00:00+00:00",
+            "finished_at": "2026-12-01T10:08:02+00:00",
+            "call": {"timeout_sec": 900},
+        }
+        prefix = "执行超时 (482s, exit_code=124)"
+        self.assertEqual(runners._extract_report_summary(self.root, {**message, "stderr_tail": " 执行超时\n"}), prefix)
+        summary = runners._extract_report_summary(
+            self.root, message, stdout=json.dumps({"error": "前置日志 " * 100 + "Ran 34 tests OK"}),
+        )
+        self.assertTrue(summary.startswith(prefix + "：..."))
+        self.assertTrue(summary.endswith("Ran 34 tests OK"))
+        self.assertLessEqual(len(summary), runners._REPORT_SUMMARY_CHARS)
+        self.assertEqual(
+            runners._extract_report_summary(self.root, {**message, "finished_at": None}),
+            "执行超时 (900s, exit_code=124)",
+        )
+        self.assertEqual(
+            runners._extract_report_summary(self.root, {**message, "finished_at": None, "call": {"timeout_sec": True}}),
+            "执行超时 (exit_code=124)",
+        )
+
+    def test_context_and_summary_project_latest_review_of_timed_out_call(self) -> None:
+        call = self.post_call()
+        call_id = call["id"]
+        with patch.object(runners, "execute_call", return_value=(124, "", "执行超时")):
+            finished = runners.run_saved(self.root, call_id, force=True)
+        self.assertEqual(finished["status"], "error")
+        report, = schema.list_messages(self.root, kind="report")
+        report_id = report["id"]
+
+        def context() -> dict:
+            return mail.build_context(self.root, "default", "cursor-cli", load_ids=[call_id, report_id])
+
+        timeline = {row["id"]: row for row in context()["timeline"]}
+        self.assertEqual(timeline[call_id]["status_label"], "timeout")
+        self.assertEqual(timeline[report_id]["status_label"], "timeout")
+
+        # 同一秒的评价按完整 ID 决定先后。
+        for index, verdict in enumerate(("accept", "revise", "accept", "reject"), start=1):
+            with self.subTest(verdict=verdict), patch.object(schema, "now_iso", return_value="2026-12-02T00:00:00+00:00"):
+                schema.post_message(self.root, {
+                    "v": 1, "id": f"review-{index}", "kind": "review",
+                    "from": call["from"], "to": call["to"], "subject": "检查产出",
+                    "review": {"target_id": call_id, "verdict": verdict, "comment": "评价当前产出"},
+                })
+                partial = verdict == "accept"
+                projected = context()
+                timeline = {row["id"]: row for row in projected["timeline"]}
+                label = "timeout·部分完成" if partial else "timeout"
+                for message_id in (call_id, report_id):
+                    self.assertEqual(timeline[message_id]["status"], "error")
+                    self.assertEqual(timeline[message_id]["status_label"], label)
+                self.assertEqual(timeline[call_id]["latest_verdict"], verdict)
+                self.assertEqual(timeline[call_id]["completion_state"], "partial" if partial else None)
+                for loaded in projected["loaded"]:
+                    self.assertTrue(loaded["is_timeout"])
+                    self.assertEqual(loaded["completion_state"], "partial" if partial else None)
+                summary = projects.read_project_summary(self.root, "default")["text"]
+                self.assertIn(f"[历史 · {label}]", summary)
+
+                matches = mail.build_context(self.root, "default", "cursor-cli", kind="report", search="部分完成")
+                self.assertEqual(matches["matched"], int(partial))
+                if partial:
+                    self.assertEqual(matches["threads"][0]["latest_status"], label)
+
+        summary_path = self.root / "projects" / "default" / "summary.md"
+        summary_path.write_text("<!-- collab summary visibility v1 -->\n[历史 · error]\n", encoding="utf-8")
+        rebuilt = projects.read_project_summary(self.root, "default")
+        self.assertTrue(rebuilt["rebuilt"])
+        self.assertIn("[历史 · timeout]", rebuilt["text"])
+
     def test_private_call_report_inherits_visibility_and_cannot_widen(self) -> None:
         call = self.post_call(visibility="participants")
         with patch.object(runners, "execute_call", return_value=(0, "示例产出", "")):

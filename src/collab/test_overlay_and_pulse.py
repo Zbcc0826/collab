@@ -20,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from collab import availability, cli, pulse, runners, schema
+from collab import availability, cli, projects, pulse, runners, schema
 from collab.overlay import data as overlay_data
 from collab.overlay import server as overlay_server
 
@@ -78,6 +78,69 @@ class OverlayAndPulseCase(unittest.TestCase):
 
 
 class OverlayDataTests(OverlayAndPulseCase):
+    def test_timeout_and_latest_review_project_call_report_and_run_labels(self) -> None:
+        call = self._post_call()
+        now = "2026-12-01T00:00:00+00:00"
+
+        def timeout(*args, **kwargs):
+            nonlocal now
+            now = "2026-12-01T00:08:02+00:00"
+            return 124, "", "执行超时"
+
+        with patch.object(schema, "now_iso", side_effect=lambda: now), patch.object(runners, "execute_call", side_effect=timeout):
+            runners.run_saved(self.root, call["id"], managed=True, force=True)
+        report, = schema.list_messages(self.root, kind="report")
+
+        def rows() -> tuple[dict, dict]:
+            payload = overlay_data.build_messages_payload(self.root)
+            by_id = {m["id"]: m for m in payload["messages"]}
+            return by_id[call["id"]], by_id[report["id"]]
+
+        call_row, report_row = rows()
+        self.assertEqual(call_row["state_label"], "执行超时 (482s)")
+        self.assertTrue(call_row["is_timeout"])
+        self.assertFalse(call_row["accepted_partial"])
+        run, = call_row["runs"]
+        self.assertTrue(run["is_timeout"])
+        self.assertEqual(run["state_label"], "执行超时 (482s)")
+        self.assertEqual(report_row["state_label"], "执行超时 (482s)")
+        self.assertFalse(report_row["target_accepted_partial"])
+
+        def review(verdict: str, created_at: str) -> None:
+            with patch.object(schema, "now_iso", return_value=created_at):
+                schema.post_message(self.root, {
+                    "v": 1, "kind": "review", "from": call["from"], "to": call["to"], "subject": "审阅超时产出",
+                    "review": {"target_id": call["id"], "verdict": verdict, "comment": "评价当前产出"},
+                })
+
+        review("accept", "2026-12-01T09:00:00+00:00")
+        call_row, report_row = rows()
+        self.assertEqual(call_row["state"], "error")
+        self.assertEqual(call_row["state_label"], "部分完成（超时已 accept）")
+        self.assertEqual(call_row["completion_state"], "partial")
+        self.assertTrue(call_row["accepted_partial"])
+        self.assertEqual(report_row["status"], "error")
+        self.assertEqual(report_row["state"], "error")
+        self.assertEqual(report_row["state_label"], "执行超时 (482s)")
+        self.assertTrue(report_row["is_timeout"])
+        self.assertEqual(report_row["completion_state"], "partial")
+        self.assertEqual(report_row["target_latest_verdict"], "accept")
+        self.assertTrue(report_row["target_accepted_partial"])
+        filtered = overlay_data.build_messages_payload(self.root, status="error")
+        self.assertEqual(filtered["counts"]["error"], 1)
+        self.assertEqual([row["id"] for row in filtered["messages"]], [call["id"]])
+        summary = projects.read_project_summary(self.root, "default")["text"]
+        self.assertIn("[待 gemini 查收 · timeout·部分完成]", summary)
+        self.assertIn("[待查收 · timeout·部分完成]", summary)
+
+        # 评价按信封时间字符串排序，独立于浮层的 UTC 展示顺序。
+        review("reject", "2026-12-01T10:00:00+08:00")
+        call_row, report_row = rows()
+        self.assertEqual(call_row["state_label"], "执行超时 (482s)")
+        self.assertFalse(call_row["accepted_partial"])
+        self.assertEqual(report_row["target_latest_verdict"], "reject")
+        self.assertFalse(report_row["target_accepted_partial"])
+
     def test_cross_timezone_sort_dangling_target_unknown_state_and_rerun_cleanup(self) -> None:
         c1 = self._post_call(subject="较晚UTC+8")
         p1, m1 = schema.find_message(self.root, c1["id"])
@@ -350,7 +413,9 @@ class OverlayHttpTests(OverlayAndPulseCase):
         self.assertEqual(self._post_cancel({"id": review["id"]})[0], 400)
         result = self._post_cancel(body)
         self.assertEqual(result, (200, {"ok": True, "id": call["id"], "status": "cancelled"}))
-        self.assertEqual(overlay_data.build_messages_payload(self.root, status="cancelled")["messages"][0]["state_label"], "已中止")
+        cancelled, = overlay_data.build_messages_payload(self.root, status="cancelled")["messages"]
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(cancelled["state_label"], "部分完成（已 accept）")
 
     def test_cancel_http_reports_conflict_and_reprobes_cancelling_call(self):
         call = self._post_call()
@@ -683,6 +748,14 @@ class OverlayHttpTests(OverlayAndPulseCase):
         self.assertNotIn("counts.error ? 'state-err'", ui_text)
         self.assertNotIn("dot.className", ui_text)
         self.assertNotIn("innerHTML", ui_text)
+        self.assertIn("latestSt === 'error' && !latestCall.accepted_partial", ui_text)
+        self.assertIn("latestCall.state_label || latestSt || 'done'", ui_text)
+        for marker in (
+            ".msg.st-timeout", ".msg.st-partial", ".tag.st-timeout", ".tag.st-partial",
+            "m.accepted_partial", "m.target_accepted_partial", "部分完成 · 已 accept",
+        ):
+            self.assertIn(marker, ui_text)
+        self.assertLess(ui_text.index(".msg.st-timeout"), ui_text.index(".msg.st-partial"))
 
     def test_api_messages_kind_report_rendering(self) -> None:
         call = self._post_call(**{"from": "cursor-cli", "to": "codex", "subject": "浮层回执测试"})

@@ -66,6 +66,8 @@ TAG_LEN = 32
 TIMEOUT_MIN = 30
 TIMEOUT_MAX = 3600
 DEFAULT_TIMEOUT = 600
+CODEX_DEFAULT_TIMEOUT = 900
+CLI_DEFAULT_TIMEOUTS: dict[str, int] = {"codex": CODEX_DEFAULT_TIMEOUT}
 
 _ID_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
 
@@ -176,9 +178,13 @@ def _tags(value: Any) -> list[str]:
     return cleaned
 
 
-def _timeout(value: Any) -> int:
+def default_timeout_for_cli(cli: Any) -> int:
+    return CLI_DEFAULT_TIMEOUTS.get(str(cli or "").strip(), DEFAULT_TIMEOUT)
+
+
+def _timeout(value: Any, *, default: int = DEFAULT_TIMEOUT) -> int:
     if value in (None, ""):
-        return DEFAULT_TIMEOUT
+        return default
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError("timeout_sec 必须是整数")
     if not TIMEOUT_MIN <= value <= TIMEOUT_MAX:
@@ -265,7 +271,7 @@ def validate_call(
         "output_path": output_path,
         "cwd": cwd,
         "sandbox": sandbox,
-        "timeout_sec": _timeout(raw.get("timeout_sec")),
+        "timeout_sec": _timeout(raw.get("timeout_sec"), default=default_timeout_for_cli(cli)),
         "mode": mode or None,
         "model": model,
         "overwrite": bool(overwrite),
@@ -350,6 +356,19 @@ def get_run_record(message: dict[str, Any], run_id: str | None = None) -> dict[s
             if row.get("run_id") == active_id:
                 return row
     return runs[-1]
+
+
+def is_timeout_error(status: Any, exit_code: Any) -> bool:
+    return str(status or "") == "error" and type(exit_code) is int and exit_code == 124
+
+
+def project_completion_state(status: Any, latest_verdict: Any) -> str | None:
+    normalized = str(status or "")
+    if normalized == "done":
+        return "done"
+    if normalized in ("error", "cancelled", "unknown") and str(latest_verdict or "") == "accept":
+        return "partial"
+    return None
 
 
 def project_delivery_state(message: dict[str, Any], run: dict[str, Any] | None = None) -> str:

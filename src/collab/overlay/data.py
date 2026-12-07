@@ -31,6 +31,12 @@ CALL_STATE_LABELS = {
 }
 
 
+def _error_state_label(exit_code: int | None, duration_sec: int | None) -> str:
+    if type(exit_code) is int and exit_code == 124:
+        return f"执行超时 ({duration_sec}s)" if duration_sec is not None else "执行超时"
+    return CALL_STATE_LABELS["error"]
+
+
 def _parse_iso_epoch(raw: Any) -> float | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -132,6 +138,7 @@ def build_messages_payload(
     if project is not None:
         all_msgs = [item for item in all_msgs if projects.project_of(item) == project]
     by_id = {m["id"]: m for m in all_msgs}
+    latest_verdicts = mail._latest_verdicts_by_call(all_msgs)
     followup_activity: dict[str, dict[str, Any]] = {}
     rev_to_call: dict[str, str] = {}
     for m in all_msgs:
@@ -139,16 +146,16 @@ def build_messages_payload(
         if mkind == "review" and isinstance(m.get("review"), dict):
             tid = str(m["review"].get("target_id") or "")
             if tid:
-                act = followup_activity.setdefault(tid, {"reviews": 0, "replies": 0, "latest_verdict": None})
+                act = followup_activity.setdefault(
+                    tid, {"reviews": 0, "replies": 0, "latest_verdict": latest_verdicts.get(tid)}
+                )
                 act["reviews"] += 1
-                act["latest_verdict"] = m["review"].get("verdict")
                 rev_to_call[str(m.get("id") or "")] = tid
         elif mkind == "reply" and isinstance(m.get("reply"), dict):
             rid = str(m["reply"].get("target_id") or "")
             tid = rev_to_call.get(rid, "")
             if tid:
-                act = followup_activity.setdefault(tid, {"reviews": 0, "replies": 0, "latest_verdict": None})
-                act["replies"] += 1
+                followup_activity[tid]["replies"] += 1
 
     counts = {"total": len(all_msgs), **dict.fromkeys(schema.STATUS_FILTERS, 0), "unknown": 0}
     pickup_counts_by_from: dict[str, int] = {}
@@ -169,9 +176,16 @@ def build_messages_payload(
         if not acked_at and runs_list and run.get("run_id") == runs_list[-1].get("run_id"):
             acked_at = msg.get("followup_acked_at")
             acked_by = msg.get("followup_acked_by")
+        r_state = str(run.get("status") or msg.get("status") or "")
+        exit_val = run.get("exit_code")
+        r_exit = exit_val if isinstance(exit_val, int) else None
         return {
             "run_id": run.get("run_id"),
-            "status": str(run.get("status") or msg.get("status") or ""),
+            "status": r_state,
+            "state_label": (
+                _error_state_label(r_exit, dur) if r_state == "error" else CALL_STATE_LABELS.get(r_state, "状态未知")
+            ),
+            "is_timeout": schema.is_timeout_error(r_state, r_exit),
             "managed": bool(run.get("managed")),
             "delivery_state": dstate,
             "delivery_label": schema.DELIVERY_STATE_LABELS.get(dstate, ""),
@@ -179,7 +193,7 @@ def build_messages_payload(
             "started_at": r_started,
             "finished_at": r_finished,
             "duration_sec": dur,
-            "exit_code": run.get("exit_code") if isinstance(run.get("exit_code"), int) else None,
+            "exit_code": r_exit,
             "summary": runners._redact_summary(str(run.get("summary") or "")) if run.get("summary") else "",
             "artifact_available": bool(run.get("artifact_available")),
             "artifact_bytes": int(run.get("artifact_bytes") or 0),
@@ -311,7 +325,6 @@ def build_messages_payload(
             if started_epoch is not None and finished_epoch is not None and finished_epoch >= started_epoch:
                 duration_sec = int(round(finished_epoch - started_epoch))
             entry["state"] = state
-            entry["state_label"] = CALL_STATE_LABELS[state]
             entry["raw_status"] = item.get("status")
             entry["cli"] = call_block.get("cli") or ""
             entry["model"] = call_block.get("model")
@@ -349,9 +362,22 @@ def build_messages_payload(
                 cr["managed"] and cr["delivery_state"] == "awaiting_pickup" and cr["run_id"] != latest_rid
                 for cr in compact_runs
             )
-            entry["followup_activity"] = followup_activity.get(
+            act = followup_activity.get(
                 item["id"], {"reviews": 0, "replies": 0, "latest_verdict": None}
             )
+            entry["followup_activity"] = act
+            is_timeout = schema.is_timeout_error(state, entry["exit_code"])
+            comp = schema.project_completion_state(state, act.get("latest_verdict"))
+            accepted_partial = comp == "partial"
+            entry["is_timeout"] = is_timeout
+            entry["completion_state"] = comp
+            entry["accepted_partial"] = accepted_partial
+            if accepted_partial:
+                entry["state_label"] = "部分完成（超时已 accept）" if is_timeout else "部分完成（已 accept）"
+            elif state == "error":
+                entry["state_label"] = _error_state_label(entry["exit_code"], duration_sec)
+            else:
+                entry["state_label"] = CALL_STATE_LABELS[state]
         elif msg_kind == "review":
             rev = item.get("review") if isinstance(item.get("review"), dict) else {}
             tid = rev.get("target_id") or ""
@@ -381,11 +407,20 @@ def build_messages_payload(
                 rep_status = "unknown"
             entry["status"] = rep_status
             entry["state"] = rep_status
-            entry["state_label"] = CALL_STATE_LABELS.get(rep_status, "状态未知")
             exit_val = rep.get("exit_code")
             entry["exit_code"] = exit_val if isinstance(exit_val, int) and not isinstance(exit_val, bool) else None
             dur_val = rep.get("duration_sec")
             entry["duration_sec"] = dur_val if isinstance(dur_val, int) and not isinstance(dur_val, bool) else None
+            act = followup_activity.get(tid, {"reviews": 0, "replies": 0, "latest_verdict": None})
+            comp = schema.project_completion_state(rep_status, act.get("latest_verdict"))
+            entry["is_timeout"] = schema.is_timeout_error(rep_status, entry["exit_code"])
+            entry["completion_state"] = comp
+            entry["target_latest_verdict"] = act.get("latest_verdict")
+            entry["target_accepted_partial"] = comp == "partial"
+            entry["state_label"] = (
+                _error_state_label(entry["exit_code"], entry["duration_sec"])
+                if rep_status == "error" else CALL_STATE_LABELS.get(rep_status, "状态未知")
+            )
             entry["output_path"] = rep.get("output_path") or ""
             entry["summary"] = rep.get("summary") or ""
             entry["target_id"] = tid

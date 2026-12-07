@@ -216,6 +216,8 @@ body:not(.collapsed) #hud.narrow-bar #project{
 .msg.st-running{border:1px solid rgba(56,189,248,.65);animation:pulseBd 1.9s ease-in-out infinite;background:rgba(56,189,248,.055)}
 .msg.st-done{border-left:3px solid var(--green)}
 .msg.st-error{border-left:3px solid var(--red);background:rgba(248,113,113,.05)}
+.msg.st-timeout{border-left:3px solid #f59e0b;background:rgba(245,158,11,.055)}
+.msg.st-partial{border-left:3px solid #34d399;background:rgba(52,211,153,.045)}
 .msg.st-cancelled{opacity:.52;filter:grayscale(.9)}
 .msg.st-cancelled .m-title,.msg.st-cancelled .m-body{text-decoration:line-through}
 .av{
@@ -238,7 +240,9 @@ body:not(.collapsed) #hud.narrow-bar #project{
 .tag.st-starting,.tag.st-running{background:rgba(56,189,248,.18);border-color:rgba(56,189,248,.58);color:#7dd3fc;font-weight:600}
 .tag.st-done{background:rgba(52,211,153,.15);border-color:rgba(52,211,153,.48);color:#6ee7b7;font-weight:600}
 .tag.st-error{background:rgba(248,113,113,.16);border-color:rgba(248,113,113,.5);color:#fca5a5;font-weight:600}
-.tag.st-cancelling,.tag.st-cancelled{background:rgba(148,163,184,.14);border-color:rgba(148,163,184,.36);color:#94a3b8;font-weight:600}
+.tag.st-timeout{background:rgba(245,158,11,.16);border-color:rgba(251,191,36,.52);color:#fde68a;font-weight:600}
+.tag.st-partial{background:rgba(52,211,153,.14);border-color:rgba(251,191,36,.42);color:#a7f3d0;font-weight:600}
+.tag.st-cancelling:not(.st-partial),.tag.st-cancelled:not(.st-partial){background:rgba(148,163,184,.14);border-color:rgba(148,163,184,.36);color:#94a3b8;font-weight:600}
 .tag.dlv-running{background:rgba(34,211,238,.14);border-color:rgba(34,211,238,.52);color:#67e8f9;font-weight:600}
 .tag.dlv-pickup{background:rgba(217,119,6,.22);border-color:rgba(251,191,36,.62);color:#fef3c7;font-weight:600}
 .tag.dlv-acked{background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.32);color:#a7f3d0}
@@ -279,6 +283,8 @@ body:not(.collapsed) #hud.narrow-bar #project{
 .msg.kind-report.st-done{background:rgba(52,211,153,.06);border-color:rgba(52,211,153,.24);border-left:3px solid var(--green)}
 .msg.kind-report.st-error{background:rgba(248,113,113,.07);border-color:rgba(248,113,113,.28);border-left:3px solid var(--red)}
 .msg.kind-report.st-cancelled{background:rgba(148,163,184,.07);border-color:rgba(148,163,184,.26);border-left:3px solid #94a3b8;opacity:.78;filter:none}
+.msg.kind-report.st-timeout{border-left:3px solid #f59e0b;background:rgba(245,158,11,.055)}
+.msg.kind-report.st-partial{border-left:3px solid #34d399;background:rgba(52,211,153,.045)}
 .msg.kind-report.st-cancelled .m-title,.msg.kind-report.st-cancelled .m-body{text-decoration:none}
 .quote-ref{font-size:10.5px;color:var(--fg3);padding:3px 7px;border-radius:6px;background:rgba(255,255,255,.04);border-left:2px solid rgba(129,140,248,.5);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .msg.kind-report.st-done .quote-ref{border-left-color:rgba(52,211,153,.6)}
@@ -1415,10 +1421,10 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       }
     }
     const latestSt = latestCall ? String(latestCall.state || latestCall.status || '').toLowerCase() : '';
-    const nextState = latestSt === 'error' ? 'state-err'
+    const nextState = (latestSt === 'error' && !latestCall.accepted_partial) ? 'state-err'
       : (latestSt === 'running' || latestSt === 'starting') ? 'state-busy'
       : 'state-idle';
-    const dot = $('sdot');
+    const dot = document.querySelector('#sdot');
     if (dot) {
       dot.classList.remove('state-idle', 'state-busy', 'state-err');
       dot.classList.add(nextState);
@@ -1426,7 +1432,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     const brand = document.querySelector('.brand');
     if (brand) {
       brand.title = latestCall
-        ? `最新工单：${latestCall.subject || latestCall.id}（${latestSt || 'done'}）`
+        ? `最新工单：${latestCall.subject || latestCall.id}（${latestCall.state_label || latestSt || 'done'}）`
         : 'COLLAB · 暂无工单';
     }
 
@@ -1451,6 +1457,8 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       const kind = String(m.kind || 'call').toLowerCase();
       const dState = String(m.delivery_state || 'none');
       const card = el('article', `msg kind-${kind} st-${st}`);
+      if (m.is_timeout) card.classList.add('st-timeout');
+      if (m.accepted_partial || m.target_accepted_partial) card.classList.add('st-partial');
       card.append(makeAvatar(m.from));
 
       const mc = el('div', 'mc');
@@ -1463,10 +1471,11 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
         mh.append(el('span', 'tag verdict', String(verdict)));
         mh.append(el('span', 'tag sid', `#${m.target_short_id || m.short_id || String(m.id || '').slice(-8)}`));
       } else if (kind === 'report') {
-        mh.append(el('span', `tag st-${st}`, m.state_label || st));
+        mh.append(el('span', `tag st-${st}${m.is_timeout ? ' st-timeout' : ''}`, m.state_label || st));
+        if (m.target_accepted_partial) mh.append(el('span', 'tag st-partial', '部分完成 · 已 accept'));
         mh.append(el('span', 'tag sid', `#${m.target_short_id || m.short_id || String(m.id || '').slice(-8)}`));
       } else {
-        mh.append(el('span', `tag st-${st}`, m.state_label || kind));
+        mh.append(el('span', `tag st-${st}${m.accepted_partial ? ' st-partial' : (m.is_timeout ? ' st-timeout' : '')}`, m.state_label || kind));
         if (dState === 'running_async') {
           const elap = elapsedLabel(m.started_at);
           mh.append(el('span', 'tag dlv-running', elap ? `后台异步运行中 · ${elap}` : '后台异步运行中'));
