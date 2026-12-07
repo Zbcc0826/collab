@@ -30,7 +30,7 @@ _ID_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
 SUMMARY_FILENAME = "summary.md"
 _SUMMARY_VISIBILITY_MARKER = "<!-- collab summary visibility v1 -->"
-_SUMMARY_FORMAT_MARKER = "<!-- collab summary format v2 -->"
+_SUMMARY_FORMAT_MARKER = "<!-- collab summary format v3 -->"
 SUMMARY_DIRTY_FILENAME = ".summary.dirty"
 SUMMARY_LOCK_FILENAME = ".summary.lock"
 SUMMARY_MAX_BYTES = 16_384
@@ -602,6 +602,7 @@ def render_project_summary_md(
     from collab import mail, runners, schema
 
     by_id = {str(m["id"]): m for m in messages if m.get("id")}
+    accept_reviews = schema.initiator_accepts_by_call(messages)
     reviews_by_call: dict[str, list[dict[str, Any]]] = {}
     replies_by_review: dict[str, list[dict[str, Any]]] = {}
     for m in messages:
@@ -652,23 +653,24 @@ def render_project_summary_md(
         if managed_runs:
             for run in managed_runs:
                 rid = str(run.get("run_id") or "")
-                dstate = schema.project_delivery_state(m, run)
+                is_latest = run is managed_runs[-1]
+                dstate = schema.project_delivery_state(m, run, accept_reviews=accept_reviews.get(cid, ()))
                 rst = str(run.get("status") or st)
                 status_tag = _tag(rst, run.get("exit_code"))
                 snap = str(run.get("snapshot_id") or "-")
                 rsummary = "" if private else runners._redact_summary(str(run.get("summary") or ""))
                 fin = str(run.get("finished_at") or m.get("finished_at") or m.get("created_at") or "")
-                if dstate == "awaiting_pickup":
+                if is_latest and dstate == "awaiting_pickup":
                     awaiting_lines.append(
                         f"- `[{privacy_label}待 {frm} 查收 · {status_tag}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}"
                         + (f" — {rsummary}" if rsummary else "")
                     )
-                elif dstate == "running_async":
+                elif is_latest and dstate == "running_async":
                     running_lines.append(
                         f"- `[{privacy_label}后台异步运行中 · {rst}]` `{cid}` (run=`{rid}`) {frm} -> {to}: {subj}"
                     )
                 if rst in schema.TERMINAL_STATUSES:
-                    tag = "已查收" if dstate == "picked_up" else "待查收"
+                    tag = "已查收" if dstate == "picked_up" else ("待查收" if is_latest else "历史")
                     line = (
                         f"- `[{privacy_label}{tag} · {status_tag}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}"
                         + activity

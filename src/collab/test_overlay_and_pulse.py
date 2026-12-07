@@ -130,8 +130,8 @@ class OverlayDataTests(OverlayAndPulseCase):
         self.assertEqual(filtered["counts"]["error"], 1)
         self.assertEqual([row["id"] for row in filtered["messages"]], [call["id"]])
         summary = projects.read_project_summary(self.root, "default")["text"]
-        self.assertIn("[待 gemini 查收 · timeout·部分完成]", summary)
-        self.assertIn("[待查收 · timeout·部分完成]", summary)
+        self.assertNotIn("[待 gemini 查收 · timeout·部分完成]", summary)
+        self.assertIn("[已查收 · timeout·部分完成]", summary)
 
         # 评价按信封时间字符串排序，独立于浮层的 UTC 展示顺序。
         review("reject", "2026-12-01T10:00:00+08:00")

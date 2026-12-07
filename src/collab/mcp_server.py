@@ -24,7 +24,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from collab import adapters, availability, helper_models, mail, projects, registry, runners, schema
 
@@ -512,10 +512,11 @@ def format_run_brief(
     *,
     viewer: str | None = None,
     is_locked: bool = False,
+    accept_reviews: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """格式化单轮交付摘要记录（兼容受管轮次与历史非受管终态工单）。"""
     proj_id = projects.project_of(message)
-    delivery_state = schema.project_delivery_state(message, run)
+    delivery_state = schema.project_delivery_state(message, run, accept_reviews=accept_reviews)
     if run is not None:
         status = str(run.get("status") or message.get("status") or "")
         started_at = run.get("started_at") or message.get("started_at")
@@ -595,10 +596,7 @@ def format_run_brief(
         item["can_ack"] = bool(
             is_locked
             and message.get("from") == viewer
-            and run is not None
-            and run.get("managed")
-            and status in schema.TERMINAL_STATUSES
-            and not acked_at
+            and delivery_state == "awaiting_pickup"
         )
     return item
 
@@ -612,50 +610,51 @@ def collect_delivery_views(
     participant_only: bool = True,
 ) -> dict[str, list[dict[str, Any]]]:
     """收集可见范围内的待查收、后台运行中及最近交付轮次。"""
-    calls = schema.list_messages(root, kind="call")
+    messages = schema.list_messages(root)
+    accept_reviews = schema.initiator_accepts_by_call(messages)
     pending_rows: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
     active_rows: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
     recent_rows: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
 
-    for msg in calls:
+    for msg in messages:
+        if msg.get("kind") != "call":
+            continue
         proj_id = projects.project_of(msg)
         if allowed_projects is not None and proj_id not in allowed_projects:
             continue
         if participant_only and caller is not None and caller not in (msg.get("from"), msg.get("to")):
             continue
+        msg_id = str(msg.get("id") or "")
         runs = schema.get_call_runs(msg)
         managed_runs = [row for row in runs if row.get("managed")]
         if managed_runs:
             for run in managed_runs:
-                state = schema.project_delivery_state(msg, run)
-                brief = format_run_brief(msg, run, viewer=caller, is_locked=is_locked)
-                if state == "awaiting_pickup":
+                is_latest = run is managed_runs[-1]
+                brief = format_run_brief(
+                    msg, run, viewer=caller, is_locked=is_locked, accept_reviews=accept_reviews.get(msg_id, ()),
+                )
+                state = brief["delivery_state"]
+                if state in ("awaiting_pickup", "picked_up"):
                     key = (
                         str(run.get("finished_at") or msg.get("finished_at") or msg.get("created_at") or ""),
-                        str(msg.get("id") or ""),
+                        msg_id,
                         str(run.get("run_id") or ""),
                     )
-                    pending_rows.append((key, brief))
+                    if is_latest and state == "awaiting_pickup":
+                        pending_rows.append((key, brief))
                     recent_rows.append((key, brief))
-                elif state == "running_async":
+                elif is_latest and state == "running_async":
                     key = (
                         str(run.get("started_at") or run.get("created_at") or msg.get("created_at") or ""),
-                        str(msg.get("id") or ""),
+                        msg_id,
                         str(run.get("run_id") or ""),
                     )
                     active_rows.append((key, brief))
-                elif state == "picked_up":
-                    key = (
-                        str(run.get("finished_at") or msg.get("finished_at") or msg.get("created_at") or ""),
-                        str(msg.get("id") or ""),
-                        str(run.get("run_id") or ""),
-                    )
-                    recent_rows.append((key, brief))
         elif msg.get("status") in schema.TERMINAL_STATUSES:
             brief = format_run_brief(msg, None, viewer=caller, is_locked=is_locked)
             key = (
                 str(msg.get("finished_at") or msg.get("created_at") or ""),
-                str(msg.get("id") or ""),
+                msg_id,
                 "",
             )
             recent_rows.append((key, brief))
@@ -703,14 +702,15 @@ def paginate_pending_pickups(
 
 def _collect_related_feedback(
     root: Path,
-    msg_id: str,
-    proj_id: str,
+    message: dict[str, Any],
     run_id: str | None,
     run_rec: dict[str, Any] | None,
     *,
     viewer: str | None,
-) -> tuple[str, list[dict[str, Any]], int]:
-    """提取关联回执摘要与最新 5 条脱敏评价。"""
+) -> tuple[str, list[dict[str, Any]], int, list[dict[str, Any]]]:
+    """提取关联回执摘要、可见评价与交付状态所需的发起方验收。"""
+    msg_id = message["id"]
+    proj_id = projects.project_of(message)
     report_summary = str((run_rec or {}).get("summary") or "")
     report_id = (run_rec or {}).get("report_id")
     reports = schema.list_messages(root, kind="report", project=proj_id)
@@ -735,11 +735,12 @@ def _collect_related_feedback(
     reviews_all = [
         rev
         for rev in schema.list_messages(root, kind="review", project=proj_id)
-        if (viewer is None or schema.can_read_message(rev, viewer))
-        and isinstance(rev.get("review"), dict) and rev["review"].get("target_id") == msg_id
+        if isinstance(rev.get("review"), dict) and rev["review"].get("target_id") == msg_id
     ]
+    accepts = schema.initiator_accepts_by_call([message, *reviews_all]).get(msg_id, [])
+    reviews_visible = [rev for rev in reviews_all if viewer is None or schema.can_read_message(rev, viewer)]
     compact_reviews: list[dict[str, Any]] = []
-    for rev in reviews_all[-5:]:
+    for rev in reviews_visible[-5:]:
         rblk = rev.get("review") or {}
         comment_text, _ = redact_multiline(str(rblk.get("comment") or ""), limit=300)
         compact_reviews.append(
@@ -753,7 +754,7 @@ def _collect_related_feedback(
                 "comment": comment_text,
             }
         )
-    return redacted_report_summary, compact_reviews, len(reviews_all)
+    return redacted_report_summary, compact_reviews, len(reviews_visible), accepts
 
 
 def format_pickup_detail_text(detail: dict[str, Any]) -> str:
@@ -832,16 +833,15 @@ def build_pickup_detail(
                 run_id=actual_run_id,
             )
 
-    brief = format_run_brief(message, target_run, viewer=viewer, is_locked=is_locked)
     call_block = message.get("call") if isinstance(message.get("call"), dict) else {}
-    proj_id = projects.project_of(message)
 
     input_res = _read_safe_output(root, call_block.get("input_path"), limit=1_000)
     input_excerpt = str(input_res.get("text") or "") if input_res.get("available") else ""
-    report_summary, compact_reviews, reviews_total = _collect_related_feedback(
-        root, str(message["id"]), proj_id, actual_run_id, target_run,
+    report_summary, compact_reviews, reviews_total, accept_reviews = _collect_related_feedback(
+        root, message, actual_run_id, target_run,
         viewer=viewer if enforce_visibility else None,
     )
+    brief = format_run_brief(message, target_run, viewer=viewer, is_locked=is_locked, accept_reviews=accept_reviews)
 
     runner_log_excerpt = ""
     if target_run is not None and target_run.get("runner_log_path") and target_run.get("status") != "done":
@@ -895,7 +895,7 @@ def build_pickup_detail(
 
     detail: dict[str, Any] = {
         **brief,
-        "acked": bool(brief.get("acked_at")),
+        "acked": bool(brief.get("acked_at")) or brief["delivery_state"] == "picked_up",
         "input_excerpt": input_excerpt,
         "report_summary": report_summary,
         "reviews": compact_reviews,

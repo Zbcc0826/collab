@@ -250,7 +250,6 @@ body:not(.collapsed) #hud.narrow-bar #project{
 .tag.vis-private{display:inline-flex;align-items:center;gap:3px;background:rgba(100,116,139,.12);border-color:rgba(148,163,184,.34);color:#94a3b8}
 .tag.vis-private svg{width:10px;height:10px;flex-shrink:0;opacity:.9}
 .pickup-hint{font-size:10.5px;color:#fde68a;background:rgba(217,119,6,.12);border:1px solid rgba(251,191,36,.28);border-radius:6px;padding:3px 7px;line-height:1.4}
-.older-hint{font-size:10px;color:#cbd5e1;opacity:.85}
 #pickup-bar{
   flex-shrink:0;display:none;align-items:center;gap:6px;padding:5px 10px;overflow-x:auto;scrollbar-width:none;
   background:rgba(217,119,6,.11);border-bottom:1px solid rgba(251,191,36,.28);font-size:11px;color:#fef3c7;
@@ -784,7 +783,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
         state.pickupFromFilter = ch.id;
         updateFilterBtn();
         renderPickupBar();
-        renderMessages(state.allMessages);
+        renderMessages(state.allMessages, { scrollToBottom: true });
       });
       pNotice.append(pFilter);
       pop.append(pNotice);
@@ -1184,12 +1183,16 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   function openDeliveryDrawer(msg, initialRunId = null) {
     const runs = Array.isArray(msg?.runs) && msg.runs.length ? msg.runs : [msg];
     let selectedRun = (initialRunId && runs.find(r => r.run_id === initialRunId)) || runs[runs.length - 1];
+    const deliveryLabel = r => {
+      if (r.delivery_state === 'awaiting_pickup' && (r.superseded || r.run_id !== msg.run_id)) return '历史轮次';
+      return r.delivery_label || r.status || msg.state_label || '-';
+    };
     const renderBody = async () => {
       const wrap = el('div');
       if (runs.length > 1) {
         const tabs = el('div', 'qtabs');
         for (const r of [...runs].reverse()) {
-          const dLabel = r.delivery_label || r.status || '-';
+          const dLabel = deliveryLabel(r);
           const tab = el('button', `qtab${r.run_id === selectedRun.run_id ? ' on' : ''}`, `${String(r.run_id || '').slice(-8)} · ${dLabel}`);
           tab.type = 'button';
           tab.addEventListener('click', () => { selectedRun = r; renderBody(); });
@@ -1206,7 +1209,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       addRow('发起 -> 执行', `${msg.from} -> ${msg.to}`);
       addRow('轮次 run_id', runId || '（历史旧轮）');
       addRow('快照 snapshot_id', snapId || '-');
-      addRow('交付状态', selectedRun?.delivery_label || selectedRun?.status || msg.state_label || '-');
+      addRow('交付状态', deliveryLabel(selectedRun));
       addRow('可见范围', msg.is_private ? '仅双方可见 (participants)' : '项目内可见 (project)');
       if (selectedRun?.acked_at) addRow('查收确认', `${selectedRun.acked_by || 'user'} @ ${selectedRun.acked_at}`);
       wrap.append(card);
@@ -1308,7 +1311,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       state.pickupFromFilter = '';
       updateFilterBtn();
       renderPickupBar();
-      renderMessages(state.allMessages);
+      renderMessages(state.allMessages, { scrollToBottom: true });
     });
     bar.append(allPill);
     for (const [agent, cnt] of entries) {
@@ -1318,7 +1321,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
         state.pickupFromFilter = state.pickupFromFilter === agent ? '' : agent;
         updateFilterBtn();
         renderPickupBar();
-        renderMessages(state.allMessages);
+        renderMessages(state.allMessages, { scrollToBottom: true });
       });
       bar.append(p);
     }
@@ -1349,7 +1352,9 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     const listWrap = el('div', 'rbar-list');
     for (const d of items.slice(0, 8)) {
       const row = el('div', 'rbar-item');
-      const dTag = d.delivery_state === 'awaiting_pickup' ? `待${d.from}查收` : (d.delivery_state === 'picked_up' ? '已查收' : (d.status || '终态'));
+      let dTag = d.status || '终态';
+      if (d.delivery_state === 'picked_up') dTag = '已查收';
+      else if (d.delivery_state === 'awaiting_pickup') dTag = d.superseded ? '历史轮次' : `待${d.from}查收`;
       const act = d.followup_activity || {};
       const actTxt = (act.reviews || act.replies) ? ` · 评${act.reviews || 0}/回${act.replies || 0}` : '';
       row.append(el('span', 'rbar-meta', `[${dTag}] ${d.from}->${d.to} · ${d.subject || d.short_id}${actTxt}`));
@@ -1386,7 +1391,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     return av;
   }
 
-  function renderMessages(list) {
+  function renderMessages(list, { scrollToBottom = false } = {}) {
     state.allMessages = Array.isArray(list) ? list : [];
     const counts = { pending: 0, starting: 0, running: 0, done: 0, error: 0, cancelling: 0, cancelled: 0 };
     for (const m of state.allMessages) {
@@ -1437,19 +1442,22 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     }
 
     const visibleList = state.pickupFromFilter
-      ? state.allMessages.filter(m => m.kind === 'call' && m.from === state.pickupFromFilter && (m.delivery_state === 'awaiting_pickup' || m.has_unacked_older_runs))
+      ? state.allMessages.filter(m => m.kind === 'call' && m.from === state.pickupFromFilter && m.delivery_state === 'awaiting_pickup')
       : state.allMessages;
+    if (state.pickupFromFilter && state.viewer) {
+      visibleList.sort((a, b) => (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0));
+    }
 
     const feed = $('feed');
     const keepBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 28;
     feed.replaceChildren();
-    if (!visibleList.length) { feed.append(el('div', 'empty', '暂无符合条件的协作消息')); return; }
+    if (!visibleList.length) feed.append(el('div', 'empty', '暂无符合条件的协作消息'));
 
     const now = Date.now();
     const laneName = { received: '收到', sent: '发出', other: '项目里其他人的往来' };
     let lastLane = '';
     for (const m of visibleList) {
-      if (state.viewer && m.lane && m.lane !== lastLane) {
+      if (state.viewer && !state.pickupFromFilter && m.lane && m.lane !== lastLane) {
         lastLane = m.lane;
         feed.append(el('div', 'lane-h', laneName[m.lane] || m.lane));
       }
@@ -1508,9 +1516,6 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       if (kind === 'call' && dState === 'awaiting_pickup') {
         mc.append(el('div', 'pickup-hint', `${m.to} 已完成/结束 ${m.from} 派发的任务（状态：${m.state_label || st}），请切回 ${m.from} 会话查收或确认`));
       }
-      if (kind === 'call' && m.has_unacked_older_runs) {
-        mc.append(el('div', 'older-hint', '另含未确认的历史运行轮次，点击「交付」可切换轮次查看'));
-      }
 
       if (kind === 'report') {
         const refLabel = m.target_subject || m.target_short_id || m.target_id || '';
@@ -1540,7 +1545,8 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
         const bTask = el('button', 'cbtn', '任务'); bTask.type = 'button';
         bTask.addEventListener('click', () => openPreview(m.id, 'input', '任务'));
         const bOut = el('button', 'cbtn', '产出'); bOut.type = 'button';
-        bOut.addEventListener('click', () => openPreview(m.id, m.run_id ? 'snapshot' : 'output', '产出', m.run_id || null));
+        const activeRunId = m.active_run_id || m.run_id;
+        bOut.addEventListener('click', () => openPreview(m.id, activeRunId ? 'snapshot' : 'output', '产出', activeRunId || null));
         acts.append(bTask, bOut);
         if ((Array.isArray(m.runs) && m.runs.length) || ['done', 'error', 'cancelled'].includes(st)) {
           const bDlv = el('button', 'cbtn', dState === 'awaiting_pickup' ? '查收/确认' : '交付');
@@ -1589,7 +1595,8 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
           error.textContent = '';
           bCan.disabled = true; bCan.className = 'cbtn danger'; bCan.textContent = busyLabel;
           try {
-            const cancelPayload = m.run_id ? { id: m.id, run_id: m.run_id } : { id: m.id };
+            const runId = m.active_run_id || m.run_id;
+            const cancelPayload = runId ? { id: m.id, run_id: runId } : { id: m.id };
             const response = await fetch('/api/cancel', {
               method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cancelPayload)
             });
@@ -1612,7 +1619,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       card.append(mc);
       feed.append(card);
     }
-    if (keepBottom) feed.scrollTop = feed.scrollHeight;
+    if (scrollToBottom || keepBottom) feed.scrollTop = feed.scrollHeight;
   }
 
   function fillProjectControls() {

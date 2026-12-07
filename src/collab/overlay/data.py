@@ -139,6 +139,14 @@ def build_messages_payload(
         all_msgs = [item for item in all_msgs if projects.project_of(item) == project]
     by_id = {m["id"]: m for m in all_msgs}
     latest_verdicts = mail._latest_verdicts_by_call(all_msgs)
+    accept_reviews = schema.initiator_accepts_by_call(all_msgs)
+    matching_ids = {
+        item["id"] for item in all_msgs
+        if (not to or item.get("to") == to)
+        and (not sender or item.get("from") == sender)
+        and (not kind or item.get("kind") == kind)
+        and (not status or (item.get("kind") == "call" and normalize_call_state(item.get("status")) == status))
+    }
     followup_activity: dict[str, dict[str, Any]] = {}
     rev_to_call: dict[str, str] = {}
     for m in all_msgs:
@@ -164,7 +172,7 @@ def build_messages_payload(
     recent_deliveries_rows: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
 
     def _compact_run(msg: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
-        dstate = schema.project_delivery_state(msg, run)
+        dstate = schema.project_delivery_state(msg, run, accept_reviews=accept_reviews.get(msg["id"], ()))
         r_started = run.get("started_at") or msg.get("started_at")
         r_finished = run.get("finished_at") or msg.get("finished_at")
         rs_ep = _parse_iso_epoch(r_started)
@@ -221,8 +229,7 @@ def build_messages_payload(
             for r in managed_runs:
                 cr = _compact_run(m, r)
                 dstate = cr["delivery_state"]
-                if dstate in delivery_counts:
-                    delivery_counts[dstate] += 1
+                is_latest = r is managed_runs[-1]
                 brief = {
                     "id": m["id"],
                     "short_id": m["id"][-8:],
@@ -231,14 +238,17 @@ def build_messages_payload(
                     "from": m["from"],
                     "to": m["to"],
                     "cli": cblk.get("cli") or "",
+                    "superseded": not is_latest,
                     "followup_activity": act,
                     **cr,
                 }
                 fin = str(cr.get("finished_at") or m.get("created_at") or "")
                 key = (fin, m["id"], str(cr.get("run_id") or ""))
-                if dstate == "awaiting_pickup":
+                if is_latest and dstate == "awaiting_pickup" and m["id"] in matching_ids:
                     pickup_counts_by_from[m["from"]] = pickup_counts_by_from.get(m["from"], 0) + 1
                     pending_pickups_rows.append((key, brief))
+                elif dstate in ("running_async", "picked_up"):
+                    delivery_counts[dstate] += 1
                 if cr["status"] in schema.TERMINAL_STATUSES:
                     recent_deliveries_rows.append((key, brief))
         elif st in schema.TERMINAL_STATUSES:
@@ -277,22 +287,14 @@ def build_messages_payload(
                 )
             )
 
+    delivery_counts["awaiting_pickup"] = len(pending_pickups_rows)
     pending_pickups_rows.sort(key=lambda tup: tup[0], reverse=True)
     recent_deliveries_rows.sort(key=lambda tup: tup[0], reverse=True)
 
     rendered: list[dict[str, Any]] = []
     for item in all_msgs:
-        if to and item.get("to") != to:
+        if item["id"] not in matching_ids:
             continue
-        if sender and item.get("from") != sender:
-            continue
-        if kind and item.get("kind") != kind:
-            continue
-        if status:
-            if item.get("kind") != "call":
-                continue
-            if normalize_call_state(item.get("status")) != status:
-                continue
 
         msg_kind = item["kind"]
         visibility = schema.effective_visibility(item)
@@ -346,8 +348,10 @@ def build_messages_payload(
             runs_raw = schema.get_call_runs(item)
             compact_runs = [_compact_run(item, r) for r in runs_raw]
             entry["runs"] = compact_runs
-            latest_run_raw = schema.get_run_record(item)
-            latest_run = _compact_run(item, latest_run_raw) if latest_run_raw is not None else None
+            latest_run = next((r for r in reversed(compact_runs) if r["managed"]), None)
+            if latest_run is None and compact_runs:
+                active_id = entry["active_run_id"]
+                latest_run = next((r for r in compact_runs if r["run_id"] == active_id), compact_runs[-1])
             entry["run_id"] = latest_run["run_id"] if latest_run else None
             entry["snapshot_id"] = latest_run["snapshot_id"] if latest_run else None
             entry["delivery_state"] = latest_run["delivery_state"] if latest_run else "none"
@@ -357,11 +361,6 @@ def build_messages_payload(
             entry["runner_log_path"] = latest_run["runner_log_path"] if latest_run else None
             entry["artifact_available"] = latest_run["artifact_available"] if latest_run else bool(call_block.get("output_path"))
             entry["summary"] = latest_run["summary"] if latest_run else ""
-            latest_rid = entry["run_id"]
-            entry["has_unacked_older_runs"] = any(
-                cr["managed"] and cr["delivery_state"] == "awaiting_pickup" and cr["run_id"] != latest_rid
-                for cr in compact_runs
-            )
             act = followup_activity.get(
                 item["id"], {"reviews": 0, "replies": 0, "latest_verdict": None}
             )

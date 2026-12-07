@@ -12,7 +12,7 @@ import re
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from collab import adapters, projects, registry
 
@@ -374,6 +374,10 @@ def get_run_record(message: dict[str, Any], run_id: str | None = None) -> dict[s
     return runs[-1]
 
 
+def get_latest_managed_run(message: dict[str, Any]) -> dict[str, Any] | None:
+    return next((run for run in reversed(get_call_runs(message)) if run.get("managed")), None)
+
+
 def is_timeout_error(status: Any, exit_code: Any) -> bool:
     return str(status or "") == "error" and type(exit_code) is int and exit_code == 124
 
@@ -387,12 +391,53 @@ def project_completion_state(status: Any, latest_verdict: Any) -> str | None:
     return None
 
 
-def project_delivery_state(message: dict[str, Any], run: dict[str, Any] | None = None) -> str:
-    """唯一读路径交付状态投影：由 status 与 acked_at 投影，不依赖持久化多态枚举。"""
+def initiator_accepts_by_call(messages: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    calls = {m["id"]: m for m in messages if m.get("kind") == "call" and isinstance(m.get("id"), str)}
+    accepts: dict[str, list[dict[str, Any]]] = {}
+    for message in messages:
+        review = message.get("review")
+        if message.get("kind") != "review" or not isinstance(review, dict) or review.get("verdict") != "accept":
+            continue
+        target_id = review.get("target_id")
+        call = calls.get(target_id) if isinstance(target_id, str) else None
+        if call and call.get("from") and message.get("from") == call["from"] and (
+            projects.project_of(message) == projects.project_of(call)
+        ):
+            accepts.setdefault(call["id"], []).append(message)
+    return accepts
+
+
+def _accept_covers_run(message: dict[str, Any], run: dict[str, Any], review: dict[str, Any]) -> bool:
+    run_ids = review.get("accepted_run_ids")
+    if isinstance(run_ids, list):
+        return run.get("run_id") in run_ids
+
+    from collab.availability import _parse_iso_dt
+
+    accepted_at = _parse_iso_dt(review.get("created_at"))
+    if accepted_at is None:
+        return False
+    finished_at = _parse_iso_dt(run.get("finished_at"))
+    if (finished_at is None and message.get("status") in TERMINAL_STATUSES
+            and run.get("run_id") == (get_run_record(message) or {}).get("run_id")):
+        finished_at = _parse_iso_dt(message.get("finished_at"))
+    # 旧轮次没有结束时间时，至少排除验收之后启动的重跑。
+    run_at = (finished_at or _parse_iso_dt(run.get("started_at"))
+              or _parse_iso_dt(run.get("created_at")) or _parse_iso_dt(message.get("created_at")))
+    return run_at is None or accepted_at >= run_at
+
+
+def project_delivery_state(
+    message: dict[str, Any],
+    run: dict[str, Any] | None = None,
+    *,
+    accept_reviews: Sequence[dict[str, Any]] = (),
+) -> str:
+    """由受管轮次状态、确认记录与原发起方验收投影交付态。"""
     if message.get("kind") != "call":
         return "none"
     runs = get_call_runs(message)
-    target = run if run is not None else get_run_record(message)
+    target = run if run is not None else get_latest_managed_run(message)
     if target is None or not target.get("managed"):
         return "none"
     run_status = target.get("status")
@@ -402,7 +447,9 @@ def project_delivery_state(message: dict[str, Any], run: dict[str, Any] | None =
         acked = target.get("acked_at")
         if not acked and runs and target.get("run_id") == runs[-1].get("run_id"):
             acked = message.get("followup_acked_at")
-        return "picked_up" if acked else "awaiting_pickup"
+        if acked or any(_accept_covers_run(message, target, review) for review in accept_reviews):
+            return "picked_up"
+        return "awaiting_pickup"
     return "none"
 
 
@@ -501,6 +548,7 @@ def validate_envelope(raw: Any, agents=None) -> dict[str, Any]:
         "visibility",
         "call",
         "review",
+        "accepted_run_ids",
         "reply",
         "report",
         "status",
@@ -549,14 +597,18 @@ def validate_envelope(raw: Any, agents=None) -> dict[str, Any]:
     return message
 
 
-def _prepare_message(raw: dict[str, Any], root: Path, *, new: bool) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """校验并组装留言（只读，不落盘），必要时返回待生成的项目托管附件描述。"""
+def _prepare_message(
+    raw: dict[str, Any], root: Path, *, new: bool,
+) -> tuple[dict[str, Any], dict[str, Any] | None, Path | None]:
+    """校验并组装留言，返回待生成的托管附件描述及待确认查收的工单路径。"""
     agents = registry.read(root)
     message = validate_envelope(raw, agents)
     if new and any(not agents[message[k]]["enabled"] for k in ("from", "to")):
         raise ValueError("Agent 已停用")
     if new and RUN_FIELDS.intersection(raw):
         raise ValueError("外部投递不能指定运行或中止字段")
+    if new and "accepted_run_ids" in raw:
+        raise ValueError("外部投递不能指定已验收轮次")
     if new:
         message["id"] = message["id"] or new_id(message["from"], message["kind"])
         message["created_at"] = now_iso()
@@ -570,6 +622,7 @@ def _prepare_message(raw: dict[str, Any], root: Path, *, new: bool) -> tuple[dic
     kind = message["kind"]
     target: dict[str, Any] | None = None
     pending_artifact: dict[str, Any] | None = None
+    accept_target: Path | None = None
     if kind == "call":
         if "review" in raw or "reply" in raw or "report" in raw:
             raise ValueError("call 留言不能同时带 review、reply 或 report")
@@ -619,7 +672,7 @@ def _prepare_message(raw: dict[str, Any], root: Path, *, new: bool) -> tuple[dic
         if "call" in raw or "reply" in raw or "report" in raw:
             raise ValueError("review 留言不能同时带 call、reply 或 report")
         review = validate_review(raw.get("review"))
-        _path, target = find_message(root, review["target_id"])
+        target_path, target = find_message(root, review["target_id"])
         if target.get("kind") != "call":
             raise ValueError("评价只能指向一条 kind=call 的留言")
         call = target.get("call") or {}
@@ -632,6 +685,16 @@ def _prepare_message(raw: dict[str, Any], root: Path, *, new: bool) -> tuple[dic
         message["review"] = review
         message["relates_to"] = message["relates_to"] or review["target_id"]
         _resolve_project(message, raw, root, target, new)
+        if new and review["verdict"] == "accept" and message["from"] == target.get("from"):
+            # 同一秒内完成的后续重跑也不能继承本次验收。
+            message["accepted_run_ids"] = [
+                run["run_id"] for run in get_call_runs(target)
+                if run.get("managed") and run.get("status") in TERMINAL_STATUSES
+            ]
+            if message["accepted_run_ids"]:
+                accept_target = target_path
+        elif not new and "accepted_run_ids" in raw:
+            message["accepted_run_ids"] = raw["accepted_run_ids"]
     elif kind == "reply":
         if "call" in raw or "review" in raw or "report" in raw:
             raise ValueError("reply 留言不能同时带 call、review 或 report")
@@ -660,12 +723,12 @@ def _prepare_message(raw: dict[str, Any], root: Path, *, new: bool) -> tuple[dic
         message["relates_to"] = message["relates_to"] or report["target_id"]
         _resolve_project(message, raw, root, target, new)
     _resolve_visibility(message, raw, root, target, new)
-    return message, pending_artifact
+    return message, pending_artifact, accept_target
 
 
 def assemble_message(raw: dict[str, Any], root: Path, *, new: bool) -> dict[str, Any]:
     """把外部 JSON 收成可落盘的留言，并核对评价对象确实存在。"""
-    message, _ = _prepare_message(raw, root, new=new)
+    message, _, _ = _prepare_message(raw, root, new=new)
     return message
 
 
@@ -877,7 +940,7 @@ def post_message(root: Path, raw: dict[str, Any]) -> dict[str, Any]:
     """校验并写入收件人的 inbox；若省略了任务/产出路径则原子落盘到项目托管附件目录。"""
     with registry.transaction(root):
         ensure_inboxes(root)
-        message, pending = _prepare_message(raw, root, new=True)
+        message, pending, accept_target = _prepare_message(raw, root, new=True)
         path = message_path(root, message)
         if path.exists() or any(item.stem == message["id"] for item in iter_message_files(root)):
             raise ValueError(f"留言 id 已存在：{message['id']}")
@@ -907,5 +970,28 @@ def post_message(root: Path, raw: dict[str, Any]) -> dict[str, Any]:
                 except OSError:
                     pass
             raise
+    if accept_target is not None:
+        _ack_accepted_runs(root, accept_target, message)
     mark_summary_dirty(root, message["project"])
     return message
+
+
+def _ack_accepted_runs(root: Path, path: Path, review: dict[str, Any]) -> None:
+    from collab import runners
+
+    try:
+        with runners._locked_message(path, root=root) as call:
+            if (call.get("kind") != "call" or call.get("id") != review["review"]["target_id"]
+                    or call.get("from") != review["from"]):
+                return
+            changed = False
+            for run in get_call_runs(call):
+                if (run["run_id"] in review["accepted_run_ids"] and run.get("managed")
+                        and run.get("status") in TERMINAL_STATUSES and not run.get("acked_at")):
+                    run.update(acked_at=review["created_at"], acked_by=review["from"])
+                    changed = True
+            if changed:
+                write_message(path, call)
+    except (OSError, ValueError, runners.RunConflict):
+        # 评价已原子落盘。确认写入失败时，读路径仍可从这条评价恢复交付态。
+        pass
