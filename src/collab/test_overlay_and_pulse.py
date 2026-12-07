@@ -10,6 +10,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -18,9 +19,10 @@ import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlencode
 from unittest.mock import patch
 
-from collab import availability, cli, projects, pulse, runners, schema
+from collab import availability, cli, projects, pulse, runners, schema, worktrees
 from collab.overlay import data as overlay_data
 from collab.overlay import server as overlay_server
 
@@ -78,6 +80,54 @@ class OverlayAndPulseCase(unittest.TestCase):
 
 
 class OverlayDataTests(OverlayAndPulseCase):
+    def test_messages_project_saved_worktree_metadata_without_probing_git(self) -> None:
+        call = self._post_call()
+        pending = self._post_call()
+        legacy = self._post_call()
+        path, saved = schema.find_message(self.root, call["id"])
+        meta = {
+            "branch": "collab/test-run",
+            "base_ref": "HEAD",
+            "base_commit": "a" * 40,
+            "head_commit": "b" * 40,
+            "status": "active",
+            "dirty": True,
+            "changed_files": 3,
+            "commits_ahead": 1,
+            "path": str(self.root / "worktree"),
+            "repo_root": str(self.root / "repo"),
+            "effective_cwd": str(self.root / "worktree" / "subdir"),
+        }
+        saved["call"]["worktree"] = True
+        saved["worktree"] = dict(meta, branch="collab/older")
+        saved["runs"] = [{"run_id": "run-fixture", "managed": True, "worktree": meta}]
+        schema.write_message(path, saved)
+        path, saved = schema.find_message(self.root, pending["id"])
+        saved["call"].update(worktree=True, worktree_base="main")
+        schema.write_message(path, saved)
+        path, saved = schema.find_message(self.root, legacy["id"])
+        saved["worktree"] = dict(meta, status="removed")
+        schema.write_message(path, saved)
+
+        with patch.object(worktrees, "inspect_worktree") as inspect, patch.object(worktrees, "_run_git") as git:
+            rows = {row["id"]: row for row in overlay_data.build_messages_payload(self.root)["messages"]}
+        inspect.assert_not_called()
+        git.assert_not_called()
+        entry = rows[call["id"]]
+        expected = {key: value for key, value in meta.items() if key not in ("path", "repo_root", "effective_cwd")}
+        expected["enabled"] = True
+        self.assertEqual(entry["worktree"], expected)
+        self.assertEqual(entry["worktree_run_id"], "run-fixture")
+        self.assertEqual(entry["runs"][0]["worktree"], expected)
+        self.assertNotIn(str(self.root), json.dumps(rows))
+        self.assertEqual(rows[pending["id"]]["worktree"], {
+            "enabled": True, "branch": "", "base_ref": "main", "base_commit": "", "head_commit": "",
+            "status": "pending", "dirty": False, "changed_files": 0, "commits_ahead": 0,
+        })
+        self.assertIsNone(rows[pending["id"]]["worktree_run_id"])
+        self.assertEqual(rows[legacy["id"]]["worktree"], dict(expected, status="removed"))
+        self.assertIsNone(rows[legacy["id"]]["worktree_run_id"])
+
     def test_manual_inbox_report_projects_completion_and_timeout(self) -> None:
         for status, options, label, report_label in (
             ("done", [], "已完成", "已完成"),
@@ -404,6 +454,29 @@ class PulseTests(OverlayAndPulseCase):
 
 
 class OverlayHttpTests(OverlayAndPulseCase):
+    @contextlib.contextmanager
+    def _http_base(self):
+        with contextlib.ExitStack() as stack:
+            try:
+                srv = overlay_server.OverlayServer(self.root, 0, quiet=True)
+            except PermissionError:
+                port = 18790
+                # Exercise HTTP over a streaming socket when the test sandbox forbids binding.
+                def connect(connection):
+                    connection.sock, peer = socket.socketpair()
+                    def serve():
+                        with peer:
+                            handler = overlay_server.make_handler_class(self.root, quiet=True)
+                            handler(peer, ("127.0.0.1", 1), SimpleNamespace(server_address=("127.0.0.1", port)))
+                    threading.Thread(target=serve, daemon=True).start()
+                stack.enter_context(patch.object(http.client.HTTPConnection, "connect", connect))
+            else:
+                port = srv.server_address[1]
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                stack.callback(srv.server_close)
+                stack.callback(srv.shutdown)
+            yield f"http://127.0.0.1:{port}"
+
     def _post_cancel(self, body, headers=None):
         if headers is None:
             headers = ["Host: 127.0.0.1:18790", "Origin: http://127.0.0.1:18790"]
@@ -547,26 +620,7 @@ class OverlayHttpTests(OverlayAndPulseCase):
 
     def test_http_endpoints_host_origin_and_400_404(self) -> None:
         self._post_call(subject="HTTP冒烟")
-        with contextlib.ExitStack() as stack:
-            try:
-                srv = overlay_server.OverlayServer(self.root, 0, quiet=True)
-            except PermissionError:
-                port = 18790
-                # Keep urllib and the HTTP handler on a real streaming socket in restricted CI.
-                def connect(connection):
-                    connection.sock, peer = socket.socketpair()
-                    def serve():
-                        with peer:
-                            handler = overlay_server.make_handler_class(self.root, quiet=True)
-                            handler(peer, ("127.0.0.1", 1), SimpleNamespace(server_address=("127.0.0.1", port)))
-                    threading.Thread(target=serve, daemon=True).start()
-                stack.enter_context(patch.object(http.client.HTTPConnection, "connect", connect))
-            else:
-                port = srv.server_address[1]
-                threading.Thread(target=srv.serve_forever, daemon=True).start()
-                stack.callback(srv.server_close)
-                stack.callback(srv.shutdown)
-            base = f"http://127.0.0.1:{port}"
+        with self._http_base() as base:
             with urllib.request.urlopen(f"{base}/") as r:
                 self.assertEqual(r.status, 200)
                 self.assertEqual(r.read(), overlay_server.UI_HTML_PATH.read_bytes())
@@ -595,6 +649,85 @@ class OverlayHttpTests(OverlayAndPulseCase):
             with self.assertRaises(urllib.error.HTTPError) as cm403:
                 urllib.request.urlopen(req)
             self.assertEqual(cm403.exception.code, 403)
+
+    def test_worktree_diff_http_preview_and_errors(self) -> None:
+        repo = self.root / "repo"
+        repo.mkdir()
+        tracked_name = "tracked.txt"
+        marker = "fixture-value-" * 3
+        (repo / tracked_name).write_text("original\n", encoding="utf-8")
+
+        def edit(argv, *, cwd, **_kwargs):
+            worktree = Path(cwd)
+            (worktree / tracked_name).write_text(
+                f"changed\npassword={marker}\n" + "x" * 1500 + "\n", encoding="utf-8",
+            )
+            (worktree / "untracked.txt").touch()
+            return subprocess.CompletedProcess(argv, 0, "finished", "")
+
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}):
+            for args in (
+                ["init", "--template=", "--", "."],
+                ["add", "--", tracked_name],
+                ["-c", "user.name=Test Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "base", "--"],
+            ):
+                result = worktrees._run_git(repo, args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            call = self._post_call(call={
+                "cli": "codex", "input_path": str(self.task), "output_path": str(self.output),
+                "cwd": str(repo), "worktree": True,
+            })
+            executed = runners.run_saved(self.root, call["id"], runner=edit)
+            self.assertEqual(executed["status"], "done")
+            run_id = executed["runs"][0]["run_id"]
+            regular = self._post_call()
+            query = urlencode({"id": call["id"], "run_id": run_id})
+            with self._http_base() as base:
+                endpoint = f"{base}/api/worktree_diff"
+                with urllib.request.urlopen(f"{endpoint}?{query}", timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                    raw = response.read().decode("utf-8")
+                payload = json.loads(raw)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["call_id"], call["id"])
+                self.assertEqual(payload["run_id"], run_id)
+                self.assertEqual(payload["branch"], executed["worktree"]["branch"])
+                self.assertEqual(payload["changed_files"], 2)
+                self.assertEqual(payload["untracked_files"], ["untracked.txt"])
+                self.assertIn("+changed", payload["diff"])
+                self.assertIn("+password=***", payload["diff"])
+                self.assertNotIn(marker, raw)
+                self.assertNotIn(str(self.root), raw)
+                for key in ("path", "repo_root", "effective_cwd"):
+                    self.assertNotIn(key, payload)
+                with urllib.request.urlopen(f"{endpoint}?{query}&max_bytes=1", timeout=5) as response:
+                    limited = json.load(response)
+                self.assertTrue(limited["truncated"])
+                self.assertEqual(len(limited["diff"].encode("utf-8")), 1024)
+
+                for params, headers, status, error in (
+                    ("", {}, 400, "缺少 id 参数"),
+                    (urlencode({"id": regular["id"]}), {}, 400, "worktree"),
+                    ("id=missing-fixture", {}, 404, "找不到留言"),
+                    (query, {"Origin": "https://example.invalid"}, 403, "禁止跨域"),
+                    (query, {"Host": "example.invalid"}, 403, "非法 Host"),
+                    *((f"{query}&max_bytes={value}", {}, 400, "max_bytes") for value in ("", "0", "-1", "1.5", "bad")),
+                ):
+                    with self.subTest(params=params, headers=headers):
+                        request = urllib.request.Request(f"{endpoint}?{params}", headers=headers)
+                        with self.assertRaises(urllib.error.HTTPError) as cm:
+                            urllib.request.urlopen(request, timeout=5)
+                        self.assertEqual(cm.exception.code, status)
+                        with cm.exception as response:
+                            failure = json.load(response)
+                        self.assertFalse(failure["ok"])
+                        self.assertIn(error, failure["error"])
+
+    def test_worktree_preview_ui_contract(self) -> None:
+        ui_text = overlay_server.UI_HTML_PATH.read_text(encoding="utf-8")
+        for marker in ("wt-tag", "openWorktreeDiff", "/api/worktree_diff"):
+            self.assertIn(marker, ui_text)
+        self.assertNotIn("innerHTML", ui_text)
 
     def test_dynamic_agent_short_name_disabled_history_and_no_secret_leak(self) -> None:
         from collab import helper_models, registry

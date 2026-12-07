@@ -247,6 +247,8 @@ body:not(.collapsed) #hud.narrow-bar #project{
 .tag.dlv-pickup{background:rgba(217,119,6,.22);border-color:rgba(251,191,36,.62);color:#fef3c7;font-weight:600}
 .tag.dlv-acked{background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.32);color:#a7f3d0}
 .tag.manual-tag{background:rgba(148,163,184,.12);border-color:rgba(148,163,184,.38);color:#cbd5e1}
+.tag.wt-tag{background:rgba(45,212,191,.14);border-color:rgba(45,212,191,.45);color:#5eead4;font-weight:600}
+.tag.wt-tag.wt-dim{background:rgba(100,116,139,.12);border-color:rgba(148,163,184,.34);color:#94a3b8;font-weight:500}
 .tag.vis-private{display:inline-flex;align-items:center;gap:3px;background:rgba(100,116,139,.12);border-color:rgba(148,163,184,.34);color:#94a3b8}
 .tag.vis-private svg{width:10px;height:10px;flex-shrink:0;opacity:.9}
 .pickup-hint{font-size:10.5px;color:#fde68a;background:rgba(217,119,6,.12);border:1px solid rgba(251,191,36,.28);border-radius:6px;padding:3px 7px;line-height:1.4}
@@ -1160,6 +1162,44 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     }
   }
 
+  async function openWorktreeDiff(id, runId = null) {
+    const loading = el('div', 'mpre', '加载中…');
+    openModal('Worktree Diff #' + String(id).slice(-6), loading);
+    const content = $('mcontent');
+    try {
+      const qp = new URLSearchParams({ id });
+      if (runId) qp.set('run_id', runId);
+      const r = await fetch(`/api/worktree_diff?${qp}`);
+      const data = await r.json();
+      if (!r.ok || !data.ok) throw new Error(data.error || `HTTP ${r.status}`);
+      if (content.firstChild !== loading) return;
+
+      const meta = el('div', 'qcard mpre');
+      meta.append(
+        el('div', '', `分支 ${data.branch || '-'}`),
+        el('div', '', `基准 → 当前提交：${data.base_commit || '-'} → ${data.head_commit || '-'}`),
+        el('div', '', `变更文件 ${data.changed_files} · 领先提交 ${data.commits_ahead}`),
+        el('div', '', `未跟踪文件：${data.untracked_files.join('、') || '无'}`)
+      );
+      const diff = data.diff || '';
+      const acts = el('div', 'm-acts');
+      const copy = el('button', 'cbtn', '复制 Diff');
+      copy.type = 'button';
+      copy.disabled = !diff;
+      copy.addEventListener('click', async () => {
+        await copyText(diff);
+        copy.textContent = '已复制';
+      });
+      acts.append(copy);
+      if (data.truncated) acts.append(el('span', 'mpre', 'Diff 已截断'));
+      content.replaceChildren(meta, acts, el('pre', 'mpre', diff || '（当前 worktree 相对基准提交无差异）'));
+    } catch (err) {
+      if (content.firstChild === loading) {
+        content.replaceChildren(el('pre', 'mpre', `Diff 加载失败：${err.message}`));
+      }
+    }
+  }
+
   async function openProjectSummary(refreshFlag = false) {
     const projId = state.project || 'default';
     openModal(`项目摘要 · ${projId}`, el('div', 'mpre', '生成摘要中…'));
@@ -1568,6 +1608,13 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
           mh.append(el('span', 'tag manual-tag', m.cli ? '手动 · 待推进' : '收件箱 · 待处理'));
         }
       }
+      if (m.kind === 'call' && m.worktree && m.worktree.enabled) {
+        const { branch, base_ref, changed_files, commits_ahead, status } = m.worktree;
+        const suffix = status === 'removed' ? ' · 已清理' : status === 'missing' ? ' · 缺失' : '';
+        const badge = el('span', `tag wt-tag${suffix ? ' wt-dim' : ''}`, `WT · ${branch || '待创建'}${suffix}`);
+        badge.title = `基准: ${base_ref || '-'} | 变更: ${changed_files} | 领先提交: ${commits_ahead} | 状态: ${status}`;
+        mh.append(badge);
+      }
       // 仅双方可见徽标：缺 visibility 的历史留言亦保守按 participants 处理
       if (m.is_private || m.visibility === 'participants') {
         const vis = el('span', 'tag vis-private');
@@ -1621,6 +1668,12 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
         const activeRunId = m.active_run_id || m.run_id;
         bOut.addEventListener('click', () => openPreview(m.id, activeRunId ? 'snapshot' : 'output', '产出', activeRunId || null));
         acts.append(bTask, bOut);
+        if (m.worktree && m.worktree.branch && m.worktree.status === 'active') {
+          const bDiff = el('button', 'cbtn', 'Diff');
+          bDiff.type = 'button';
+          bDiff.addEventListener('click', () => openWorktreeDiff(m.id, m.worktree_run_id || m.run_id || null));
+          acts.append(bDiff);
+        }
         if ((Array.isArray(m.runs) && m.runs.length) || ['done', 'error', 'cancelled'].includes(st)) {
           const bDlv = el('button', 'cbtn', dState === 'awaiting_pickup' ? '查收/确认' : '交付');
           bDlv.type = 'button';

@@ -283,6 +283,24 @@ def _excerpt_file(root: Path, raw_path: Any) -> dict[str, Any] | None:
     }
 
 
+def _compact_worktree(message: dict[str, Any], *, include_paths: bool = False) -> dict[str, Any] | None:
+    wt = message.get("worktree")
+    for run in reversed(schema.get_call_runs(message)):
+        run_wt = run.get("worktree")
+        if isinstance(run_wt, dict) and run_wt:
+            wt = run_wt
+            break
+    call = message.get("call") if isinstance(message.get("call"), dict) else {}
+    if isinstance(wt, dict) and wt:
+        keys = ("branch", "base_ref", "status", "dirty", "changed_files", "commits_ahead")
+        if include_paths:
+            keys += ("path", "effective_cwd", "base_commit", "head_commit")
+        return {"enabled": True, **{key: wt.get(key) for key in keys}}
+    if call.get("worktree"):
+        return {"enabled": True, "status": "pending", "base_ref": str(call.get("worktree_base") or "")}
+    return None
+
+
 def _timeline_row(
     message: dict[str, Any], viewer: str, *, thread_id: str, latest_verdict: str | None = None,
     accept_reviews: Sequence[dict[str, Any]] = (),
@@ -316,6 +334,10 @@ def _timeline_row(
         row["is_timeout"] = schema.is_timeout_error(status, message.get("exit_code"))
         row["completion_state"] = schema.project_completion_state(status, latest_verdict)
         row["latest_verdict"] = latest_verdict
+        if readable:
+            wt = _compact_worktree(message)
+            if wt is not None:
+                row["worktree"] = wt
     return row
 
 
@@ -343,6 +365,9 @@ def _loaded_row(
         row["is_timeout"] = schema.is_timeout_error(row["status"], message.get("exit_code"))
         row["completion_state"] = schema.project_completion_state(row["status"], latest_verdict)
         row["latest_verdict"] = latest_verdict
+        wt = _compact_worktree(message, include_paths=True)
+        if wt is not None:
+            row["worktree"] = wt
         if call.get("cli") is not None:
             row["cli"] = call["cli"]
         row["work"] = [

@@ -14,8 +14,10 @@ from urllib.parse import urlsplit
 
 from collab import availability, helper_models, mail, projects, quota, runners, schema
 from collab import codex_probe
+from .. import worktrees
 
 PREVIEW_MAX_BYTES = 16_384
+DEFAULT_WORKTREE_DIFF_MAX_BYTES = worktrees.DEFAULT_DIFF_MAX_BYTES
 TOKENS_USED_RE = re.compile(r"tokens\s+used\s*[\r\n:]+\s*([\d,]+)", re.IGNORECASE)
 DEFAULT_DAILY_TOKENS_CACHE: Path | None = None
 
@@ -104,6 +106,34 @@ def _load_all_messages_checked(root: Path) -> list[dict[str, Any]]:
         rows.append((order_flag, epoch if epoch is not None else 0.0, msg_id, item))
     rows.sort(key=lambda tup: (tup[0], tup[1], tup[2]))
     return [tup[3] for tup in rows]
+
+
+def _compact_worktree(raw: Any, *, enabled: bool = False, base_ref: Any = None) -> dict[str, Any] | None:
+    if isinstance(raw, dict) and (raw.get("branch") or raw.get("status")):
+        return {
+            "enabled": True,
+            "branch": str(raw.get("branch") or ""),
+            "base_ref": str(raw.get("base_ref") or base_ref or ""),
+            "base_commit": str(raw.get("base_commit") or ""),
+            "head_commit": str(raw.get("head_commit") or ""),
+            "status": str(raw.get("status") or "active"),
+            "dirty": bool(raw.get("dirty")),
+            "changed_files": int(raw.get("changed_files") or 0),
+            "commits_ahead": int(raw.get("commits_ahead") or 0),
+        }
+    if enabled:
+        return {
+            "enabled": True,
+            "branch": "",
+            "base_ref": str(base_ref or ""),
+            "base_commit": "",
+            "head_commit": "",
+            "status": "pending",
+            "dirty": False,
+            "changed_files": 0,
+            "commits_ahead": 0,
+        }
+    return None
 
 
 def build_messages_payload(
@@ -210,6 +240,7 @@ def build_messages_payload(
             "runner_log_path": run.get("runner_log_path"),
             "acked_at": acked_at,
             "acked_by": acked_by,
+            "worktree": _compact_worktree(run.get("worktree")),
         }
 
     for m in all_msgs:
@@ -352,6 +383,15 @@ def build_messages_payload(
             if latest_run is None and compact_runs:
                 active_id = entry["active_run_id"]
                 latest_run = next((r for r in compact_runs if r["run_id"] == active_id), compact_runs[-1])
+            wt_enabled = bool(call_block.get("worktree"))
+            if latest_run and latest_run.get("worktree"):
+                entry["worktree"] = latest_run["worktree"]
+                entry["worktree_run_id"] = latest_run["run_id"]
+            else:
+                entry["worktree"] = _compact_worktree(
+                    item.get("worktree"), enabled=wt_enabled, base_ref=call_block.get("worktree_base"),
+                )
+                entry["worktree_run_id"] = None
             entry["run_id"] = latest_run["run_id"] if latest_run else None
             entry["snapshot_id"] = latest_run["snapshot_id"] if latest_run else None
             entry["delivery_state"] = latest_run["delivery_state"] if latest_run else "none"
@@ -445,6 +485,35 @@ def build_messages_payload(
         "pending_pickups": [item for _, item in pending_pickups_rows[:20]],
         "recent_deliveries": [item for _, item in recent_deliveries_rows[:16]],
         "messages": rendered,
+    }
+
+
+def read_worktree_diff(
+    root: Path, message_id: str, *, run_id: str | None = None,
+    max_bytes: int = DEFAULT_WORKTREE_DIFF_MAX_BYTES,
+) -> dict[str, Any]:
+    clamped = max(1024, min(max_bytes, DEFAULT_WORKTREE_DIFF_MAX_BYTES))
+    try:
+        info = worktrees.diff_worktree(root, message_id, run_id=run_id, max_bytes=clamped)
+    except ValueError as exc:
+        # schema.find_message reports a missing id as ValueError.
+        if str(exc) == f"找不到留言 {message_id}":
+            raise FileNotFoundError(str(exc)) from None
+        raise
+    return {
+        "ok": True,
+        "call_id": info["call_id"],
+        "run_id": info.get("run_id"),
+        "branch": info.get("branch") or "",
+        "base_ref": info.get("base_ref") or "",
+        "base_commit": info.get("base_commit") or "",
+        "head_commit": info.get("head_commit") or "",
+        "dirty": bool(info.get("dirty")),
+        "changed_files": int(info.get("changed_files") or 0),
+        "commits_ahead": int(info.get("commits_ahead") or 0),
+        "untracked_files": list(info.get("untracked_files") or []),
+        "diff": str(info.get("diff") or ""),
+        "truncated": bool(info.get("truncated")),
     }
 
 

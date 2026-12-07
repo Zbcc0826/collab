@@ -471,6 +471,13 @@ def build_guide(root: Path) -> dict[str, Any]:
                 f"{cli_path} post call --from <your_id> --to <target_id> "
                 "--cli <cli_id> --subject '<标题>' --prompt '<任务内容>'"
             ),
+            "post_call_worktree": (
+                f"{cli_path} post call --from <your_id> --to <target_id> "
+                "--cli <cli_id> --worktree --subject '<标题>' --prompt '<任务内容>'"
+            ),
+            "worktree_list": f"{cli_path} worktree list",
+            "worktree_diff": f"{cli_path} worktree diff <msg_id>",
+            "worktree_cleanup": f"{cli_path} worktree cleanup <msg_id>",
             "post_call_manual": (
                 f"{cli_path} post call --from <your_id> --to <target_id> "
                 "--cli <cli_id> --dispatch-mode manual --subject '<标题>' --prompt '<任务内容>'"
@@ -559,6 +566,11 @@ def format_guide_text(guide: dict[str, Any]) -> str:
             f"     {guide['onboarding']['check_inbox']}",
             f"     {guide['onboarding']['read_context']}",
             "     (仅需人工预审时加 --dispatch-mode manual；后台 watch --dispatch 会自动接单非 manual 工单；客户端取消等待 ≠ 中止任务)",
+            "  4b) 可选 Worktree 隔离执行，适用于本地 Git 仓库中的并行代码任务",
+            f"     {guide['onboarding']['post_call_worktree']}",
+            f"     {guide['onboarding']['worktree_list']}",
+            f"     {guide['onboarding']['worktree_diff']}",
+            f"     {guide['onboarding']['worktree_cleanup']}",
             f"  5) 可选：永久接入新会话自动发现（写入全局 Skill 与本地 stdio MCP；先预览再 --apply）:",
             f"     {guide['cli_path']} setup --client auto [--apply]",
             "     可用 --client custom 指定任意产品路径。",

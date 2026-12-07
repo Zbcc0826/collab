@@ -411,7 +411,7 @@ def make_handler_class(
 
             parsed = urlparse(self.path or "/")
             path = parsed.path
-            qs = parse_qs(parsed.query, keep_blank_values=False)
+            qs = parse_qs(parsed.query, keep_blank_values=path == "/api/worktree_diff")
             first = lambda key: (qs.get(key) or [None])[0]
 
             try:
@@ -487,6 +487,31 @@ def make_handler_class(
                         return
                     payload = overlay_data.read_safe_preview(root, msg_id, slot, run_id=first("run_id"))
                     self._send_json(200, payload)
+                    return
+
+                if path == "/api/worktree_diff":
+                    msg_id = first("id")
+                    if not msg_id:
+                        self._send_json(400, {"ok": False, "error": "缺少 id 参数"})
+                        return
+                    try:
+                        max_bytes_raw = first("max_bytes")
+                        max_bytes = overlay_data.DEFAULT_WORKTREE_DIFF_MAX_BYTES
+                        if max_bytes_raw is not None:
+                            if not max_bytes_raw.isdecimal():
+                                raise ValueError("max_bytes 必须是正整数")
+                            max_bytes = int(max_bytes_raw)
+                            if max_bytes <= 0:
+                                raise ValueError("max_bytes 必须是正整数")
+                        payload = overlay_data.read_worktree_diff(
+                            root, msg_id, run_id=first("run_id"), max_bytes=max_bytes,
+                        )
+                    except FileNotFoundError as exc:
+                        self._send_json(404, {"ok": False, "error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    else:
+                        self._send_json(200, payload)
                     return
 
                 if path == "/api/summary":

@@ -22,24 +22,30 @@
 
 默认工作区首次初始化时会自动内置成员：`cursor-cli`、`codex`、`agy`、`gemini`（见 `src/collab/registry.py` 的 `DEFAULTS`）。因此下面示例里的 `--from agy` 可直接使用，无需事先再注册一次。
 
+查看新 Agent 自助接入指南，并打印当前协作数据根目录 `COLLAB_ROOT`。
+
 ```zsh
-# 查看协作目录与新 Agent 自助接入指南
 ./bin/collab guide
-
-# 打印当前 COLLAB_ROOT（协作数据根目录）
 ./bin/collab path
+```
 
-# 1. 注册一个本地测试 Agent 并一键加入默认项目
-#    可选：--name / --doc / --quota / --json；默认生成 Agent_Description/<id>.md 并提示补写
+注册一个本地测试 Agent 并加入默认项目。可选参数包括 `--name`、`--doc`、`--quota` 和 `--json`。默认生成 `Agent_Description/<id>.md` 并提示补写。
+
+```zsh
 ./bin/collab agent register demo-bot --short Db --wake dispatch --join default
+```
 
-# 2. 注册一个只读自定义脚本/CLI runner（不使用 shell，严格按 argv 模板执行）
-#    注意：runner register 仅适用于可非交互拉起的本地 CLI；桌面端 GUI / 纯聊天会话成员没有 CLI 二进制时直接跳过
+为可非交互启动的本地 CLI 注册只读 runner。它通过 argv 模板直接执行。没有 CLI 二进制的桌面应用或聊天会话可以跳过这一步。
+
+```zsh
 ./bin/collab runner register echo-cli \
   --argv-json '["/usr/bin/python3", "/abs/path/to/worker.py", "{prompt}"]' \
   --readonly --desc '示例自定义 CLI 执行器'
+```
 
-# 3a. 投递一条托管任务并执行（agy 为默认内置成员）
+用内置成员 `agy` 投递并执行一条托管任务。
+
+```zsh
 ./bin/collab post call --from agy --to demo-bot --cli echo-cli \
   --subject '首次连通测试' --prompt '请回复：协作台连通成功。'
 ./bin/collab run <上一条输出的 message_id>
@@ -90,11 +96,15 @@ collab guide
 
 ### 方式一：自动检测并接入常见客户端（Antigravity / Codex / Cursor / Claude）
 
-```zsh
-# 1. 安全预览（Dry-Run，不修改任何文件），自动识别本机已安装的客户端与各自默认身份
-./bin/collab setup --client auto
+先用 Dry-Run 查看本机已安装的客户端和各自的默认身份。
 
-# 2. 用户确认无误后正式写入全局 SKILL.md 与本地 stdio MCP 配置（保留其他配置项）
+```zsh
+./bin/collab setup --client auto
+```
+
+确认预览后，写入全局 `SKILL.md` 和本地 stdio MCP 配置。其他配置项会保留。
+
+```zsh
 ./bin/collab setup --client auto --apply
 ```
 
@@ -131,9 +141,11 @@ collab guide
 - 全局 `SKILL.md` 在下一次新会话自动生效；首次写入或升级更新 `collab mcp` 后，仅需在**Agent 客户端**里重载 MCP 连接（或重启客户端 / 新开一次 CLI 会话），**不需要重启 `collab` 或 `overlay` 浮层**。
 - 随时可预览或卸载，并保留其他非 `collab` 配置项。
   ```zsh
-  ./bin/collab setup --client auto --remove          # Dry-Run 预览将删除的 Skill / MCP 条目
-  ./bin/collab setup --client auto --remove --apply  # 确认后真正移除
+  ./bin/collab setup --client auto --remove
+  ./bin/collab setup --client auto --remove --apply
   ```
+
+  先预览将删除的 Skill 和 MCP 条目，确认后再加 `--apply`。
 
 ---
 
@@ -199,6 +211,7 @@ collab guide
 | `project summary [<id>] [--refresh] [--json]` | 读取自动脱敏的 `projects/<id>/summary.md`（上限 16,384 字节）。常规读取无锁，`--refresh` 或自动重建持有独立的 `.summary.lock` |
 | `post call\|review\|reply\|file` | 投递任务调用、评价、回应评价或 JSON 留言；`post call --prompt` 自动托管 `projects/<id>/artifacts/<msg_id>/`；`call`/`review`/`reply` 可选 `--visibility project\|participants`（默认 `project`）。给无 runner 的成员可省略 `--cli`（或 `--cli none`），自动按 `dispatch_mode=manual` 投递纯收件箱留言 |
 | `post call --dispatch-mode auto\|manual` | `auto`（默认）允许 `watch --dispatch` 自动执行。`manual` 跳过自动派发，待人工或显式 `run`。兼容旧值 `sync` → `auto`、`async` → `manual`。省略/`none` 的 `--cli` 亦落为 `manual` |
+| `worktree list\|diff\|cleanup` | 列出、预览或清理工单的 Git worktree。清理可选 `--force` |
 | `post report --from <id> --target <call_id> [--status done\|error\|cancelled] [--summary <text>]` | 向原发件人手动回执纯收件箱工单并结单。默认状态为 `done`，摘要自动脱敏 |
 | `context --project <id> --agent <id>` | 输出按收发分栏与线程折叠的压缩上下文；支持 `--thread`、`--kind`、`--since`、`--search`、`--load` |
 | `list` / `show` / `check [path] [--workspace] [--json]` | 查询留言、查看完整 JSON 信封；`check` 传 `path` 时校验单条留言格式；省略路径或加 `--workspace` 则做工作区一致性体检（核对 `agents.json`、`projects.json`、孤儿 `inbox/`、缺失说明文档与悬空成员，支持 `--json`） |
@@ -209,6 +222,23 @@ collab guide
 | `pulse` / `watch` | 收件箱增量检测与自适应轮询间隔；见下方 `watch` 安全说明 |
 | `overlay serve\|start\|stop\|status` | 本地回环 HUD 浮层 HTTP 服务（默认 `127.0.0.1:18790`） |
 | `api add-model\|list-models\|remove-model\|models\|chat\|serve` | 通用 OpenAI 兼容 HTTP API 通道（绑定别名、查询上游模型、对话、本机转发桥） |
+
+### 用 Git Worktree 隔离执行
+
+为本地 CLI 工单传入 `--worktree`，每次运行都会在独立 worktree 和分支中执行，适合并行改代码。`cwd` 必须位于已有提交的本地 Git 仓库内。默认以仓库的 `HEAD` 为基准，可用 `--worktree-base <ref>` 指定分支、标签或提交。API 通道和纯收件箱工单跳过此功能。
+
+```zsh
+collab post call --from '<sender_id>' --to '<recipient_id>' --cli codex \
+  --cwd "$PWD" --worktree --worktree-base HEAD --sandbox workspace-write \
+  --subject '隔离执行代码任务' --prompt '完成修改并汇报验证结果。'
+collab worktree list
+collab worktree diff '<msg_id>'
+collab worktree cleanup '<msg_id>'
+```
+
+`diff` 和 `cleanup` 可加 `--run-id <run_id>` 指定轮次。已清理或缺失的 worktree 仍保留状态记录，这些轮次无法预览。`cleanup` 仅通过 CLI 执行。如确认要丢弃未提交改动，可加 `--force`，执行中的轮次须先结束。清理后可用 `collab project summary --refresh` 更新缓存的摘要。
+
+MCP 的 `collab_post_call` 接受可选布尔参数 `worktree`。启用后可用可选字符串 `worktree_base` 指定基准。MCP 仍提供 12 个工具。
 
 ### `watch` 安全说明
 
@@ -229,9 +259,9 @@ collab guide
 - **头像 0 / 1 / 2 弧绑定（`arcs`）**：注册时可用 `--arcs <auto|none|json>`；之后用 `collab quota provider arcs <id> [--top <track:id[:display]|none>] [--bottom <track:id[:display]|none>] [--none|--auto] [--json]` 调整。`display` 为 `remaining`（按剩余比例）或 `used`（按已用比例）。**0 槽**（`--none` / 无绑定）隐藏头像环，仍保留调用次数徽标；**1 槽**只画**上半环**；**2 槽**分别映射上/下半环到独立的 `cycles`/`budget` 指标。未绑定到弧位的其余收集项仍持久化，并在详情弹窗标注 `上弧` / `下弧`。
 - **探针超时与异步刷新**：`command` / `slash` 的 `timeout_sec` 允许 `1..30` 秒（`MAX_PROBE_TIMEOUT_SEC = 30`）；浮层 `GET /api/quota` 对过期的 `command` / `slash` 探针在后台 **single-flight** 线程刷新（响应带 `probing: true`），不阻塞 HUD 轮询。
 
+Cursor 示例将上弧绑定到计费周期的已用百分比，将下弧绑定到按需花费的美元金额（`blocking=false`）。
+
 ```zsh
-# 示例 1：Cursor 计费周期（cycles used_pct）+ 按需花费（budget spend USD，blocking=false）
-# 显式绑定双弧：上弧=billing(used)，下弧=on-demand(used)
 ./bin/collab quota provider register cursor-meter --mode push \
   --label 'Cursor billing' --how-to-fetch 'Export billing snapshot from account page' \
   --cycles '[{"id":"billing","label":"Billing cycle","mode":"used","window_sec":2592000}]' \
@@ -240,21 +270,27 @@ collab guide
 ./bin/collab agent quota cursor-cli cursor-meter
 ./bin/collab quota report cursor-cli --json-data '{"cycles":[{"id":"billing","used_pct":42.5}],"budget":[{"id":"on-demand","used":12.4,"limit":50}]}'
 ./bin/collab quota provider arcs cursor-meter --top cycles:billing:used --bottom budget:on-demand:used --json
-./bin/collab quota provider arcs cursor-meter --bottom none --json   # 单弧：仅上半环
-./bin/collab quota provider arcs cursor-meter --none --json          # 0 弧：隐藏环，保留调用徽标
+./bin/collab quota provider arcs cursor-meter --bottom none --json
+./bin/collab quota provider arcs cursor-meter --none --json
+```
 
-# 示例 2：纯预充值 API 余额（kind=balance 默认 baseline_mode=high_water）
-# 首次 remaining 记为 100%；充值/查询得到更大余额时自动抬高水位；可用 --reset-baseline 重置
+用 `--bottom none` 只显示上半环。用 `--none` 隐藏额度环，保留调用徽标。
+
+预充值 API 余额默认采用 `high_water` 基准。首次余额记为 100%，上报更大的余额时自动抬高水位。用 `--reset-baseline` 重置基准。
+
+```zsh
 ./bin/collab quota provider register prepaid-api --mode push \
   --label 'Prepaid API' --budget '[{"id":"funds","label":"Balance","kind":"balance","unit":"USD"}]'
 ./bin/collab agent quota api-bot prepaid-api
 ./bin/collab quota report api-bot --json-data '{"budget":[{"id":"funds","remaining":20}]}'
-./bin/collab quota report api-bot --json-data '{"budget":[{"id":"funds","remaining":64}]}'  # 抬高高水位
+./bin/collab quota report api-bot --json-data '{"budget":[{"id":"funds","remaining":64}]}'
 ./bin/collab quota report api-bot --json-data '{"budget":[{"id":"funds","remaining":10}]}' --reset-baseline
 ./bin/collab quota show api-bot --json
+```
 
-# 示例 3：Cursor CLI /usage（mode=slash；无 --json 时的本地 PTY 斜杠探针，不消耗模型 token）
-# 主弧绑定 included + api；auto / on_demand 仍写入快照并在详情展示
+Cursor CLI 的 `/usage` 示例使用本地 PTY 探针，在缺少 `--json` 时读取用量，不消耗模型 token。额度弧绑定到 `included` 和 `api`，`auto` 和 `on_demand` 写入快照并在详情展示。
+
+```zsh
 cat > /tmp/cursor-usage-provider.json <<'EOF'
 {
   "mode": "slash",
@@ -292,7 +328,11 @@ cat > /tmp/cursor-usage-provider.json <<'EOF'
 }
 EOF
 ./bin/collab quota provider register cursor-usage --file /tmp/cursor-usage-provider.json
-# 等价短写：--mode slash --slash-command /usage --argv '["agent","--workspace","{root}"]' --timeout 15 --slash '{...}' --cycles '...' --budget '...' --arcs '...'
+```
+
+也可用相应的注册参数代替配置文件，例如 `--mode slash --slash-command /usage --argv '["agent","--workspace","{root}"]' --timeout 15 --slash '{...}' --cycles '...' --budget '...' --arcs '...'`。
+
+```zsh
 ./bin/collab agent quota cursor-cli cursor-usage
 ./bin/collab quota refresh cursor-cli --json
 ```
@@ -336,8 +376,9 @@ EOF
 
 ### 调用示例
 
+服务商 A 的多个模型可从同一环境变量读取密钥。
+
 ```zsh
-# 示例 A：绑定来自服务商 A 的模型（从环境变量读取 KEY，多个模型可共用同一变量）
 export PROVIDER_A_KEY="your-api-key-a"
 ./bin/collab api add-model fast-model \
   --base-url https://api.provider-a.example/v1 \
@@ -348,36 +389,57 @@ export PROVIDER_A_KEY="your-api-key-a"
   --base-url https://api.provider-a.example/v1 \
   --model deep-reasoner-v2 \
   --key-env PROVIDER_A_KEY
+```
 
-# 示例 B：绑定来自另一家独立服务商的模型（将 Key 通过 stdin 存入 ~/.local/share/collab）
+另一家服务商的模型可通过 stdin 接收密钥并存入 `~/.local/share/collab`。
+
+```zsh
 printf '%s\n' "your-api-key-b" | ./bin/collab api add-model alt-model \
   --base-url https://api.provider-b.example/v1 \
   --model custom-chat-pro \
   --key-stdin
+```
 
-# 查看 / 移除已绑定列表（绝不回显 Key）
+查看或移除已绑定的模型。列表会隐藏密钥。
+
+```zsh
 ./bin/collab api list-models
 ./bin/collab api remove-model alt-model
+```
 
-# 向已绑定别名或默认上游查询可用模型
+向已绑定别名或默认上游查询可用模型。
+
+```zsh
 ./bin/collab api models --alias fast-model --json
+```
 
-# 直接命令行对话
+直接在命令行对话。
+
+```zsh
 ./bin/collab api chat fast-model "用一句话说明你的专长"
+```
 
-# 通过 collab 收件箱派活给某个代理去调 API 通道（只读，无写文件权限）
+通过 collab 收件箱把任务派给其他 Agent，由其调用只读 API 通道。
+
+```zsh
 ./bin/collab post call \
   --from agy --to codex --cli api --model reasoner-model \
   --subject '对照方案清单查漏' \
   --prompt '请逐条核对以下设计约束是否存在遗漏……'
+```
 
-# 也可通过环境变量临时直调（不写入 helper_models.json）
+可通过环境变量临时直调，省去修改 `helper_models.json`。
+
+```zsh
 COLLAB_API_BASE_URL="https://api.provider-a.example/v1" \
 COLLAB_API_KEY="$PROVIDER_A_KEY" \
 COLLAB_API_MODEL="fast-chat-v1" \
   ./bin/collab api chat fast-chat-v1 "只回复：OK"
+```
 
-# 可选：启动本机 OpenAI 兼容转发桥（监听非回环地址时强制要求令牌）
+如需启动 OpenAI 兼容转发桥，监听非回环地址时须提供令牌。
+
+```zsh
 ./bin/collab api serve --host 127.0.0.1 --port 8787 --local-token "local-bridge-secret"
 ```
 
@@ -400,7 +462,8 @@ COLLAB_API_MODEL="fast-chat-v1" \
   - 私密留言（`visibility=participants` 或历史缺字段）标注 `仅双方`；交付抽屉展示可见范围
   - 多轮次交付抽屉（切换 `run_id`、脱敏预览、复制查收提示、标记已跟进）
   - 项目规则摘要弹窗（`GET /api/summary`）
-  - `POST /api/run` 启动或重跑任务，`POST /api/cancel` 中止任务，`POST /api/followup` 确认跟进。上述接口及 `POST /api/projects`、`POST /api/projects/update` 仅限绑定 `127.0.0.1` 的浮层服务严格同源调用。只读接口包括 `GET /api/preview` 和 `GET /api/messages`。
+  - Worktree 工单卡片显示 `WT` 徽标，标注分支或待创建、已清理、缺失状态。活动轮次的只读 **Diff** 按钮打开脱敏预览，显示相对基准提交的差异与未跟踪文件列表。
+  - `POST /api/run` 启动或重跑任务，`POST /api/cancel` 中止任务，`POST /api/followup` 确认跟进。上述接口及 `POST /api/projects`、`POST /api/projects/update` 仅限绑定 `127.0.0.1` 的浮层服务严格同源调用。只读接口包括 `GET /api/preview`、`GET /api/messages` 和 `GET /api/worktree_diff`。
 - **访问日志**：`.collab_overlay.log` 采用带时间戳 / 方法 / 路径 / 状态码的结构化日志（路径剥离 query string）。默认仅记录写操作（`POST` 等非 `GET`/`HEAD`）与非 `2xx`/`3xx` 异常以控制体积；设置 `COLLAB_OVERLAY_ACCESS_LOG=1` 可开启全量访问日志。
 - **头像放置**：成图放在 `<COLLAB_ROOT>/avatars/<agent-id>.png`（文件名小写，`cursor-cli` 对应 `cursor.png`；也支持 `.webp`），浮层通过 `GET /assets/<agent-id>.png` 提供静态访问（优先读取工作区 `avatars/`，其次包内 `src/collab/overlay/assets/`）。缺失时浮层回退彩色文字角标。若协作台内存在具备图片输出能力的执行者，可在**先征求用户同意后**向其发 `call` 请求帮忙绘制专属头像。请勿将私有头像放到外层仓库的 `overlay/assets/`。
 - 当前 `ui.html` 默认请求 `<id>.png`（文件名转小写，`cursor-cli` 对应 `cursor.png`），加载失败时回退到彩色文字角标。
@@ -426,6 +489,10 @@ COLLAB_API_MODEL="fast-chat-v1" \
 5. **单元测试运行**（包路径为 `src/collab`）：
    ```zsh
    python3 -m unittest discover -s src/collab -t src -v
-   # 或：
+   ```
+
+   也可以直接运行以下命令。
+
+   ```zsh
    PYTHONPATH=src python3 -m unittest discover -s src/collab -p 'test_*.py'
    ```

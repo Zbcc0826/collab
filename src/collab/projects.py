@@ -30,7 +30,7 @@ _ID_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
 SUMMARY_FILENAME = "summary.md"
 _SUMMARY_VISIBILITY_MARKER = "<!-- collab summary visibility v1 -->"
-_SUMMARY_FORMAT_MARKER = "<!-- collab summary format v3 -->"
+_SUMMARY_FORMAT_MARKER = "<!-- collab summary format v4 -->"
 SUMMARY_DIRTY_FILENAME = ".summary.dirty"
 SUMMARY_LOCK_FILENAME = ".summary.lock"
 SUMMARY_MAX_BYTES = 16_384
@@ -592,6 +592,18 @@ def _scan_project_messages_lockfree(root: Path, project_id: str) -> list[dict[st
     return rows
 
 
+def _worktree_tag(wt: Any, *, private: bool, enabled: bool = False) -> str:
+    if private:
+        return ""
+    if isinstance(wt, dict) and wt.get("branch"):
+        if wt.get("status") == "removed":
+            return f" [wt={wt['branch']}·已清理]"
+        if wt.get("status") == "missing":
+            return f" [wt={wt['branch']}·缺失]"
+        return f" [wt={wt['branch']}, changed={int(wt.get('changed_files') or 0)}, ahead={int(wt.get('commits_ahead') or 0)}]"
+    return " [worktree]" if enabled else ""
+
+
 def render_project_summary_md(
     project: dict[str, Any],
     messages: list[dict[str, Any]],
@@ -631,6 +643,7 @@ def render_project_summary_md(
         frm = str(m.get("from") or "?")
         to = str(m.get("to") or "?")
         call_blk = m.get("call") if isinstance(m.get("call"), dict) else {}
+        wt_enabled = bool(call_blk.get("worktree"))
         dmode = schema.normalize_dispatch_mode(call_blk.get("dispatch_mode"))
         st = str(m.get("status") or "pending")
         runs = schema.get_call_runs(m)
@@ -648,7 +661,8 @@ def render_project_summary_md(
 
         if st in (None, "", "open", "pending") and dmode == "manual":
             action = f"运行：`collab run {cid}`" if call_blk.get("cli") else "由收件人处理"
-            manual_lines.append(f"- `[{privacy_label}手动·待推进]` `{cid}` ({frm} -> {to}) {subj} | {action}")
+            wt_tag = _worktree_tag(m.get("worktree"), private=private, enabled=wt_enabled)
+            manual_lines.append(f"- `[{privacy_label}手动·待推进]` `{cid}` ({frm} -> {to}) {subj}{wt_tag} | {action}")
 
         if managed_runs:
             for run in managed_runs:
@@ -660,19 +674,20 @@ def render_project_summary_md(
                 snap = str(run.get("snapshot_id") or "-")
                 rsummary = "" if private else runners._redact_summary(str(run.get("summary") or ""))
                 fin = str(run.get("finished_at") or m.get("finished_at") or m.get("created_at") or "")
+                wt_tag = _worktree_tag(run.get("worktree") or m.get("worktree"), private=private, enabled=wt_enabled)
                 if is_latest and dstate == "awaiting_pickup":
                     awaiting_lines.append(
-                        f"- `[{privacy_label}待 {frm} 查收 · {status_tag}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}"
+                        f"- `[{privacy_label}待 {frm} 查收 · {status_tag}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}{wt_tag}"
                         + (f" — {rsummary}" if rsummary else "")
                     )
                 elif is_latest and dstate == "running_async":
                     running_lines.append(
-                        f"- `[{privacy_label}后台异步运行中 · {rst}]` `{cid}` (run=`{rid}`) {frm} -> {to}: {subj}"
+                        f"- `[{privacy_label}后台异步运行中 · {rst}]` `{cid}` (run=`{rid}`) {frm} -> {to}: {subj}{wt_tag}"
                     )
                 if rst in schema.TERMINAL_STATUSES:
                     tag = "已查收" if dstate == "picked_up" else ("待查收" if is_latest else "历史")
                     line = (
-                        f"- `[{privacy_label}{tag} · {status_tag}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}"
+                        f"- `[{privacy_label}{tag} · {status_tag}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}{wt_tag}"
                         + activity
                         + (f" — {rsummary}" if rsummary else "")
                     )
@@ -680,8 +695,9 @@ def render_project_summary_md(
         elif st in schema.TERMINAL_STATUSES:
             fin = str(m.get("finished_at") or m.get("created_at") or "")
             status_tag = _tag(st, m.get("exit_code"))
+            wt_tag = _worktree_tag(m.get("worktree"), private=private, enabled=wt_enabled)
             recent_deliveries.append(
-                ((fin, cid, ""), f"- `[{privacy_label}历史 · {status_tag}]` `{cid}` {frm} -> {to}: {subj}{activity}")
+                ((fin, cid, ""), f"- `[{privacy_label}历史 · {status_tag}]` `{cid}` {frm} -> {to}: {subj}{wt_tag}{activity}")
             )
 
         if st == "done" and not revs:

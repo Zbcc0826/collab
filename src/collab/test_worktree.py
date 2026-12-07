@@ -16,7 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from collab import adapters, cli, mcp_server, registry, runners, schema, worktrees
+from collab import adapters, cli, mail, mcp_server, projects, registry, runners, schema, worktrees
 
 
 class WorktreeTests(unittest.TestCase):
@@ -336,3 +336,92 @@ class WorktreeTests(unittest.TestCase):
         self.assertIs(regular["structuredContent"]["worktree"], False)
         self.assertNotIn("worktree", regular["structuredContent"]["call"])
         self.assertNotIn("worktree_base", regular["structuredContent"]["call"])
+
+    def test_context_projects_worktree_only_for_readable_calls(self) -> None:
+        repo = self.init_repo()
+        registry.register(self.root, registry.record("test-observer", "Ob"))
+        projects.add_collaborators(self.root, "default", ["test-observer"])
+        public_id = self.post(repo, "--worktree", "--worktree-base", "HEAD")
+        private_id = self.post(repo, "--worktree", "--visibility", "participants")
+        pending = mail.build_context(self.root, "default", "test-observer", thread_id=public_id)
+        self.assertEqual(pending["timeline"][0]["worktree"], {
+            "enabled": True, "status": "pending", "base_ref": "HEAD",
+        })
+        public = runners.run_saved(self.root, public_id, runner=self.edit)
+        private = runners.run_saved(self.root, private_id, runner=self.edit)
+
+        with patch.object(worktrees, "_run_git") as git:
+            context = mail.build_context(
+                self.root, "default", "test-observer", kind="call",
+                load_ids=[public_id], enforce_visibility=True,
+            )
+            with self.assertRaises(PermissionError):
+                mail.build_context(
+                    self.root, "default", "test-observer", load_ids=[private_id], enforce_visibility=True,
+                )
+        git.assert_not_called()
+        rows = {row["id"]: row for row in context["timeline"]}
+        timeline_meta = rows[public_id]["worktree"]
+        self.assertEqual(timeline_meta, {
+            "enabled": True, "branch": public["worktree"]["branch"], "base_ref": "HEAD",
+            "status": "active", "dirty": True, "changed_files": 1, "commits_ahead": 0,
+        })
+        self.assertNotIn(str(self.root), json.dumps(timeline_meta))
+        self.assertTrue(rows[private_id]["redacted"])
+        self.assertNotIn("worktree", rows[private_id])
+        self.assertNotIn(private["worktree"]["branch"], json.dumps(context))
+        loaded = context["loaded"][0]["worktree"]
+        for key in ("path", "effective_cwd", "base_commit", "head_commit"):
+            self.assertEqual(loaded[key], public["worktree"][key])
+
+    def test_summary_shows_public_worktree_tags_and_rebuilds_old_cache(self) -> None:
+        repo = self.init_repo()
+        public_id = self.post(repo, "--worktree")
+        private_id = self.post(repo, "--worktree", "--visibility", "participants")
+        manual_id = self.post(repo, "--worktree", "--dispatch-mode", "manual")
+        public = runners.run_saved(self.root, public_id, runner=self.edit, managed=True)
+        private = runners.run_saved(self.root, private_id, runner=self.edit, managed=True)
+        public_branch = public["worktree"]["branch"]
+        private_branch = private["worktree"]["branch"]
+        summary = projects.read_project_summary(self.root, "default")
+        self.assertIn(f"[wt={public_branch}, changed=1, ahead=0]", summary["text"])
+        self.assertNotIn(private_branch, summary["text"])
+        manual_line = next(line for line in summary["text"].splitlines() if "手动·待推进" in line)
+        self.assertIn(manual_id, manual_line)
+        self.assertIn("[worktree]", manual_line)
+        for line in summary["text"].splitlines():
+            if private_id in line:
+                self.assertNotIn("[wt=", line)
+                self.assertNotIn("[worktree]", line)
+                self.assertNotIn("changed=", line)
+                self.assertNotIn("ahead=", line)
+
+        marker = "<!-- collab summary format v4 -->"
+        self.assertIn(marker, summary["text"])
+        Path(summary["path"]).write_text(
+            summary["text"].replace(marker, "<!-- collab summary format v3 -->"), encoding="utf-8",
+        )
+        rebuilt = projects.read_project_summary(self.root, "default")
+        self.assertTrue(rebuilt["rebuilt"])
+        self.assertIn(marker, rebuilt["text"])
+
+        worktrees.cleanup_worktree(self.root, public_id, force=True)
+        cleaned = projects.read_project_summary(self.root, "default", refresh=True)
+        self.assertIn(f"[wt={public_branch}·已清理]", cleaned["text"])
+
+    def test_guide_includes_worktree_commands_without_shell_comments(self) -> None:
+        guide = adapters.build_guide(self.root)
+        rendered = adapters.format_guide_text(guide)
+        commands = {
+            "post_call_worktree": "post call --from <your_id> --to <target_id> --cli <cli_id> --worktree "
+                                  "--subject '<标题>' --prompt '<任务内容>'",
+            "worktree_list": "worktree list",
+            "worktree_diff": "worktree diff <msg_id>",
+            "worktree_cleanup": "worktree cleanup <msg_id>",
+        }
+        for name, args in commands.items():
+            with self.subTest(name=name):
+                command = guide["onboarding"][name]
+                self.assertEqual(command, f"{guide['cli_path']} {args}")
+                self.assertNotIn("#", command)
+                self.assertIn(command, rendered)

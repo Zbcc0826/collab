@@ -138,7 +138,10 @@ class PickupTests(unittest.TestCase):
         accepted = self.make_call("Old accepted", "done")
         stale_summary = projects.read_project_summary(self.root, "default")
         self.assertIn("待 agy 查收", stale_summary["text"])
-        Path(stale_summary["path"]).write_text(stale_summary["text"].replace("format v3", "format v2"), encoding="utf-8")
+        Path(stale_summary["path"]).write_text(
+            stale_summary["text"].replace(projects._SUMMARY_FORMAT_MARKER, "<!-- collab summary format v2 -->"),
+            encoding="utf-8",
+        )
         self.review(accepted, historical=True)
         refreshed = projects.read_project_summary(self.root, "default")
         self.assertTrue(refreshed["rebuilt"])
