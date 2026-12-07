@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import shlex
+import signal
 import stat
+import subprocess
 import sys
+import threading
+import time
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from collab import mail, projects, pulse, runners, schema
+from collab import mail, projects, pulse, registry, runners, schema
 from collab.overlay import data as overlay_data
 
 DEFAULT_HOST = "127.0.0.1"
@@ -482,20 +489,35 @@ class OverlayServer(ThreadingHTTPServer):
 
 def serve_overlay(root: Path, port: int | None = None) -> int:
     """前台启动只读浮层服务。端口非法或被占用时打印错误并返回非零。"""
+    resolved_root = root.resolve()
     resolved_port = resolve_port(port)
     try:
-        server = OverlayServer(root, resolved_port)
+        server = OverlayServer(resolved_root, resolved_port)
     except OSError as exc:
         print(f"启动浮层服务失败（{DEFAULT_HOST}:{resolved_port}）：{exc}", file=sys.stderr)
         return 1
     actual_port = server.server_address[1]
-    print(f"collab-overlay listening on http://{DEFAULT_HOST}:{actual_port} (workspace={root})", flush=True)
+    my_pid = os.getpid()
+    previous_sigterm = None
+
+    def shutdown_on_sigterm(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
     try:
+        if threading.current_thread() is threading.main_thread():
+            previous_sigterm = signal.signal(signal.SIGTERM, shutdown_on_sigterm)
+        _write_pid_file(resolved_root, my_pid, actual_port)
+        print(f"collab-overlay listening on http://{DEFAULT_HOST}:{actual_port} (workspace={resolved_root})", flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        try:
+            server.server_close()
+        finally:
+            _remove_pid_file_if_owned(resolved_root, my_pid)
     return 0
 
 
@@ -503,25 +525,65 @@ def _pid_file(root: Path) -> Path:
     return root / ".collab_overlay.pid"
 
 
+def _read_pid_file(path: Path) -> tuple[int, dict[str, Any]]:
+    info = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(info, dict):
+        raise ValueError("PID 文件应包含 JSON 对象")
+    try:
+        return int(info.get("pid") or 0), info
+    except (TypeError, OverflowError) as exc:
+        raise ValueError("PID 文件中的 PID 无效") from exc
+
+
+def _write_pid_file(root: Path, pid: int, port: int) -> None:
+    resolved_root = root.resolve()
+    pid_path = _pid_file(resolved_root)
+    tmp = pid_path.with_name(f".collab_overlay.pid.{pid}.{threading.get_ident()}.tmp")
+    info = {"pid": pid, "port": port, "host": DEFAULT_HOST, "root": str(resolved_root)}
+    with registry.locked(resolved_root):
+        try:
+            tmp.write_text(json.dumps(info, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, pid_path)
+        finally:
+            with suppress(OSError):
+                tmp.unlink()
+
+
+def _remove_pid_file_if_owned(root: Path, expected_pid: int) -> None:
+    try:
+        resolved_root = root.resolve()
+        pid_path = _pid_file(resolved_root)
+        # Serialize the ownership check and unlink with PID file replacements.
+        with registry.locked(resolved_root):
+            pid, _ = _read_pid_file(pid_path)
+            if pid == expected_pid:
+                pid_path.unlink()
+    except (OSError, ValueError):
+        pass
+
+
 def _log_file(root: Path) -> Path:
     return root / ".collab_overlay.log"
 
 
 def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
         return True
-    except OSError:
+    except ProcessLookupError:
         return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno == errno.EPERM
 
 
-def _pid_is_collab_overlay(pid: int, root: Path | None = None) -> bool:
-    """确认 PID 仍对应指定 root 的 collab overlay serve，防止 PID 复用或跨实例误杀。"""
-    import shlex
-    import subprocess
-
-    if not _pid_alive(pid):
-        return False
+def _inspect_overlay_pid(pid: int, root: Path | None = None) -> str:
+    """区分浮层进程、无关进程、已退出进程与无法检查的进程。"""
+    if pid <= 0 or not _pid_alive(pid):
+        return "dead"
     try:
         proc = subprocess.run(
             ["/bin/ps", "-p", str(pid), "-o", "command="],
@@ -530,13 +592,13 @@ def _pid_is_collab_overlay(pid: int, root: Path | None = None) -> bool:
             timeout=2,
             check=False,
         )
-    except OSError:
-        return False
-    if proc.returncode != 0:
-        return False
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
     cmd = proc.stdout.strip()
+    if proc.returncode != 0 or not cmd:
+        return "unknown" if _pid_alive(pid) else "dead"
     if not ("collab" in cmd and "overlay" in cmd and "serve" in cmd):
-        return False
+        return "mismatch"
     if root is not None:
         resolved_root = root.resolve()
         try:
@@ -544,26 +606,26 @@ def _pid_is_collab_overlay(pid: int, root: Path | None = None) -> bool:
         except ValueError:
             tokens = []
         if "--root" in tokens:
-            for idx, tok in enumerate(tokens):
-                if tok == "--root" and idx + 1 < len(tokens):
-                    return Path(tokens[idx + 1]).expanduser().resolve() == resolved_root
-            return False
-        if "--root" in cmd:
-            return f"--root {resolved_root} " in f"{cmd} "
-    return True
+            root_index = tokens.index("--root") + 1
+            if root_index < len(tokens) and Path(tokens[root_index]).expanduser().resolve() == resolved_root:
+                return "match"
+            return "mismatch"
+        if "--root" in cmd and f"--root {resolved_root} " not in f"{cmd} ":
+            return "mismatch"
+    return "match"
+
+
+def _pid_is_collab_overlay(pid: int, root: Path | None = None) -> bool:
+    return _inspect_overlay_pid(pid, root) == "match"
 
 
 def start_overlay_daemon(root: Path, port: int | None = None) -> int:
     """以后台独立会话启动协作台浮层服务（按 root + port 隔离，不跨实例误杀）。"""
-    import subprocess
-    import time
-
     resolved_root = root.resolve()
     resolved_port = resolve_port(port)
     pid_path = _pid_file(resolved_root)
-    if pid_path.is_file():
-        stop_overlay_daemon(resolved_root)
-    time.sleep(0.2)
+    if pid_path.is_file() and stop_overlay_daemon(resolved_root) != 0:
+        return 1
 
     log_path = _log_file(resolved_root)
     env = os.environ.copy()
@@ -589,18 +651,24 @@ def start_overlay_daemon(root: Path, port: int | None = None) -> int:
             stderr=log_fh,
             start_new_session=True,
         )
-    time.sleep(0.6)
-    if proc.poll() is not None:
-        print(f"启动浮层服务失败（端口 {resolved_port} 可能已被占用），可改用 --port 指定端口；详情：{log_path}", file=sys.stderr)
-        return 1
-    pid_path.write_text(
-        json.dumps(
-            {"pid": proc.pid, "port": resolved_port, "host": DEFAULT_HOST, "root": str(resolved_root)},
-            ensure_ascii=False,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    deadline = time.monotonic() + 5.0
+    while True:
+        if proc.poll() is not None:
+            print(f"启动浮层服务失败（端口 {resolved_port} 可能已被占用），可改用 --port 指定端口；详情：{log_path}", file=sys.stderr)
+            return 1
+        with suppress(OSError, ValueError):
+            pid, info = _read_pid_file(pid_path)
+            if pid == proc.pid:
+                actual_port = info.get("port", resolved_port)
+                break
+        if time.monotonic() >= deadline:
+            with suppress(OSError):
+                proc.terminate()
+            with suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=1.0)
+            print(f"启动浮层服务超时，服务未写入 PID 文件；详情：{log_path}", file=sys.stderr)
+            return 1
+        time.sleep(0.05)
     app_path = resolved_root / "macos" / "build" / "CollabOverlay.app"
     desktop_note = ""
     no_app = (os.environ.get("COLLAB_OVERLAY_NO_APP") or "").strip().lower() in ("1", "true", "yes")
@@ -612,7 +680,7 @@ def start_overlay_daemon(root: Path, port: int | None = None) -> int:
             "--env",
             f"COLLAB_ROOT={resolved_root}",
             "--env",
-            f"COLLAB_OVERLAY_PORT={resolved_port}",
+            f"COLLAB_OVERLAY_PORT={actual_port}",
         ]
         for env_key in ("COLLAB_BUNDLE_ID", "COLLAB_LAUNCH_LABEL"):
             env_val = (os.environ.get(env_key) or "").strip()
@@ -629,34 +697,54 @@ def start_overlay_daemon(root: Path, port: int | None = None) -> int:
             desktop_note = f", desktop_app={app_path}"
         except OSError:
             pass
-    print(f"collab-overlay started (pid={proc.pid}, url=http://{DEFAULT_HOST}:{resolved_port}{desktop_note})")
+    print(f"collab-overlay started (pid={proc.pid}, url=http://{DEFAULT_HOST}:{actual_port}{desktop_note})")
     return 0
 
 
 def stop_overlay_daemon(root: Path) -> int:
     """停止本实例后台运行的协作台浮层服务。"""
-    import signal
-
     resolved_root = root.resolve()
     pid_path = _pid_file(resolved_root)
     if not pid_path.is_file():
         print("collab-overlay 未在运行。")
         return 0
     try:
-        info = json.loads(pid_path.read_text(encoding="utf-8"))
-        pid = int(info.get("pid") or 0)
-    except (OSError, ValueError, json.JSONDecodeError):
-        pid = 0
-    if pid > 0 and _pid_is_collab_overlay(pid, resolved_root):
+        with registry.locked(resolved_root):
+            try:
+                pid, _ = _read_pid_file(pid_path)
+            except (FileNotFoundError, ValueError):
+                pid = 0
+            if pid <= 0:
+                pid_path.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"停止失败：{exc}", file=sys.stderr)
+        return 1
+
+    status = _inspect_overlay_pid(pid, resolved_root) if pid > 0 else "dead"
+    if status == "match":
         try:
             os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
         except OSError as exc:
             print(f"停止失败：{exc}", file=sys.stderr)
             return 1
+        else:
+            deadline = time.monotonic() + 2.5
+            while _pid_alive(pid):
+                if time.monotonic() >= deadline:
+                    print(f"停止浮层服务超时（pid={pid}），已保留 {pid_path.name}。", file=sys.stderr)
+                    return 1
+                time.sleep(0.05)
+        _remove_pid_file_if_owned(resolved_root, pid)
         print(f"collab-overlay stopped (pid={pid})")
-    else:
-        print("collab-overlay 进程已不存在或已换号，已清理 PID 文件。")
-    pid_path.unlink(missing_ok=True)
+        return 0
+    if status == "unknown":
+        print(f"无法检查浮层进程（pid={pid}，进程可能仍存活或检查权限受限），已保留 {pid_path.name}。", file=sys.stderr)
+        return 1
+    if pid > 0:
+        _remove_pid_file_if_owned(resolved_root, pid)
+    print("collab-overlay 进程已不存在或已换号，已清理 PID 文件。")
     return 0
 
 
@@ -668,14 +756,16 @@ def status_overlay_daemon(root: Path) -> int:
         print("collab-overlay 未运行。")
         return 0
     try:
-        info = json.loads(pid_path.read_text(encoding="utf-8"))
-        pid = int(info.get("pid") or 0)
+        pid, info = _read_pid_file(pid_path)
         port = info.get("port", DEFAULT_PORT)
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (OSError, ValueError):
         print("PID 文件损坏。")
         return 1
-    if pid > 0 and _pid_is_collab_overlay(pid, resolved_root):
+    status = _inspect_overlay_pid(pid, resolved_root) if pid > 0 else "dead"
+    if status == "match":
         print(f"collab-overlay running (pid={pid}, url=http://{DEFAULT_HOST}:{port})")
-        return 0
-    print("collab-overlay 未运行（残留 PID 文件）。")
+    elif status == "unknown":
+        print(f"collab-overlay 状态未知（pid={pid} 存活但无权检查进程信息，url=http://{DEFAULT_HOST}:{port}）。")
+    else:
+        print("collab-overlay 未运行（残留 PID 文件）。")
     return 0

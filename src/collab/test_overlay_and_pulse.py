@@ -8,6 +8,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import tempfile
 import threading
@@ -624,7 +625,7 @@ class OverlayHttpTests(OverlayAndPulseCase):
         self.assertIn("状态：额度已耗尽（暂不可用，预计", ui_text)
         self.assertIn(".msg.kind-report", ui_text)
         self.assertIn("['report', 'report']", ui_text)
-        self.assertIn("↩ 回执：", ui_text)
+        self.assertIn("\u21a9 回执：", ui_text)
         self.assertIn("makeChannelAvatar", ui_text)
         self.assertIn("ch-av", ui_text)
         self.assertIn("ch-arcs", ui_text)
@@ -642,6 +643,38 @@ class OverlayHttpTests(OverlayAndPulseCase):
         footer_html = ui_text[footer_idx:footer_end]
         self.assertIn('id="stats"', footer_html)
         self.assertIn('id="pulse-backoff"', footer_html)
+
+    def test_overlay_topbar_keeps_brand_and_split_prism_mark(self) -> None:
+        ui_text = overlay_server.UI_HTML_PATH.read_text(encoding="utf-8")
+        self.assertNotRegex(ui_text, r"body:not\(\.collapsed\)\s+#hud\.narrow-top\s+\.brand\s*\{\s*display\s*:\s*none\b")
+
+        topbar = re.search(r'<header\b[^>]*\bid="topbar"[^>]*>(.*?)</header>', ui_text, re.DOTALL)
+        self.assertIsNotNone(topbar)
+        topbar_html = topbar.group(1)
+        self.assertIn('id="proj"', topbar_html)
+        self.assertRegex(topbar_html, r'\bclass="(?:[^"]*\s)?acts(?:\s[^"]*)?"')
+        self.assertRegex(
+            ui_text,
+            r'<div\b[^>]*\bid="chanbar"[^>]*>\s*<div\b[^>]*\bid="channels"',
+        )
+
+        mark = re.search(r'<svg\b[^>]*\bid="sdot"[^>]*>.*?</svg>', topbar_html, re.DOTALL)
+        self.assertIsNotNone(mark)
+        mark_html = mark.group()
+        svg_tag = mark_html.split(">", 1)[0]
+        classes = re.search(r'\bclass="([^"]*)"', svg_tag)
+        self.assertIsNotNone(classes)
+        self.assertTrue({"cm-b", "state-idle"}.issubset(classes.group(1).split()))
+        point_lists = re.findall(r'<polygon\b[^>]*\bpoints="([^"]+)"', mark_html)
+        polygons = {tuple(float(value) for value in re.split(r"[\s,]+", points.strip())) for points in point_lists}
+        self.assertEqual(
+            polygons,
+            {
+                (3, 12, 7.5, 4.5, 12, 4.5, 10.5, 7.5, 9, 7.5, 6, 12, 9, 16.5, 10.5, 16.5, 9, 19.5, 7.5, 19.5),
+                (21, 12, 16.5, 19.5, 12, 19.5, 13.5, 16.5, 15, 16.5, 18, 12, 15, 7.5, 13.5, 7.5, 15, 4.5, 16.5, 4.5),
+                (12, 9.75, 14.25, 12, 12, 14.25, 9.75, 12),
+            },
+        )
 
     def test_api_messages_kind_report_rendering(self) -> None:
         call = self._post_call(**{"from": "cursor-cli", "to": "codex", "subject": "浮层回执测试"})

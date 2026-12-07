@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from collab import adapters, cli, registry, runners, schema, watch
 from collab.overlay import data as overlay_data
+from collab.overlay import server as overlay_server
 
 
 class Stage4Case(unittest.TestCase):
@@ -493,7 +498,6 @@ class Stage4Case(unittest.TestCase):
             self.assertTrue(json.loads(pulse_res.stdout)["ok"])
 
     def test_independent_api_bindings_and_security_boundaries(self) -> None:
-        from unittest.mock import patch
         from collab import api_channel
 
         # 1) api serve 非回环地址无令牌时必须拒绝
@@ -628,11 +632,8 @@ class Stage4Case(unittest.TestCase):
 
     def test_release_exports_env_isolation_and_overlay_pid_root_isolation(self) -> None:
         import importlib
-        import subprocess
-        from unittest.mock import patch
         import collab
         from collab import api_channel
-        from collab.overlay import server as overlay_server
 
         # 1) 顶层导出全部真实可导入，无已移除的 plan 模块
         self.assertEqual(collab.__all__, ["schema", "runners", "api_channel"])
@@ -684,3 +685,161 @@ class Stage4Case(unittest.TestCase):
                 self.assertFalse(overlay_server._pid_is_collab_overlay(12345, self.root))
             with patch("subprocess.run", return_value=fake_mine):
                 self.assertTrue(overlay_server._pid_is_collab_overlay(12345, self.root))
+
+
+class OverlayPIDTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.pid_path = self.root / ".collab_overlay.pid"
+        self.pid = 12345
+
+    def test_pid_alive_distinguishes_permission_denied_and_missing_process(self) -> None:
+        cases = (
+            (PermissionError(errno.EPERM, "permission denied"), True),
+            (ProcessLookupError(errno.ESRCH, "no such process"), False),
+        )
+        for error, alive in cases:
+            with self.subTest(error=error), patch.object(os, "kill", side_effect=error) as kill:
+                self.assertIs(overlay_server._pid_alive(self.pid), alive)
+                kill.assert_called_once_with(self.pid, 0)
+
+    def test_pid_alive_rejects_nonpositive_pids_without_signalling(self) -> None:
+        with patch.object(os, "kill") as kill:
+            self.assertFalse(overlay_server._pid_alive(0))
+            self.assertFalse(overlay_server._pid_alive(-1))
+        kill.assert_not_called()
+
+    def test_stop_preserves_pid_file_for_uninspectable_process(self) -> None:
+        overlay_server._write_pid_file(self.root, self.pid, 18790)
+        original = self.pid_path.read_bytes()
+        stderr = io.StringIO()
+        with (
+            patch.object(overlay_server, "_inspect_overlay_pid", return_value="unknown") as inspect,
+            patch.object(os, "kill") as kill,
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(overlay_server.stop_overlay_daemon(self.root), 1)
+        inspect.assert_called_once_with(self.pid, self.root)
+        kill.assert_not_called()
+        self.assertEqual(self.pid_path.read_bytes(), original)
+        self.assertIn("已保留 .collab_overlay.pid", stderr.getvalue())
+
+    def test_status_reports_uninspectable_process_as_unknown(self) -> None:
+        overlay_server._write_pid_file(self.root, self.pid, 18791)
+        stdout = io.StringIO()
+        with (
+            patch.object(overlay_server, "_inspect_overlay_pid", return_value="unknown"),
+            contextlib.redirect_stdout(stdout),
+        ):
+            self.assertEqual(overlay_server.status_overlay_daemon(self.root), 0)
+        self.assertIn(f"状态未知（pid={self.pid}", stdout.getvalue())
+        self.assertIn("http://127.0.0.1:18791", stdout.getvalue())
+        self.assertNotIn("残留 PID 文件", stdout.getvalue())
+        self.assertNotIn("未运行", stdout.getvalue())
+
+    def test_pid_file_cleanup_only_removes_matching_pid(self) -> None:
+        overlay_server._write_pid_file(self.root, self.pid, 18790)
+        newer_pid = self.pid + 1
+        overlay_server._write_pid_file(self.root, newer_pid, 18791)
+        original = self.pid_path.read_bytes()
+        overlay_server._remove_pid_file_if_owned(self.root, self.pid)
+        self.assertEqual(self.pid_path.read_bytes(), original)
+        overlay_server._remove_pid_file_if_owned(self.root, newer_pid)
+        self.assertFalse(self.pid_path.exists())
+
+    def test_serve_writes_pid_file_after_binding_and_cleans_up_on_return(self) -> None:
+        port = 18791
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        with patch.object(overlay_server, "OverlayServer") as bind, contextlib.redirect_stdout(io.StringIO()):
+            server = bind.return_value
+            server.server_address = (overlay_server.DEFAULT_HOST, port)
+
+            def bind_server(root, requested_port):
+                self.assertEqual((root, requested_port), (self.root, 0))
+                self.assertFalse(self.pid_path.exists())
+                return server
+
+            def serve_forever():
+                info = json.loads(self.pid_path.read_text(encoding="utf-8"))
+                self.assertEqual((info["pid"], info["port"]), (os.getpid(), port))
+
+            bind.side_effect = bind_server
+            server.serve_forever.side_effect = serve_forever
+            self.assertEqual(overlay_server.serve_overlay(self.root, 0), 0)
+        server.serve_forever.assert_called_once_with()
+        server.server_close.assert_called_once_with()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous_sigterm)
+        self.assertFalse(self.pid_path.exists())
+
+    def test_serve_publishes_bound_port_and_removes_pid_file_on_sigterm(self) -> None:
+        try:
+            with overlay_server.OverlayServer(self.root, 0):
+                pass
+        except PermissionError as exc:
+            self.skipTest(f"Sandbox prevents binding a loopback socket: {exc}")
+
+        src = Path(__file__).resolve().parents[1]
+        env = {**os.environ, "PYTHONPATH": str(src)}
+        command = [sys.executable, "-m", "collab", "overlay", "serve", "--root", str(self.root), "--port", "0"]
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                deadline = time.monotonic() + 5.0
+                while not self.pid_path.is_file():
+                    if proc.poll() is not None:
+                        _, stderr = proc.communicate()
+                        self.fail(f"Overlay exited before publishing its PID file: {stderr}")
+                    if time.monotonic() >= deadline:
+                        self.fail("Overlay did not publish its PID file")
+                    time.sleep(0.05)
+
+                info = json.loads(self.pid_path.read_text(encoding="utf-8"))
+                self.assertEqual(info["pid"], proc.pid)
+                self.assertEqual(info["host"], overlay_server.DEFAULT_HOST)
+                self.assertEqual(info["root"], str(self.root))
+                self.assertGreater(info["port"], 0)
+                proc.terminate()
+                stdout, stderr = proc.communicate(timeout=5.0)
+                self.assertEqual(proc.returncode, 0, stderr)
+                self.assertIn(f"http://{info['host']}:{info['port']}", stdout)
+                self.assertFalse(self.pid_path.exists())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+
+    def test_serve_bind_failure_preserves_existing_pid_file(self) -> None:
+        overlay_server._write_pid_file(self.root, self.pid, 18790)
+        original = self.pid_path.read_bytes()
+
+        def fail_bind(root, port):
+            self.assertEqual((root, port), (self.root, 18790))
+            self.assertEqual(self.pid_path.read_bytes(), original)
+            raise OSError(errno.EADDRINUSE, "address already in use")
+
+        with patch.object(overlay_server, "OverlayServer", side_effect=fail_bind), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(overlay_server.serve_overlay(self.root, 18790), 1)
+        self.assertEqual(self.pid_path.read_bytes(), original)
+
+    def test_stop_waits_for_pid_to_exit_before_removing_pid_file(self) -> None:
+        overlay_server._write_pid_file(self.root, self.pid, 18790)
+        alive = iter([True, True, False])
+
+        def check_alive(pid):
+            self.assertEqual(pid, self.pid)
+            self.assertTrue(self.pid_path.is_file())
+            return next(alive)
+
+        with (
+            patch.object(overlay_server, "_inspect_overlay_pid", return_value="match"),
+            patch.object(overlay_server, "_pid_alive", side_effect=check_alive) as pid_alive,
+            patch.object(overlay_server.time, "sleep") as sleep,
+            patch.object(os, "kill") as kill,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(overlay_server.stop_overlay_daemon(self.root), 0)
+        kill.assert_called_once_with(self.pid, signal.SIGTERM)
+        self.assertEqual(pid_alive.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertFalse(self.pid_path.exists())

@@ -231,7 +231,7 @@ final class CollabBackend {
         guard FileManager.default.isExecutableFile(atPath: binPath) else { return }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binPath)
-        proc.arguments = ["overlay", "serve", "--port", String(port)]
+        proc.arguments = ["overlay", "serve", "--root", workspaceRoot, "--port", String(port)]
         proc.currentDirectoryURL = URL(fileURLWithPath: workspaceRoot)
         var env = ProcessInfo.processInfo.environment
         env["COLLAB_ROOT"] = workspaceRoot
@@ -529,11 +529,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     // MARK: - Menu Bar
 
+    private func makeSplitPrismTrayIcon() -> NSImage {
+        let img = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
+            let scale = CGFloat(18.0 / 24.0)
+
+            func fillPolygon(_ vertices: [(CGFloat, CGFloat)]) {
+                let points = vertices.map { x, y in NSPoint(x: x * scale, y: y * scale) }
+                guard let first = points.first else { return }
+                let path = NSBezierPath()
+                path.move(to: first)
+                for point in points.dropFirst() {
+                    path.line(to: point)
+                }
+                path.close()
+                path.fill()
+            }
+
+            NSColor.black.setFill()
+            let reply: [(CGFloat, CGFloat)] = [
+                (3, 12), (7.5, 4.5), (12, 4.5), (10.5, 7.5), (9, 7.5),
+                (6, 12), (9, 16.5), (10.5, 16.5), (9, 19.5), (7.5, 19.5),
+            ]
+            let call: [(CGFloat, CGFloat)] = [
+                (21, 12), (16.5, 19.5), (12, 19.5), (13.5, 16.5), (15, 16.5),
+                (18, 12), (15, 7.5), (13.5, 7.5), (15, 4.5), (16.5, 4.5),
+            ]
+            let core: [(CGFloat, CGFloat)] = [(12, 9.75), (14.25, 12), (12, 14.25), (9.75, 12)]
+            fillPolygon(reply)
+            fillPolygon(call)
+            fillPolygon(core)
+            return true
+        }
+        img.isTemplate = true
+        img.accessibilityDescription = "Collab 协作台浮层"
+        return img
+    }
+
     func setupMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let icon = NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill", accessibilityDescription: "协作台浮层")
-        statusItem.button?.image = icon
-        if icon == nil { statusItem.button?.title = "💬" }
+        statusItem.button?.image = makeSplitPrismTrayIcon()
 
         let menu = NSMenu()
         menu.delegate = self
