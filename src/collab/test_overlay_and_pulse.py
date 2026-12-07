@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -728,6 +729,94 @@ class OverlayHttpTests(OverlayAndPulseCase):
         for marker in ("wt-tag", "openWorktreeDiff", "/api/worktree_diff"):
             self.assertIn(marker, ui_text)
         self.assertNotIn("innerHTML", ui_text)
+
+    def test_missing_avatar_stops_polling_until_manual_refresh(self) -> None:
+        ui_text = overlay_server.UI_HTML_PATH.read_text(encoding="utf-8")
+        for marker in ("missingAvatars", "resetAvatarCache", "avatarSrc", "刷新头像"):
+            self.assertIn(marker, ui_text)
+        self.assertNotIn("innerHTML", ui_text)
+
+        fallback_dir = self.root / "builtin_assets"
+        fallback_dir.mkdir()
+        avatar_bytes = b"\x89PNG\r\n\x1a\navatar"
+        (fallback_dir / "demo.png").write_bytes(avatar_bytes)
+        lines = [
+            "GET /assets/demo.png?v=123456 HTTP/1.1",
+            "Host: 127.0.0.1:18790",
+            "Origin: http://127.0.0.1:18790",
+            "",
+            "",
+        ]
+        client, peer = socket.socketpair()
+        with client, peer:
+            client.settimeout(5)
+            client.sendall("\r\n".join(lines).encode())
+            client.shutdown(socket.SHUT_WR)
+            handler = overlay_server.make_handler_class(self.root, assets_dir=fallback_dir, quiet=True)
+            handler(peer, ("127.0.0.1", 1), SimpleNamespace(server_address=("127.0.0.1", 18790)))
+            response = http.client.HTTPResponse(client)
+            response.begin()
+            self.assertEqual((response.status, response.read()), (200, avatar_bytes))
+
+        node = shutil.which("node")
+        if node is None:
+            return
+        script, = re.findall(r"<script>(.*?)</script>", ui_text, re.S)
+        checked = subprocess.run([node, "--check", "-"], input=script, capture_output=True, text=True, timeout=10)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        parts = [
+            re.search(r"^  const PALETTE = .*?^  const avatarFile = .*?;", script, re.M | re.S)[0],
+            re.search(r"^  const missingAvatars = new Set\(\);.*?^  function resetAvatarCache\(.*?^  \}", script, re.M | re.S)[0],
+            re.search(r"^  function makeChannelAvatar\(ch\).*?^  \}", script, re.M | re.S)[0],
+            re.search(r"^  function makeAvatar\(from\).*?^  \}", script, re.M | re.S)[0],
+        ]
+        harness = r"""
+const assert = require('node:assert/strict');
+let createdImgs = 0;
+function makeNode(tag, cls = '', text = '') {
+  return {
+    tag, cls, textContent: text, children: [], listeners: {}, style: {},
+    classList: {
+      set: new Set(),
+      add(c) { this.set.add(c); },
+      has(c) { return this.set.has(c); }
+    },
+    append(...items) { this.children.push(...items); },
+    addEventListener(ev, fn) { this.listeners[ev] = fn; }
+  };
+}
+const el = (tag, cls, text) => makeNode(tag, cls, text);
+const document = {
+  createElement(tag) {
+    if (tag === 'img') createdImgs += 1;
+    return makeNode(tag);
+  }
+};
+const ch = { id: 'api', label: 'API', shortName: 'Ap' };
+const av1 = makeChannelAvatar(ch);
+assert.equal(createdImgs, 1);
+assert.equal(av1.children[0].src, '/assets/api.png');
+av1.children[0].listeners.error();
+assert.equal(av1.classList.has('fallback'), true);
+
+const av2 = makeChannelAvatar(ch);
+assert.equal(createdImgs, 1);
+assert.equal(av2.classList.has('fallback'), true);
+assert.equal(av2.children.length, 1);
+
+const cardAv = makeAvatar('api');
+assert.equal(createdImgs, 1);
+assert.equal(cardAv.classList.has('fallback'), true);
+
+resetAvatarCache('api');
+const av3 = makeChannelAvatar(ch);
+assert.equal(createdImgs, 2);
+assert.match(av3.children[0].src, /^\/assets\/api\.png\?v=\d+$/);
+"""
+        executed = subprocess.run(
+            [node, "-"], input="\n".join(parts) + harness, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(executed.returncode, 0, executed.stderr)
 
     def test_dynamic_agent_short_name_disabled_history_and_no_secret_leak(self) -> None:
         from collab import helper_models, registry

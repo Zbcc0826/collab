@@ -516,6 +516,17 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   const arcColor = p => p == null ? 'rgba(255,255,255,.22)' : p <= 15 ? '#f87171' : p <= 35 ? '#fbbf24' : '#34d399';
   const SHORT_NAMES = { agy: 'Ag', codex: 'Cx', gemini: 'Ge', cursor: 'Cu', 'cursor-cli': 'Cu', api: 'Ap' };
   const avatarFile = id => String(id || '').toLowerCase() === 'cursor-cli' ? 'cursor' : String(id || '').toLowerCase();
+  const missingAvatars = new Set();
+  let avatarBust = 0;
+  function avatarSrc(key) {
+    const base = `/assets/${encodeURIComponent(key)}.png`;
+    return avatarBust ? `${base}?v=${avatarBust}` : base;
+  }
+  function resetAvatarCache(key = null) {
+    if (key) missingAvatars.delete(key);
+    else missingAvatars.clear();
+    avatarBust = Date.now();
+  }
   const clampPct = v => v == null || isNaN(Number(v)) ? null : Math.max(0, Math.min(100, Math.round(Number(v))));
 
   function formatRecoverHHMM(iso) {
@@ -679,13 +690,24 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   }
 
   function makeChannelAvatar(ch) {
+    const key = avatarFile(ch.id);
     const wrap = el('span', 'ch-av');
     wrap.style.background = colorOf(ch.id);
+    const fb = el('span', 'ch-av-fb', ch.shortName);
+    if (missingAvatars.has(key)) {
+      wrap.classList.add('fallback');
+      wrap.append(fb);
+      return wrap;
+    }
     const img = document.createElement('img');
-    img.src = `/assets/${encodeURIComponent(avatarFile(ch.id))}.png`;
+    img.src = avatarSrc(key);
     img.alt = ch.label;
-    img.addEventListener('error', () => { img.style.display = 'none'; wrap.classList.add('fallback'); });
-    wrap.append(img, el('span', 'ch-av-fb', ch.shortName));
+    img.addEventListener('error', () => {
+      missingAvatars.add(key);
+      img.style.display = 'none';
+      wrap.classList.add('fallback');
+    });
+    wrap.append(img, fb);
     return wrap;
   }
 
@@ -872,6 +894,16 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       addRow('已接入模型', `${ch.helperModels.length} 个（${names}${ch.helperModels.length > 3 ? '…' : ''}）`);
     }
     pop.append(el('div', 'qp-div'));
+    const avFoot = el('button', 'qp-foot');
+    avFoot.type = 'button';
+    avFoot.append(el('span', '', '刷新头像'), el('span', '', '↻'));
+    avFoot.addEventListener('click', () => {
+      resetAvatarCache(avatarFile(ch.id));
+      hideQPop();
+      if (state.channels.length) renderChannels(state.channels);
+      renderMessages(state.allMessages);
+    });
+    pop.append(avFoot);
     const foot = el('button', 'qp-foot');
     foot.type = 'button';
     foot.append(el('span', '', '查看详细用量'), el('span', '', '›'));
@@ -1425,13 +1457,24 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
 
   function makeAvatar(from) {
     const name = String(from || '?');
+    const key = avatarFile(name);
     const av = el('div', 'av');
     av.style.background = colorOf(name);
+    const badge = el('span', 'badge', name.slice(0, 1).toUpperCase());
+    if (missingAvatars.has(key)) {
+      av.classList.add('fallback');
+      av.append(badge);
+      return av;
+    }
     const img = document.createElement('img');
-    img.src = `/assets/${encodeURIComponent(avatarFile(name))}.png`;
+    img.src = avatarSrc(key);
     img.alt = name;
-    img.addEventListener('error', () => { img.style.display = 'none'; av.classList.add('fallback'); });
-    av.append(img, el('span', 'badge', name.slice(0, 1).toUpperCase()));
+    img.addEventListener('error', () => {
+      missingAvatars.add(key);
+      img.style.display = 'none';
+      av.classList.add('fallback');
+    });
+    av.append(img, badge);
     return av;
   }
 
@@ -1982,7 +2025,10 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     clearTimeout(state.pollTimer);
     state.refreshing = true;
     state.refreshQueued = false;
-    if (manual) $('btn-refresh').classList.add('spin');
+    if (manual) {
+      $('btn-refresh').classList.add('spin');
+      resetAvatarCache();
+    }
     try {
       await fetchProjects();
       await Promise.all([fetchMessages(), fetchQuota(), fetchPulse()]);

@@ -118,13 +118,13 @@
 | 结束待查收 | `done` 或 `error` | `awaiting_pickup` | 受管执行器正常结束或出错（仅读 `show` 不消除待查收） | 运行器自动投影 |
 | 主动中止 | `cancelled` | `none`（不进入待查收） | `cancel` / `collab_cancel` / 浮层「中止」 | 任务参与者 |
 | 确认已查收 | `done` 或 `error` | `picked_up` | `pickup --ack` / `collab_pickup(ack=true)` / `followup` / 浮层「标记已跟进」 / 发起方 `post review --verdict accept` | 发起方或人工 |
-| 验收闭环 | 保持原执行状态 | `picked_up` | `post review --verdict accept\|revise\|reject` 与可选 `post reply --stance accept\|clarify\|disagree` | 发起方 / 被评价方 |
+| 验收闭环 | 保持原执行状态 | `picked_up` | **发起方** `post review --verdict accept`（第三方评审不改变交付态）；需要修订或驳回用 `--verdict revise\|reject`；被评价方可用 `post reply --stance accept\|clarify\|disagree` 回应 | 发起方 / 被评价方 |
 
 **`pickup --ack`、`followup` 与 `post review` 的选择边界：**
 
 - **`pickup --ack`**（MCP `collab_pickup(..., ack=true)`）：面向发起方 Agent 的**逐轮快照防呆确认**，必须同时校验 `run_id` 与 `snapshot_id`，只写入 `acked_at` / `acked_by` 表达「我已读到」，不生成评价留言。
 - **`followup`**（对应浮层「标记已跟进」）：面向**人工操作**或无锁定身份的**共享受限会话**做跟进收尾确认（`--snapshot-id` 可选）。
-- **`post review`**（MCP `collab_post_review`）：生成不可变评审留言回给执行者；当**原发起方**直接投递 `verdict=accept` 时，系统会自动顺带确认对应的已结束受管轮次（无需再重复跑一次 `pickup --ack`）。
+- **`post review`**（MCP `collab_post_review`）：生成不可变评审留言回给执行者；当**原发起方**直接投递 `verdict=accept` 时，系统会自动顺带确认对应的已结束受管轮次（无需再重复跑一次 `pickup --ack`）。仅当评审人是该 call 的原发起方时才顺带确认交付态，第三方评审不会把 `delivery_state` 推到 `picked_up`。
 - **验收与「部分完成」语义**：`accept` 与 `call.status` 相互独立。已结束但非 `done`（如 `error`/超时/`cancelled`）的工单在最新评价为 `accept` 时，`context`、`summary.md` 和浮层显示「部分完成」，原始执行状态保持不变。
 
 **新 Agent 自助接入要点**（详见 `Agent_Description/collab.md`）：
