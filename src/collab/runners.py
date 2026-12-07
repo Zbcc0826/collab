@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.error
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -540,11 +540,21 @@ def _sync_run_record(
             for key, value in updates.items():
                 if value is not None or key in (
                     "started_at", "finished_at", "exit_code", "artifact_path",
-                    "snapshot_id", "snapshot_path", "report_id", "acked_at", "acked_by",
+                    "snapshot_id", "snapshot_path", "report_id", "acked_at", "acked_by", "worktree",
                 ):
                     row[key] = value
             return row
     return None
+
+
+def _sync_run_worktree(msg: dict[str, Any], run_id: str, meta: dict[str, Any]) -> None:
+    record = schema.get_run_record(msg, run_id)
+    current = record.get("worktree") if record is not None else None
+    # A cancelled run may have been cleaned up before its worker finalizes.
+    if isinstance(current, dict) and current.get("status") == "removed":
+        return
+    _sync_run_record(msg, run_id, worktree=meta)
+    msg["worktree"] = meta
 
 
 def _empty_snapshot_id(run_id: str, tag: str) -> str:
@@ -1247,6 +1257,18 @@ def _read_workspace_output(root: Path, raw_path: Any) -> str:
 
 
 def _extract_report_summary(root: Path, final_msg: dict[str, Any], *, stdout: str = "", stderr: str = "") -> str:
+    summary = _extract_report_text(root, final_msg, stdout=stdout, stderr=stderr)
+    meta = final_msg.get("worktree")
+    if isinstance(meta, dict) and meta.get("branch"):
+        suffix = _redact_summary(
+            f"[worktree: {meta['branch']}, changed={meta.get('changed_files', 0)}, ahead={meta.get('commits_ahead', 0)}]"
+        )
+        limit = schema.REPORT_SUMMARY_MAX - len(suffix) - 1
+        return f"{summary[:limit]} {suffix}"
+    return summary
+
+
+def _extract_report_text(root: Path, final_msg: dict[str, Any], *, stdout: str, stderr: str) -> str:
     status = final_msg.get("status")
     out_path = (final_msg.get("call") or {}).get("output_path")
     outside_output = isinstance(out_path, str) and bool(out_path.strip()) and not _is_within_workspace(root, out_path)
@@ -1492,7 +1514,7 @@ def _deliver_report_safe(
 
 
 def _trim_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """保留全部未确认受管终态与进行中轮次，仅裁剪最旧的已确认或非受管记录。"""
+    """保留未确认受管终态、进行中轮次及关联 worktree 的轮次。"""
     if len(runs) <= MAX_RUN_HISTORY:
         return runs
     excess = len(runs) - MAX_RUN_HISTORY
@@ -1500,6 +1522,7 @@ def _trim_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for row in runs:
         if excess > 0 and not (
             row.get("status") in ("starting", "running", "cancelling")
+            or isinstance(row.get("worktree"), dict)
             or (
                 row.get("managed")
                 and row.get("status") in schema.TERMINAL_STATUSES
@@ -1673,6 +1696,9 @@ def preclaim_run(
             msg.pop(field, None)
 
         runs = schema.get_call_runs(msg)
+        previous_worktree = msg.get("worktree")
+        if isinstance(previous_worktree, dict) and any(row.get("worktree") == previous_worktree for row in runs):
+            msg.pop("worktree")
         runs.append(
             {
                 "run_id": run_id,
@@ -1793,6 +1819,8 @@ def run_saved(
     require_expected_run_id: bool = False,
 ) -> dict[str, Any]:
     """执行一条已投递的 call（统一预占位 -> 认领 -> 不可变产物与终态提交），并回写状态。"""
+    from collab import worktrees
+
     if claim_run_id is None:
         claimed = preclaim_run(
             root,
@@ -1843,9 +1871,23 @@ def run_saved(
         schema.mark_summary_dirty(root, proj_id)
         run = _Run(path, run_token, root=root)
         _append_runner_log(root, rel_dir, "claimed", stage="running", detail=f"cli={call.get('cli')}")
+        wt_meta = None
         try:
+            exec_call = call
+            if call.get("worktree"):
+                wt_meta = worktrees.create_worktree(
+                    root, proj_id, message_id, claim_run_id, Path(call["cwd"]), base_ref=call.get("worktree_base"),
+                )
+                with run.locked() as msg:
+                    _sync_run_worktree(msg, claim_run_id, wt_meta)
+                    schema.write_message(path, msg)
+                _append_runner_log(
+                    root, rel_dir, "worktree_created", stage="running",
+                    detail=f"branch={wt_meta['branch']} path={wt_meta['path']}",
+                )
+                exec_call = dict(call, cwd=wt_meta["effective_cwd"])
             code, stdout, stderr = execute_call(
-                call,
+                exec_call,
                 root=root,
                 runner=runner,
                 api_complete=api_complete,
@@ -1854,6 +1896,9 @@ def run_saved(
                 sleeper=sleeper,
                 run_state=run,
             )
+            if wt_meta is not None:
+                with suppress(Exception):
+                    wt_meta = worktrees.inspect_worktree(wt_meta)
             text = clip_output(stdout)
             if text and not text.endswith("\n"):
                 text += "\n"
@@ -1873,6 +1918,8 @@ def run_saved(
             final_msg: dict[str, Any] | None = None
             while True:
                 with run.locked() as msg:
+                    if wt_meta is not None:
+                        _sync_run_worktree(msg, claim_run_id, wt_meta)
                     if msg["status"] == "running":
                         output.write_text(text, encoding="utf-8")
                         finished_at = schema.now_iso()
@@ -1893,9 +1940,14 @@ def run_saved(
                             report_delivery_state="skipped" if no_feedback else "pending",
                             **artifact_info,
                         )
-                    elif msg["status"] == "cancelling":
-                        if "relay_job_id" not in msg or _relay_finished(Path(msg["relay_dir"]), msg["relay_job_id"]):
-                            _cancelled(msg)
+                    elif msg["status"] == "cancelling" or (wt_meta is not None and msg["status"] == "cancelled"):
+                        if (
+                            msg["status"] == "cancelled"
+                            or "relay_job_id" not in msg
+                            or _relay_finished(Path(msg["relay_dir"]), msg["relay_job_id"])
+                        ):
+                            if msg["status"] == "cancelling":
+                                _cancelled(msg)
                             msg["canceled_run_id"] = claim_run_id
                             summary = _extract_report_summary(root, msg, stdout=stdout or "", stderr=stderr or "")
                             _sync_run_record(
@@ -1949,10 +2001,15 @@ def run_saved(
             schema.mark_summary_dirty(root, proj_id)
             return final_msg
         except Exception as exc:
+            if wt_meta is not None:
+                with suppress(Exception):
+                    wt_meta = worktrees.inspect_worktree(wt_meta)
             target_agent = None
             final_status = None
             final_err_msg: dict[str, Any] | None = None
             with run.locked() as msg:
+                if wt_meta is not None:
+                    _sync_run_worktree(msg, claim_run_id, wt_meta)
                 if msg["status"] == "running":
                     msg.update(status="error", finished_at=schema.now_iso())
                 elif msg["status"] == "cancelling" and "relay_job_id" not in msg:

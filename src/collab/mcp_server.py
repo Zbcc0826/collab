@@ -1197,6 +1197,8 @@ class CollabMCPServer:
                         "project": {"type": "string"},
                         "visibility": _VISIBILITY_SCHEMA,
                         "cwd": {"type": "string", "description": "Optional working directory (defaults to project cwd)."},
+                        "worktree": {"type": "boolean", "default": False, "description": "Run in an isolated Git worktree branch under the project directory."},
+                        "worktree_base": {"type": "string", "description": "Optional base Git ref for --worktree (defaults to HEAD)."},
                         "sandbox": {"type": "string", "enum": list(schema.SANDBOXES)},
                         "mode": {"type": "string"},
                         "model": {"type": "string"},
@@ -1739,6 +1741,10 @@ class CollabMCPServer:
             "timeout_sec": timeout_sec,
             "overwrite": _optional_bool(args, "overwrite", default=False),
         }
+        if _optional_bool(args, "worktree", default=False):
+            call_block["worktree"] = True
+        if "worktree_base" in args:
+            call_block["worktree_base"] = args["worktree_base"]
         if prompt is not None and prompt.strip():
             call_block["prompt"] = prompt
         for opt_key in ("cwd", "sandbox", "mode", "model", "dispatch_mode"):
@@ -1779,6 +1785,7 @@ class CollabMCPServer:
             "project": message.get("project"),
             "visibility": message.get("visibility"),
             "call": message.get("call"),
+            "worktree": bool(message["call"].get("worktree")),
         }
         cli_label = message["call"]["cli"] or "none"
         return _tool_ok(f"posted call {message['id']} ({sender} -> {to}, cli={cli_label})\n{msg_path}", result)

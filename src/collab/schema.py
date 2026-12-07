@@ -43,7 +43,7 @@ TRANSIENT_RUN_FIELDS = {
     "cancel_reason", "cancel_requested_at",
     "starting_expires_at", "canceled_run_id",
 }
-RUN_FIELDS = TRANSIENT_RUN_FIELDS | {"active_run_id", "runs", "idempotency_keys"}
+RUN_FIELDS = TRANSIENT_RUN_FIELDS | {"active_run_id", "runs", "idempotency_keys", "worktree"}
 VERDICTS = ("accept", "revise", "reject")
 STANCES = ("accept", "clarify", "disagree")
 SANDBOXES = ("read-only", "workspace-write")
@@ -199,11 +199,22 @@ def validate_call(
     allow_missing_input: bool = False,
     allow_missing_output_parent: bool = False,
     default_cwd: str | None = None,
+    validate_git_repo: bool = False,
 ) -> dict[str, Any]:
     """校验 call 块。post 时输入文件必须已经存在（或由托管附件生成）。"""
     if not isinstance(raw, dict):
         raise ValueError("call 必须是对象")
+    from collab import worktrees
+
+    worktree = raw.get("worktree")
+    if worktree is not None and not isinstance(worktree, bool):
+        raise ValueError("worktree 必须是布尔值")
+    worktree_base = worktrees.validate_base_ref(raw.get("worktree_base"))
+    if worktree_base is not None and not worktree:
+        raise ValueError("指定 worktree_base 时必须同时启用 worktree")
     cli = raw.get("cli")
+    if worktree and cli in (None, "", "none", "api"):
+        raise ValueError("未绑定本地可执行 CLI（或 api 通道）的 call 不能使用 --worktree")
     dispatch = raw.get("dispatch_mode")
     if cli in (None, "", "none"):
         cli = None
@@ -281,7 +292,7 @@ def validate_call(
     overwrite = raw.get("overwrite")
     if overwrite not in (None, False, True):
         raise ValueError("overwrite 必须是布尔值")
-    return {
+    call = {
         "cli": cli,
         "input_path": input_path,
         "output_path": output_path,
@@ -293,6 +304,13 @@ def validate_call(
         "overwrite": bool(overwrite),
         "dispatch_mode": dispatch_mode,
     }
+    if worktree:
+        if validate_git_repo:
+            worktrees.resolve_git_context(Path(cwd), base_ref=worktree_base)
+        call["worktree"] = True
+        if worktree_base is not None:
+            call["worktree_base"] = worktree_base
+    return call
 
 
 def validate_run_id(value: Any) -> str:
@@ -665,6 +683,7 @@ def _prepare_message(
             allow_missing_input=(not new) or (pending_artifact is not None and pending_artifact["input_path"] is not None),
             allow_missing_output_parent=need_managed_out,
             default_cwd=project.get("cwd"),
+            validate_git_repo=new,
         )
         message["status"] = "open" if new else raw.get("status", "open")
         if not new:

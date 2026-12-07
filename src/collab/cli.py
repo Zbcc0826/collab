@@ -24,6 +24,7 @@ from collab import (
     schema,
     setup_client,
     watch,
+    worktrees,
 )
 from collab.overlay import server as overlay_server
 
@@ -80,6 +81,10 @@ def cmd_post_call(args: argparse.Namespace) -> int:
         call["prompt"] = args.prompt
     if args.cwd:
         call["cwd"] = args.cwd
+    if args.worktree:
+        call["worktree"] = True
+    if args.worktree_base is not None:
+        call["worktree_base"] = args.worktree_base
     if args.sandbox is not None:
         call["sandbox"] = args.sandbox
     if args.mode is not None:
@@ -553,6 +558,33 @@ def cmd_project(args: argparse.Namespace) -> int:
         return 0
     print(f"未知 project 子命令 {args.project_command}", file=sys.stderr)
     return 2
+
+
+def cmd_worktree(args: argparse.Namespace) -> int:
+    root = _root()
+    if args.action == "list":
+        result = worktrees.list_worktrees(root, project=args.project)
+        if not args.json:
+            for row in result:
+                print(f"{row['call_id']} {row['run_id'] or '-'} {row['status']} {row['branch']} "
+                      f"changed={row['changed_files']} ahead={row['commits_ahead']} {row['path']}")
+    elif args.action == "diff":
+        result = worktrees.diff_worktree(root, args.call_id, run_id=args.run_id, max_bytes=args.max_bytes)
+        if not args.json:
+            print(result["diff"], end="" if not result["diff"] or result["diff"].endswith("\n") else "\n")
+            for path in result["untracked_files"]:
+                print(f"?? {path}")
+            if result["truncated"]:
+                print("（差异已截断）")
+    else:
+        result = worktrees.cleanup_worktree(
+            root, args.call_id, run_id=args.run_id, delete_branch=args.delete_branch, force=args.force,
+        )
+        if not args.json:
+            print(f"{result['status']} {result['call_id']} {result['run_id'] or '-'} {result['branch']}")
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
 
 
 def cmd_context(args: argparse.Namespace) -> int:
@@ -1048,6 +1080,8 @@ def build_parser() -> argparse.ArgumentParser:
     call.add_argument("--output", help="标准输出写入的绝对路径（省略时自动分配到项目托管目录）")
     call.add_argument("--prompt", help="内联任务内容（省略 --input 时写入项目托管附件）")
     call.add_argument("--cwd", help="CLI 工作目录，默认项目 cwd 或协作目录")
+    call.add_argument("--worktree", action="store_true", help="在独立 Git worktree 分支中隔离执行（执行后保留供验收/合并）")
+    call.add_argument("--worktree-base", default=None, help="可选：worktree 基准 Git 引用，默认使用当前 HEAD")
     call.add_argument("--sandbox", choices=schema.SANDBOXES, help="仅 codex：read-only 或 workspace-write")
     call.add_argument(
         "--mode",
@@ -1064,6 +1098,23 @@ def build_parser() -> argparse.ArgumentParser:
     call.add_argument("--overwrite", action="store_true", help="允许 run 覆盖已有产出")
     call.add_argument("--force", action="store_true", help="目标 Agent 暂不可用时仍强制投递")
     call.add_argument("--relates-to", help="可选的相关留言 id")
+
+    worktree = sub.add_parser("worktree", help="查看、比对与清理工单关联的 Git worktree")
+    worktree_sub = worktree.add_subparsers(dest="action", required=True)
+    worktree_list = worktree_sub.add_parser("list", help="列出工单关联的 worktree")
+    worktree_list.add_argument("--project")
+    worktree_list.add_argument("--json", action="store_true")
+    worktree_diff = worktree_sub.add_parser("diff", help="查看相对基准提交的差异")
+    worktree_diff.add_argument("call_id")
+    worktree_diff.add_argument("--run-id")
+    worktree_diff.add_argument("--max-bytes", type=int, default=worktrees.DEFAULT_DIFF_MAX_BYTES)
+    worktree_diff.add_argument("--json", action="store_true")
+    worktree_cleanup = worktree_sub.add_parser("cleanup", help="清理工单的 worktree")
+    worktree_cleanup.add_argument("call_id")
+    worktree_cleanup.add_argument("--run-id")
+    worktree_cleanup.add_argument("--delete-branch", action="store_true")
+    worktree_cleanup.add_argument("--force", action="store_true")
+    worktree_cleanup.add_argument("--json", action="store_true")
 
     report = post_sub.add_parser("report", help="为纯收件箱 call 手动投递回执并推进终态")
     report.add_argument("--from", dest="sender", required=True, help="发件人（必须是原 call 的收件人）")
@@ -1366,6 +1417,8 @@ def main(argv: list[str] | None = None) -> int:
             return api_channel.main(api_argv)
         if args.command == "project":
             return cmd_project(args)
+        if args.command == "worktree":
+            return cmd_worktree(args)
         if args.command == "context":
             return cmd_context(args)
         if args.command == "list":
