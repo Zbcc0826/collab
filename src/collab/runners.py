@@ -818,6 +818,41 @@ def codex_argv(call: dict[str, Any], prompt: str) -> list[str]:
     ]
 
 
+def _agy_denied_error(stdout: str) -> str | None:
+    """将 agy 无头模式权限被拒且无正文的假成功识别为显式失败。"""
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    denied = data.get("denied_actions")
+    if not isinstance(denied, list) or not denied:
+        return None
+    response = data.get("response")
+    if isinstance(response, str) and response.strip():
+        return None
+    labels: list[str] = []
+    for item in denied:
+        if not isinstance(item, dict):
+            continue
+        action = str(item.get("action") or "").strip()
+        display = str(item.get("display_name") or "").strip()
+        if action and display and display != action:
+            labels.append(f"{action} ({display})")
+        elif action or display:
+            labels.append(action or display)
+    unique_labels = list(dict.fromkeys(labels)) or ["未知动作"]
+    return (
+        "agy 无头模式权限被拒（无正文输出）："
+        + ", ".join(unique_labels)
+        + "；请调整 settings.json 白名单或改用交互式会话"
+    )
+
+
 def agy_argv(call: dict[str, Any]) -> list[str]:
     """Antigravity 封装脚本参数。禁止跳过权限确认。"""
     argv = [
@@ -1109,7 +1144,13 @@ def execute_call(
         relay_dir = resolve_agy_relay_dir()
         if relay_dir is not None:
             return run_agy_via_relay(call, relay_dir, clock=clock, sleeper=sleeper, run=run_state)
-        return _run_process(agy_argv(call), call["cwd"], timeout, runner, run_state)
+        code, stdout, stderr = _run_process(agy_argv(call), call["cwd"], timeout, runner, run_state)
+        if code == 0:
+            denied_err = _agy_denied_error(stdout)
+            if denied_err:
+                merged_err = f"{denied_err}\n{stderr}".strip() if (stderr or "").strip() else denied_err
+                return 1, stdout, merged_err
+        return code, stdout, stderr
     if cli == "cursor-cli":
         # 测试注入 runner 时不访问本机登录。正式执行先确认 agent 已登录。
         if runner is None:

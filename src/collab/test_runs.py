@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from collab import adapters, projects, pulse, registry, runners, schema, watch
@@ -391,6 +393,45 @@ class TicketBRunsTests(unittest.TestCase):
             self.root, msg3["id"], run_id=run3, snapshot_id=rec3["snapshot_id"], acked_by="agy"
         )
         self.assertEqual(schema.project_delivery_state(acked3["message"]), "picked_up")
+
+    def test_agy_denied_actions_marks_error_when_empty_and_done_when_answered(self) -> None:
+        denied_payload = json.dumps({
+            "conversation_id": "conv-denied",
+            "status": "SUCCESS",
+            "response": "",
+            "denied_actions": [{"action": "command", "display_name": "Bash"}],
+        }, ensure_ascii=False)
+        msg_denied = self._post_call(cli_name="agy", prompt="run git")
+        with patch.object(runners, "resolve_agy_relay_dir", return_value=None):
+            res_denied = runners.run_saved(
+                self.root,
+                msg_denied["id"],
+                managed=True,
+                no_feedback=True,
+                runner=lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=denied_payload, stderr=""),
+            )
+        self.assertEqual(res_denied["status"], "error")
+        self.assertEqual(res_denied["exit_code"], 1)
+        self.assertIn("权限被拒", res_denied["stderr_tail"])
+        self.assertIn("command (Bash)", res_denied["stderr_tail"])
+
+        answered_payload = json.dumps({
+            "conversation_id": "conv-answered",
+            "status": "SUCCESS",
+            "response": "已跳过受限命令并完成文件修改",
+            "denied_actions": [{"action": "command", "display_name": "Bash"}],
+        }, ensure_ascii=False)
+        msg_ok = self._post_call(cli_name="agy", prompt="edit file")
+        with patch.object(runners, "resolve_agy_relay_dir", return_value=None):
+            res_ok = runners.run_saved(
+                self.root,
+                msg_ok["id"],
+                managed=True,
+                no_feedback=True,
+                runner=lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=answered_payload, stderr=""),
+            )
+        self.assertEqual(res_ok["status"], "done")
+        self.assertEqual(res_ok["exit_code"], 0)
 
 
 if __name__ == "__main__":

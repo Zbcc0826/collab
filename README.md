@@ -518,6 +518,8 @@ COLLAB_API_MODEL="fast-chat-v1" \
   ./bin/collab overlay start --port 18790
   ./bin/collab overlay status
   ```
+
+  在 macOS 上构建 `macos/build/CollabOverlay.app` 后，`overlay start` 默认交由单应用 `CollabOverlay.app` 托管后端（脱离 IDE 终端生命周期，并与菜单栏唯一开机自启项 `io.github.collab.overlay` 保持统一）；仅需无界面后端时可设置环境变量 `COLLAB_OVERLAY_NO_APP=1`。
 - **HUD 概览**：两行顶栏（窄窗仍保留可见的 `COLLAB` 品牌）+ Split-Prism 图标跟随**当前项目最新一条 `call`** 的状态（idle / busy / err），并与单色 macOS 菜单栏图标同步；通道条支持双轨额度悬停卡与详情弹窗（`cycles` / `budget`、过期/探针异常提示、进度条）。
 - **主要能力简述**：
   - 待查收计数徽标与按发起方筛选的待查收条

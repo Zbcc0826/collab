@@ -725,13 +725,71 @@ def _pid_is_collab_overlay(pid: int, root: Path | None = None) -> bool:
     return _inspect_overlay_pid(pid, root) == "match"
 
 
+def _build_open_app_cmd(resolved_root: Path, app_path: Path, port: int) -> list[str]:
+    open_cmd = [
+        "/usr/bin/open",
+        "-n",
+        str(app_path),
+        "--env",
+        f"COLLAB_ROOT={resolved_root}",
+        "--env",
+        f"COLLAB_OVERLAY_PORT={port}",
+    ]
+    for env_key in ("COLLAB_BUNDLE_ID", "COLLAB_LAUNCH_LABEL"):
+        env_val = (os.environ.get(env_key) or "").strip()
+        if env_val:
+            open_cmd.extend(["--env", f"{env_key}={env_val}"])
+    return open_cmd
+
+
+def _wait_for_overlay_pid(
+    pid_path: Path, resolved_root: Path, default_port: int, *, timeout_sec: float,
+    expected_pid: int | None = None,
+) -> tuple[int, int] | None:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        with suppress(OSError, ValueError):
+            pid, info = _read_pid_file(pid_path)
+            if pid > 0 and (expected_pid is None or pid == expected_pid):
+                actual_port = int(info.get("port", default_port))
+                if expected_pid is not None or _inspect_overlay_pid(pid, resolved_root, port=actual_port) == "match":
+                    return pid, actual_port
+        time.sleep(0.05)
+    return None
+
+
 def start_overlay_daemon(root: Path, port: int | None = None) -> int:
-    """以后台独立会话启动协作台浮层服务（按 root + port 隔离，不跨实例误杀）。"""
+    """以后台独立会话启动协作台浮层服务（macOS 优先交由单应用 CollabOverlay.app 托管）。"""
     resolved_root = root.resolve()
     resolved_port = resolve_port(port)
     pid_path = _pid_file(resolved_root)
     if pid_path.is_file() and stop_overlay_daemon(resolved_root) != 0:
         return 1
+
+    app_path = resolved_root / "macos" / "build" / "CollabOverlay.app"
+    no_app = (os.environ.get("COLLAB_OVERLAY_NO_APP") or "").strip().lower() in ("1", "true", "yes")
+    if sys.platform == "darwin" and not no_app and app_path.is_dir():
+        open_cmd = _build_open_app_cmd(resolved_root, app_path, resolved_port)
+        try:
+            opened = subprocess.run(
+                open_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            opened = None
+        if opened is not None and opened.returncode == 0:
+            matched = _wait_for_overlay_pid(pid_path, resolved_root, resolved_port, timeout_sec=8.0)
+            if matched is not None:
+                pid, actual_port = matched
+                print(
+                    f"collab-overlay started (pid={pid}, url=http://{DEFAULT_HOST}:{actual_port}, "
+                    f"managed_by={app_path})"
+                )
+                return 0
 
     log_path = _log_file(resolved_root)
     env = os.environ.copy()
@@ -775,23 +833,9 @@ def start_overlay_daemon(root: Path, port: int | None = None) -> int:
             print(f"启动浮层服务超时，服务未写入 PID 文件；详情：{log_path}", file=sys.stderr)
             return 1
         time.sleep(0.05)
-    app_path = resolved_root / "macos" / "build" / "CollabOverlay.app"
     desktop_note = ""
-    no_app = (os.environ.get("COLLAB_OVERLAY_NO_APP") or "").strip().lower() in ("1", "true", "yes")
     if not no_app and app_path.is_dir():
-        open_cmd = [
-            "/usr/bin/open",
-            "-n",
-            str(app_path),
-            "--env",
-            f"COLLAB_ROOT={resolved_root}",
-            "--env",
-            f"COLLAB_OVERLAY_PORT={actual_port}",
-        ]
-        for env_key in ("COLLAB_BUNDLE_ID", "COLLAB_LAUNCH_LABEL"):
-            env_val = (os.environ.get(env_key) or "").strip()
-            if env_val:
-                open_cmd.extend(["--env", f"{env_key}={env_val}"])
+        open_cmd = _build_open_app_cmd(resolved_root, app_path, actual_port)
         try:
             subprocess.Popen(
                 open_cmd,

@@ -184,6 +184,11 @@ final class OverlayWebView: WKWebView {
 
 final class CollabBackend {
     private var process: Process?
+    private var isEnsuring = false
+    private var isStopping = false
+    private var consecutiveCrashCount = 0
+    private var waiters: [() -> Void] = []
+    var onRecovered: (() -> Void)?
     let port: Int
 
     init(port: Int) {
@@ -191,20 +196,41 @@ final class CollabBackend {
     }
 
     func ensureRunning(completion: @escaping () -> Void) {
-        checkAlive { [weak self] alive in
+        DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if alive {
-                completion()
+            self.isStopping = false
+            self.waiters.append(completion)
+            if self.isEnsuring {
                 return
             }
-            self.startLocalServer()
-            self.waitUntilAlive(retries: 25, completion: completion)
+            self.isEnsuring = true
+            self.checkAlive { [weak self] alive in
+                guard let self else { return }
+                if alive {
+                    self.consecutiveCrashCount = 0
+                    self.finishEnsure()
+                    return
+                }
+                self.startLocalServer()
+                self.waitUntilAlive(retries: 30) { [weak self] in
+                    self?.finishEnsure()
+                }
+            }
+        }
+    }
+
+    private func finishEnsure() {
+        isEnsuring = false
+        let callbacks = waiters
+        waiters.removeAll()
+        for cb in callbacks {
+            cb()
         }
     }
 
     private func checkAlive(completion: @escaping (Bool) -> Void) {
         guard let url = URL(string: "http://127.0.0.1:\(port)/api/health") else {
-            completion(false)
+            DispatchQueue.main.async { completion(false) }
             return
         }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.0)
@@ -226,9 +252,21 @@ final class CollabBackend {
         }.resume()
     }
 
+    private func openBackendLogHandle() -> FileHandle {
+        let logPath = (workspaceRoot as NSString).appendingPathComponent(".collab_overlay.log")
+        let fd = open(logPath, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        if fd >= 0 {
+            return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        }
+        return FileHandle.nullDevice
+    }
+
     private func startLocalServer() {
         let binPath = (workspaceRoot as NSString).appendingPathComponent("bin/collab")
         guard FileManager.default.isExecutableFile(atPath: binPath) else { return }
+        if let current = process, current.isRunning {
+            return
+        }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binPath)
         proc.arguments = ["overlay", "serve", "--root", workspaceRoot, "--port", String(port)]
@@ -243,25 +281,61 @@ final class CollabBackend {
         }
         proc.environment = env
         proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
-        self.process = proc
+        let logHandle = openBackendLogHandle()
+        proc.standardOutput = logHandle
+        proc.standardError = logHandle
+        proc.terminationHandler = { [weak self] finishedProc in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.process === finishedProc {
+                    self.process = nil
+                }
+                let status = finishedProc.terminationStatus
+                let stoppedByUserSignal = finishedProc.terminationReason == .uncaughtSignal
+                    && (status == SIGTERM || status == SIGINT)
+                let cleanExit = finishedProc.terminationReason == .exit && status == 0
+                if self.isStopping || stoppedByUserSignal || cleanExit {
+                    return
+                }
+                guard self.consecutiveCrashCount < 3 else { return }
+                self.consecutiveCrashCount += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    guard let self, !self.isStopping else { return }
+                    self.ensureRunning { [weak self] in
+                        self?.onRecovered?()
+                    }
+                }
+            }
+        }
+        do {
+            try proc.run()
+            self.process = proc
+        } catch {
+            self.process = nil
+        }
     }
 
     private func waitUntilAlive(retries: Int, completion: @escaping () -> Void) {
         checkAlive { [weak self] alive in
-            if alive || retries <= 0 {
+            guard let self else {
+                completion()
+                return
+            }
+            if alive {
+                self.consecutiveCrashCount = 0
+                completion()
+            } else if retries <= 0 {
                 completion()
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    self?.waitUntilAlive(retries: retries - 1, completion: completion)
+                    self.waitUntilAlive(retries: retries - 1, completion: completion)
                 }
             }
         }
     }
 
     func stopIfOwned() {
+        isStopping = true
         if let proc = process, proc.isRunning {
             proc.terminate()
         }
@@ -292,6 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     var currentOpacity: Double = 0.96
     var lockFD: Int32 = -1
     var reopenObserver: NSObjectProtocol?
+    var lastRecoveryAttempt = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let lockPath = (workspaceRoot as NSString).appendingPathComponent(".collab_overlay_app.lock")
@@ -307,10 +382,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         setupMenu()
         setupPanel()
 
+        backend.onRecovered = { [weak self] in
+            self?.loadOverlayURL()
+        }
+
         reopenObserver = DistributedNotificationCenter.default().addObserver(
             forName: reopenNote, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.showPanel()
+            guard let self else { return }
+            self.backend.ensureRunning { [weak self] in
+                self?.showPanel()
+                self?.loadOverlayURL()
+            }
         }
 
         backend.ensureRunning { [weak self] in
@@ -380,6 +463,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncCollapsedStateToWeb()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let now = Date()
+        guard now.timeIntervalSince(lastRecoveryAttempt) >= 3.0 else { return }
+        lastRecoveryAttempt = now
+        backend.ensureRunning { [weak self] in
+            self?.loadOverlayURL()
+        }
     }
 
     // MARK: - JS Bridge
@@ -520,7 +612,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     @objc func reloadWeb() {
-        loadOverlayURL()
+        backend.ensureRunning { [weak self] in
+            self?.loadOverlayURL()
+        }
     }
 
     @objc func quitApp() {

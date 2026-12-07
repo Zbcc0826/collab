@@ -1294,6 +1294,56 @@ assert.match(av3.children[0].src, /^\/assets\/api\.png\?v=\d+$/);
         self.assertIn("collab_pickup(", ui_text)
         self.assertIn("客户端取消等待 ≠ 中止任务", ui_text)
 
+    def test_start_overlay_daemon_delegates_to_app_on_darwin_and_respects_no_app(self) -> None:
+        app_dir = self.root / "macos" / "build" / "CollabOverlay.app"
+        app_dir.mkdir(parents=True)
+        pid_file = overlay_server._pid_file(self.root)
+
+        def fake_open(cmd, **_kwargs):
+            self.assertEqual(cmd[:3], ["/usr/bin/open", "-n", str(app_dir)])
+            overlay_server._write_pid_file(self.root, port=18888, pid=43210)
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(overlay_server.sys, "platform", "darwin"), \
+             patch.dict(os.environ, {"COLLAB_OVERLAY_NO_APP": ""}, clear=False), \
+             patch.object(overlay_server.subprocess, "run", side_effect=fake_open) as run_mock, \
+             patch.object(overlay_server, "_inspect_overlay_pid", return_value="match"), \
+             patch.object(overlay_server.subprocess, "Popen") as popen_mock:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = overlay_server.start_overlay_daemon(self.root, port=18888)
+        self.assertEqual(rc, 0)
+        run_mock.assert_called_once()
+        popen_mock.assert_not_called()
+        self.assertIn("managed_by=", buf.getvalue())
+        self.assertTrue(pid_file.is_file())
+
+        pid_file.unlink()
+
+        class FakeProc:
+            pid = 54321
+
+            @staticmethod
+            def poll():
+                return None
+
+        def fake_popen(cmd, **_kwargs):
+            self.assertEqual(cmd[1:4], ["-m", "collab", "overlay"])
+            overlay_server._write_pid_file(self.root, port=18889, pid=54321)
+            return FakeProc()
+
+        with patch.object(overlay_server.sys, "platform", "darwin"), \
+             patch.dict(os.environ, {"COLLAB_OVERLAY_NO_APP": "1"}, clear=False), \
+             patch.object(overlay_server.subprocess, "run") as run_mock, \
+             patch.object(overlay_server.subprocess, "Popen", side_effect=fake_popen) as popen_mock:
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = overlay_server.start_overlay_daemon(self.root, port=18889)
+        self.assertEqual(rc2, 0)
+        run_mock.assert_not_called()
+        popen_mock.assert_called_once()
+        self.assertIn("pid=54321", buf2.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

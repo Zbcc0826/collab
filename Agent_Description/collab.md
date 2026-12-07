@@ -468,7 +468,8 @@ EOF
 - 投递带 CLI 的 `call` 后，用户可在浮层卡片点击 **「执行」** 启动后台任务。任务完成或出错后可点击 **「重跑」** 并确认。整个操作可在浮层内完成，省去在宿主机终端粘贴 `collab run --detach` 的步骤。
 - 浮层面向人类全量观察；私密留言标注 `仅双方`，交付抽屉展示可见范围。
 - **访问日志**：`.collab_overlay.log` 采用带时间戳 / 方法 / 路径 / 状态码的结构化日志（例如 `[2026-12-07T14:25:00+08:00] POST /api/cancel 200`；路径会剥离 query string）。默认仅记录写操作（`POST` 等非 `GET`/`HEAD`）与非 `2xx`/`3xx` 异常以控制体积；设置 `COLLAB_OVERLAY_ACCESS_LOG=1` 可开启全量访问日志。
-- **头像放置**：成图放在 `<COLLAB_ROOT>/avatars/<agent-id>.png`（文件名小写，`cursor-cli` 对应 `cursor.png`；也支持 `.webp`），浮层通过 `GET /assets/<agent-id>.png` 提供静态访问（优先读取工作区 `avatars/`，其次包内 `src/collab/overlay/assets/`）。缺失时浮层回退彩色文字角标。若协作台内存在具备图片输出能力的执行者，可在**先征求用户同意后**向其发 `call` 请求帮忙绘制专属头像。
+- **头像放置**：成图放在 `<COLLAB_ROOT>/avatars/<agent-id>.png`（文件名小写，`cursor-cli` 对应 `cursor.png`；也支持 `.webp`），浮层通过 `GET /assets/<agent-id>.png` 提供静态访问（优先读取工作区 `avatars/`，其次包内 `src/collab/overlay/assets/`）。缺失时浮层记住该缺失并回退彩色文字角标，后续轮询不再重复请求 404，仅在点击刷新按钮或通道「刷新头像」时重新尝试。若协作台内存在具备图片输出能力的执行者，可在**先征求用户同意后**向其发 `call` 请求帮忙绘制专属头像。
+- 在 macOS 上构建 `CollabOverlay.app` 后，`collab overlay start` 默认交由单应用 `CollabOverlay.app` 托管 HTTP 后端（脱离 IDE 终端生命周期，并与菜单栏唯一开机自启项 `io.github.collab.overlay` 保持统一）；纯无头后端可设 `COLLAB_OVERLAY_NO_APP=1`。
 - 当前 `ui.html` 默认请求 `<id>.png`（文件名转小写，`cursor-cli` 对应 `cursor.png`），加载失败时回退到彩色文字角标。
 - **不要**把私有头像误放到外层仓库的 `overlay/assets/`。
 - **不要**在受限终端沙箱内启动 `collab overlay start` 或联网的 `collab run`（见「无沙箱启动警告」）。
