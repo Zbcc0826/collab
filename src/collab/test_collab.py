@@ -1597,6 +1597,169 @@ class AvailabilityTests(CollabCase):
         self.assertEqual(self.output.read_text(encoding="utf-8").strip(), "强跑完成")
 
 
+class ManualReportTests(CollabCase):
+    def post_inbox_call(self, **overrides: object) -> dict:
+        return self.post_call(**{
+            "call": {"cli": None, "input_path": str(self.task), "output_path": str(self.output)},
+            **overrides,
+        })
+
+    def post_report(self, call: dict, *options: str, sender: str | None = None) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(["post", "report", "--from", sender or call["to"], "--target", call["id"], *options])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_done_delivers_redacted_report_and_updates_context_and_summary(self) -> None:
+        call = self.post_inbox_call(subject="任" * schema.SUBJECT_MAX)
+        self.assertIn("[手动·待推进]", projects.read_project_summary(self.root, "default")["text"])
+        bearer_fixture = "fixture" * 3
+        key_fixture = "sk-" + "example" * 3
+        code, stdout, stderr = self.post_report(
+            call, "--force", "--summary", f"核对通过 Bearer {bearer_fixture} {key_fixture}",
+        )
+        self.assertEqual(code, 0, stderr)
+        report, = schema.list_messages(self.root, to=call["from"], kind="report")
+        self.assertEqual(stdout.splitlines()[0], report["id"])
+        self.assertEqual(report["from"], call["to"])
+        self.assertEqual(report["subject"], ("回执：" + call["subject"])[:schema.SUBJECT_MAX])
+        self.assertEqual(report["relates_to"], call["id"])
+        self.assertEqual(report["report"]["summary"], "核对通过 Bearer *** sk-***")
+        self.assertEqual(report["report"]["exit_code"], 0)
+        self.assertNotIn("run_id", report["report"])
+        self.assertEqual(schema.find_message(self.root, call["id"])[1], {
+            **call, "status": "done", "finished_at": report["created_at"], "exit_code": 0,
+        })
+
+        context = mail.build_context(self.root, "default", call["from"], load_ids=[report["id"]])
+        timeline = {row["id"]: row for row in context["timeline"]}
+        self.assertEqual(timeline[call["id"]]["status_label"], "done")
+        self.assertEqual(timeline[report["id"]]["lane"], "received")
+        self.assertEqual(timeline[report["id"]]["thread_id"], call["id"])
+        self.assertEqual(context["loaded"][0]["summary"], report["report"]["summary"])
+        project_summary = projects.read_project_summary(self.root, "default")["text"]
+        self.assertIn(f"[历史 · done]` `{call['id']}`", project_summary)
+        self.assertNotIn("[手动·待推进]", project_summary)
+
+    def test_report_options_and_exit_code_defaults(self) -> None:
+        home = self.root / "test-home"
+        home.mkdir()
+        output = home / "result.txt"
+        output.write_text("检查结果\n", encoding="utf-8")
+        summary_file = self.root / "summary.txt"
+        summary_file.write_text("未能完成\n请重新提交\n", encoding="utf-8")
+        body_file = self.root / "body.txt"
+        body_file.write_text("已中止。\nBearer " + "example" * 3, encoding="utf-8")
+        for status, exit_code, options, expected_summary in (
+            ("error", 1, ["--summary-file", str(summary_file)], "未能完成 请重新提交"),
+            ("cancelled", None, ["--body-file", str(body_file)], "已中止。 Bearer ***"),
+            ("done", 0, ["--body", "检查完成。"], "检查完成。"),
+        ):
+            with self.subTest(status=status), patch.object(schema, "HOME_ROOT", home):
+                call = self.post_inbox_call(visibility="participants")
+                code, stdout, stderr = self.post_report(
+                    call, "--force", "--status", status, "--output", str(output), "--duration", "3",
+                    "--to", call["from"], "--subject", "处理结果", "--tag", "result", "--project", "default",
+                    *options,
+                )
+                self.assertEqual(code, 0, stderr)
+                _, report = schema.find_message(self.root, stdout.splitlines()[0])
+                self.assertEqual(report["subject"], "处理结果")
+                self.assertEqual(report["visibility"], "participants")
+                self.assertEqual(report["tags"], ["result"])
+                self.assertEqual(report["report"], {
+                    "target_id": call["id"], "status": status, "exit_code": exit_code,
+                    "duration_sec": 3, "output_path": str(output), "summary": expected_summary,
+                })
+                if status == "cancelled":
+                    self.assertEqual(report["body"], "已中止。\nBearer ***")
+                self.assertEqual(schema.find_message(self.root, call["id"])[1], {
+                    **call, "status": status, "finished_at": report["created_at"], "exit_code": exit_code,
+                })
+
+    def test_rejects_invalid_reports_without_updating_call(self) -> None:
+        bound = self.post_call()
+        call = self.post_inbox_call(visibility="participants")
+        home = self.root / "test-home"
+        home.mkdir()
+        with patch.object(schema, "HOME_ROOT", home):
+            for target, sender, options, error in (
+                (bound, bound["to"], [], "已绑定可执行 CLI"),
+                (call, call["from"], [], "原 call 的收件人"),
+                (call, call["to"], ["--to", call["to"]], "原发件人"),
+                (call, call["to"], ["--output", str(home / "missing.txt")], "不是已存在的文件"),
+                (call, call["to"], ["--output", str(self.task)], "当前用户主目录下"),
+                (call, call["to"], ["--visibility", "project"], "不能放宽"),
+                (call, call["to"], ["--summary", "", "--summary-file", str(self.task)], "只能用一个"),
+                (call, call["to"], ["--duration", "-1"], "非负整数"),
+            ):
+                with self.subTest(error=error):
+                    code, stdout, stderr = self.post_report(target, "--force", *options, sender=sender)
+                    self.assertEqual(code, 2, stderr)
+                    self.assertIn(error, stderr)
+                    self.assertEqual(stdout, "")
+                    self.assertEqual(schema.find_message(self.root, target["id"])[1], target)
+            self.assertEqual(schema.list_messages(self.root, kind="report"), [])
+
+        with patch.object(availability, "check_all", return_value={call["from"]: {"available": False}}):
+            code, _, stderr = self.post_report(call)
+            self.assertEqual(code, 1, stderr)
+            self.assertIn("--force", stderr)
+            self.assertEqual(self.post_report(call, "--force")[0], 0)
+        code, _, stderr = self.post_report(call, "--force", "--status", "error")
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("已处于终态", stderr)
+        report, = schema.list_messages(self.root, kind="report")
+        self.assertEqual(report["report"]["status"], "done")
+        code, _, stderr = self.post_report(report, "--force")
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("kind=call", stderr)
+
+    def test_schema_finalizes_only_new_inbox_reports_without_run_id(self) -> None:
+        inbox = self.post_inbox_call()
+        runner_bound = self.post_call()
+        raw = {
+            "v": 1, "kind": "report", "from": inbox["to"], "to": inbox["from"], "subject": "处理结果",
+            "report": {"target_id": inbox["id"], "status": "error", "output_path": ""},
+        }
+        schema.assemble_message(raw, self.root, new=True)
+        for call, report in (
+            (inbox, {**raw["report"], "run_id": "run_example01"}),
+            (runner_bound, {**raw["report"], "target_id": runner_bound["id"]}),
+        ):
+            schema.post_message(self.root, {**raw, "report": report})
+            self.assertEqual(schema.find_message(self.root, call["id"])[1], call)
+
+        report = schema.post_message(self.root, raw)
+        self.assertEqual(schema.find_message(self.root, inbox["id"])[1], {
+            **inbox, "status": "error", "finished_at": report["created_at"], "exit_code": 1,
+        })
+        schema.assemble_message(report, self.root, new=False)
+        with self.assertRaisesRegex(ValueError, "已处于终态"):
+            schema.post_message(self.root, raw)
+
+    def test_guide_lists_report_after_inbox_call(self) -> None:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), patch.object(availability, "check_all", return_value={}):
+            self.assertEqual(cli.main(["guide", "--json"]), 0)
+        guide = json.loads(stdout.getvalue())
+        onboarding = guide["onboarding"]
+        self.assertIn("collab post report", onboarding["inbox_only"])
+        self.assertTrue(onboarding["post_report_inbox"].endswith(
+            "post report --from <your_id> --target <call_id> --status done --summary '<结果摘要>'"
+        ))
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), patch.object(cli.adapters, "build_guide", return_value=guide):
+            self.assertEqual(cli.main(["guide"]), 0)
+        lines = stdout.getvalue().splitlines()
+        index = lines.index(f"     {onboarding['post_call_inbox']}")
+        self.assertEqual(lines[index + 1].strip(), onboarding["post_report_inbox"])
+        setup_line = next(line for line in lines if "setup --client auto" in line)
+        self.assertNotIn("#", setup_line)
+
+
 class ReportFeedbackTests(CollabCase):
     def test_error_report_summary_redacts_before_keeping_tail(self) -> None:
         sensitive_value = "x" * 350 + "example-suffix"

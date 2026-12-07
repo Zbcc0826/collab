@@ -114,6 +114,70 @@ def cmd_post_call(args: argparse.Namespace) -> int:
     return _post_raw(raw)
 
 
+def cmd_post_report(args: argparse.Namespace) -> int:
+    """由收件人回执纯收件箱工单。"""
+    root = _root()
+    _, target = schema.find_message(root, args.target)
+    if target.get("kind") != "call":
+        raise ValueError("回执只能指向一条 kind=call 的留言")
+    if (target.get("call") or {}).get("cli") is not None:
+        raise ValueError(
+            f"目标工单已绑定可执行 CLI（{target['call']['cli']}），请通过 collab run 执行并由执行器自动回执；"
+            "collab post report 仅用于无 runner 的纯收件箱工单"
+        )
+    if target.get("status") in schema.TERMINAL_STATUSES:
+        raise ValueError(f"目标纯收件箱工单已处于终态（{target.get('status')}），不能重复手动回执")
+
+    recipient = args.to or target.get("from")
+    subject = args.subject or f"回执：{target.get('subject') or target.get('id')}"[:schema.SUBJECT_MAX]
+    if args.summary is not None and args.summary_file is not None:
+        raise ValueError("--summary 和 --summary-file 只能用一个")
+    body = _body(args)
+    if args.summary is not None:
+        raw_summary = args.summary
+    elif args.summary_file is not None:
+        raw_summary = args.summary_file.read_text(encoding="utf-8")
+    else:
+        raw_summary = body
+    summary = runners._redact_summary(raw_summary) if raw_summary else ""
+
+    output_path = ""
+    if args.output is not None:
+        output_path = schema._optional_path(args.output, "output_path", must_exist=True, kind="file")
+        if output_path is None or schema.home_root() not in Path(output_path).parents:
+            raise ValueError("output_path 必须是当前用户主目录下已存在的文件")
+    exit_code = args.exit_code
+    if exit_code is None:
+        exit_code = {"done": 0, "error": 1}.get(args.status)
+    raw: dict[str, Any] = {
+        "v": 1,
+        "kind": "report",
+        "from": args.sender,
+        "to": recipient,
+        "subject": subject,
+        "body": runners._redact_text(body),
+        "report": {
+            "target_id": args.target,
+            "status": args.status,
+            "exit_code": exit_code,
+            "duration_sec": args.duration,
+            "output_path": output_path,
+            "summary": summary,
+        },
+    }
+    if args.tag:
+        raw["tags"] = args.tag
+    if args.project:
+        raw["project"] = args.project
+    if args.visibility is not None:
+        raw["visibility"] = args.visibility
+    if not args.force:
+        avail = availability.check_all(root).get(recipient)
+        if avail is not None and not avail["available"]:
+            raise RuntimeError(availability.format_unavailable_message(recipient, avail))
+    return _post_raw(raw)
+
+
 def cmd_post_review(args: argparse.Namespace) -> int:
     """投递一条对某次调用的评价。"""
     review: dict[str, Any] = {
@@ -1001,6 +1065,25 @@ def build_parser() -> argparse.ArgumentParser:
     call.add_argument("--force", action="store_true", help="目标 Agent 暂不可用时仍强制投递")
     call.add_argument("--relates-to", help="可选的相关留言 id")
 
+    report = post_sub.add_parser("report", help="为纯收件箱 call 手动投递回执并推进终态")
+    report.add_argument("--from", dest="sender", required=True, help="发件人（必须是原 call 的收件人）")
+    report.add_argument("--to", default=None, help="收件人（省略时自动填原 call 的发件人）")
+    report.add_argument("--target", required=True, help="被回执的纯收件箱 call id")
+    report.add_argument("--status", choices=schema.REPORT_STATUSES, default="done",
+                        help="终态：done / error / cancelled（默认 done）")
+    report.add_argument("--summary", default=None, help="回执摘要正文（自动脱敏；省略时回退到 --body / --body-file）")
+    report.add_argument("--summary-file", type=Path, default=None, help="从文件读取回执摘要")
+    report.add_argument("--subject", default=None, help="标题（省略时自动填 回执：<原工单标题>）")
+    report.add_argument("--body", help="可选补充说明")
+    report.add_argument("--body-file", type=Path, help="从文件读补充说明")
+    report.add_argument("--tag", action="append", help="可选标签，可重复")
+    report.add_argument("--project", help="项目 id，省略则继承原工单项目")
+    report.add_argument("--visibility", choices=schema.VISIBILITIES, default=None, help="留言可见范围")
+    report.add_argument("--output", default=None, help="可选：产出文件绝对路径（须位于用户目录下且已存在）")
+    report.add_argument("--exit-code", type=int, default=None, help="可选：退出码（done 默认 0，error 默认 1）")
+    report.add_argument("--duration", type=int, default=None, help="可选：耗时秒数（非负整数）")
+    report.add_argument("--force", action="store_true", help="目标 Agent 暂不可用时仍强制投递")
+
     review = post_sub.add_parser("review", help="评价某条 call 的需求和产出")
     _add_common(review)
     review.add_argument("--target", required=True, help="被评价的 call id")
@@ -1328,6 +1411,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_post_file(args.path)
         if args.command == "post" and args.post_command == "call":
             return cmd_post_call(args)
+        if args.command == "post" and args.post_command == "report":
+            return cmd_post_report(args)
         if args.command == "post" and args.post_command == "review":
             return cmd_post_review(args)
         if args.command == "post" and args.post_command == "reply":

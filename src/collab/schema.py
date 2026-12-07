@@ -599,8 +599,8 @@ def validate_envelope(raw: Any, agents=None) -> dict[str, Any]:
 
 def _prepare_message(
     raw: dict[str, Any], root: Path, *, new: bool,
-) -> tuple[dict[str, Any], dict[str, Any] | None, Path | None]:
-    """校验并组装留言，返回待生成的托管附件描述及待确认查收的工单路径。"""
+) -> tuple[dict[str, Any], dict[str, Any] | None, Path | None, Path | None]:
+    """组装留言，并返回待生成的附件及待查收或结单的工单路径。"""
     agents = registry.read(root)
     message = validate_envelope(raw, agents)
     if new and any(not agents[message[k]]["enabled"] for k in ("from", "to")):
@@ -623,6 +623,7 @@ def _prepare_message(
     target: dict[str, Any] | None = None
     pending_artifact: dict[str, Any] | None = None
     accept_target: Path | None = None
+    manual_report_target: Path | None = None
     if kind == "call":
         if "review" in raw or "reply" in raw or "report" in raw:
             raise ValueError("call 留言不能同时带 review、reply 或 report")
@@ -711,24 +712,29 @@ def _prepare_message(
         if "call" in raw or "review" in raw or "reply" in raw:
             raise ValueError("report 留言不能同时带 call、review 或 reply")
         report = validate_report(raw.get("report"))
-        _target_path, target = find_message(root, report["target_id"])
+        target_path, target = find_message(root, report["target_id"])
         if target.get("kind") != "call":
             raise ValueError("回执只能指向一条 kind=call 的留言")
         if message["from"] != target.get("to") or message["to"] != target.get("from"):
             raise ValueError("回执必须由原 call 的收件人发回给原发件人")
+        call = target.get("call") or {}
+        is_manual_inbox_report = new and call.get("cli") is None and not report.get("run_id")
+        if is_manual_inbox_report:
+            if target.get("status") in TERMINAL_STATUSES:
+                raise ValueError(f"目标纯收件箱工单已处于终态（{target.get('status')}），不能重复手动回执")
+            manual_report_target = target_path
         if not report["output_path"]:
-            call = target.get("call") or {}
             report["output_path"] = call.get("output_path") or ""
         message["report"] = report
         message["relates_to"] = message["relates_to"] or report["target_id"]
         _resolve_project(message, raw, root, target, new)
     _resolve_visibility(message, raw, root, target, new)
-    return message, pending_artifact, accept_target
+    return message, pending_artifact, accept_target, manual_report_target
 
 
 def assemble_message(raw: dict[str, Any], root: Path, *, new: bool) -> dict[str, Any]:
     """把外部 JSON 收成可落盘的留言，并核对评价对象确实存在。"""
-    message, _, _ = _prepare_message(raw, root, new=new)
+    message, _, _, _ = _prepare_message(raw, root, new=new)
     return message
 
 
@@ -940,7 +946,7 @@ def post_message(root: Path, raw: dict[str, Any]) -> dict[str, Any]:
     """校验并写入收件人的 inbox；若省略了任务/产出路径则原子落盘到项目托管附件目录。"""
     with registry.transaction(root):
         ensure_inboxes(root)
-        message, pending, accept_target = _prepare_message(raw, root, new=True)
+        message, pending, accept_target, manual_report_target = _prepare_message(raw, root, new=True)
         path = message_path(root, message)
         if path.exists() or any(item.stem == message["id"] for item in iter_message_files(root)):
             raise ValueError(f"留言 id 已存在：{message['id']}")
@@ -972,8 +978,27 @@ def post_message(root: Path, raw: dict[str, Any]) -> dict[str, Any]:
             raise
     if accept_target is not None:
         _ack_accepted_runs(root, accept_target, message)
+    if manual_report_target is not None:
+        _finalize_inbox_only_call(root, manual_report_target, message)
     mark_summary_dirty(root, message["project"])
     return message
+
+
+def _finalize_inbox_only_call(root: Path, path: Path, report_msg: dict[str, Any]) -> None:
+    """在注册表事务释放后，用工单状态锁推进纯收件箱工单。"""
+    from collab import runners
+
+    rep = report_msg["report"]
+    with runners._locked_message(path, root=root) as call:
+        if (call.get("kind") != "call" or call.get("id") != rep["target_id"]
+                or (call.get("call") or {}).get("cli") is not None
+                or call.get("status") in TERMINAL_STATUSES):
+            return
+        exit_code = rep["exit_code"]
+        if exit_code is None:
+            exit_code = {"done": 0, "error": 1}.get(rep["status"])
+        call.update(status=rep["status"], finished_at=report_msg["created_at"], exit_code=exit_code)
+        write_message(path, call)
 
 
 def _ack_accepted_runs(root: Path, path: Path, review: dict[str, Any]) -> None:

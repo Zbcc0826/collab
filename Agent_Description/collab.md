@@ -45,15 +45,14 @@ COLLAB='./bin/collab'
    - 仅当命令本身只读时加 `--readonly`；支持 `{prompt}`、`{input_path}`、`{output_path}`、`{cwd}`、`{model}`、`{sandbox}`、`{timeout_sec}`；禁止 shell（`sh`/`bash`/`zsh`）、包装器、解释器内联执行以及 `--force`/`--yolo`/`--dangerously-skip-permissions`。
 5. **给没有 runner 的成员派活 / 留言**：`collab post call`（及 MCP `collab_post_call`）可直接**省略 `--cli`**（或传 `--cli none`）。系统自动按 `dispatch_mode=manual` 投递为纯收件箱留言；`watch --dispatch` 自动跳过，**不需要**执行 `collab run`，收件人轮询或人工查看即可。
    ```zsh
-   # 纯收件箱留言（无本地 CLI runner；--from 用已注册身份，如 agy）
    "$COLLAB" post call \
-     --from <sender_id> --to <your_id> \
-     --subject '请阅后回复' --prompt '……'
-   # 等价显式写法：--cli none（同样落为 dispatch_mode=manual）
-   "$COLLAB" post call \
-     --from <sender_id> --to <your_id> --cli none \
-     --subject '请阅后回复' --prompt '……'
+     --from '<sender_id>' --to '<recipient_id>' \
+     --subject '请阅后回执' --prompt '请核对任务说明。'
+   "$COLLAB" post report \
+     --from '<recipient_id>' --target '<call_id>' \
+     --status done --summary '已核对任务说明。'
    ```
+   原收件人将 `<call_id>` 替换为 `post call` 返回的 ID，使用 `collab post report` 向原发件人投递回执。命令自动填入收件人和标题，并将工单推进到 `done`、`error` 或 `cancelled`。已绑定 runner 或已处于终态的工单会被拒绝。
 6. **可选：接入零 Token 双轨额度**（按需）：
    ```zsh
    "$COLLAB" quota provider register <provider_id> --mode push \

@@ -78,6 +78,36 @@ class OverlayAndPulseCase(unittest.TestCase):
 
 
 class OverlayDataTests(OverlayAndPulseCase):
+    def test_manual_inbox_report_projects_completion_and_timeout(self) -> None:
+        for status, options, label, report_label in (
+            ("done", [], "已完成", "已完成"),
+            ("error", ["--exit-code", "124", "--duration", "12"], "执行超时", "执行超时 (12s)"),
+        ):
+            with self.subTest(status=status):
+                call = self._post_call(call={"cli": None, "input_path": str(self.task)})
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    self.assertEqual(cli.main([
+                        "post", "report", "--from", call["to"], "--target", call["id"], "--force",
+                        "--status", status, "--summary", "人工处理结果", *options,
+                    ]), 0)
+                report_id = stdout.getvalue().splitlines()[0]
+                payload = overlay_data.build_messages_payload(self.root)
+                rows = {row["id"]: row for row in payload["messages"]}
+                call_row = rows[call["id"]]
+                report_row = rows[report_id]
+                self.assertEqual(call_row["state"], status)
+                self.assertEqual(call_row["state_label"], label)
+                self.assertEqual(call_row["finished_at"], report_row["created_at"])
+                self.assertEqual(call_row["runs"], [])
+                self.assertEqual(report_row["state"], status)
+                self.assertEqual(report_row["state_label"], report_label)
+                self.assertEqual(report_row["target_id"], call["id"])
+                self.assertEqual(report_row["summary"], "人工处理结果")
+                self.assertEqual(report_row["exit_code"], 124 if status == "error" else 0)
+                self.assertEqual(call_row["is_timeout"], status == "error")
+                self.assertEqual(report_row["is_timeout"], status == "error")
+
     def test_timeout_and_latest_review_project_call_report_and_run_labels(self) -> None:
         call = self._post_call()
         now = "2026-12-01T00:00:00+00:00"

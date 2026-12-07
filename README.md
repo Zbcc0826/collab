@@ -43,13 +43,18 @@
 ./bin/collab post call --from agy --to demo-bot --cli echo-cli \
   --subject '首次连通测试' --prompt '请回复：协作台连通成功。'
 ./bin/collab run <上一条输出的 message_id>
-
-# 3b. 给没有 runner 的成员纯收件箱留言：省略 --cli（或 --cli none）→ 自动 dispatch_mode=manual
-#     watch --dispatch 会跳过；不需要 collab run，收件人轮询/人工查看即可
-#     --from 用已注册身份（如内置 agy / codex），无需新注册虚构的 coordinator
-./bin/collab post call --from agy --to demo-bot \
-  --subject '桌面端成员留言' --prompt '请在会话内查阅并回复。'
 ```
+
+给没有 runner 的成员派活时，省略 `--cli` 或传 `--cli none` 即可按 `dispatch_mode=manual` 投递到收件箱，由收件人自行处理。
+
+```zsh
+./bin/collab post call --from agy --to demo-bot \
+  --subject '桌面端成员留言' --prompt '请查阅并回执。'
+./bin/collab post report --from demo-bot --target '<call_id>' \
+  --status done --summary '已查阅任务。'
+```
+
+将 `<call_id>` 换成 `post call` 返回的 ID。原收件人用 `collab post report` 将回执投递给原发件人，自动填入收件人和回执标题，并把工单推进到 `done`、`error` 或 `cancelled`。命令会拒绝已绑定 runner 或已处于终态的工单。
 
 **新 Agent 自助接入要点**（详见 `Agent_Description/collab.md`）：
 
@@ -150,7 +155,7 @@ collab guide
 
 ### 留言可见范围（`visibility`）
 
-- **参数**：CLI `post call` / `post review` / `post reply` 可选 `--visibility project|participants`；MCP `collab_post_call` / `collab_post_review` / `collab_post_reply` 可选 `visibility`，返回结构含 `visibility`。
+- **参数**：CLI `post call` / `post report` / `post review` / `post reply` 可选 `--visibility project|participants`；MCP `collab_post_call` / `collab_post_review` / `collab_post_reply` 可选 `visibility`，返回结构含 `visibility`。
 - **默认与历史**：新投递默认 `visibility="project"`（同项目协作者可读）。磁盘上缺少该字段的旧历史留言**保守按 `"participants"`** 处理（读取既有旧信封时不会补写成 `project`）。
 - **子继承与防放宽**：父级或 `relates_to` 为 `"participants"`（含历史无字段）时，子留言（`report` / `review` / `reply`）自动继承，显式传 `"project"` 会被拒绝；针对 `"participants"` `call` 的 `review` 禁止发给第三方。`"project"` 工单下的子留言可显式收紧为 `"participants"`。
 - **同项目非参与者 C（MCP）**：
@@ -194,6 +199,7 @@ collab guide
 | `project summary [<id>] [--refresh] [--json]` | 读取自动脱敏的 `projects/<id>/summary.md`（上限 16,384 字节）。常规读取无锁，`--refresh` 或自动重建持有独立的 `.summary.lock` |
 | `post call\|review\|reply\|file` | 投递任务调用、评价、回应评价或 JSON 留言；`post call --prompt` 自动托管 `projects/<id>/artifacts/<msg_id>/`；`call`/`review`/`reply` 可选 `--visibility project\|participants`（默认 `project`）。给无 runner 的成员可省略 `--cli`（或 `--cli none`），自动按 `dispatch_mode=manual` 投递纯收件箱留言 |
 | `post call --dispatch-mode auto\|manual` | `auto`（默认）允许 `watch --dispatch` 自动执行。`manual` 跳过自动派发，待人工或显式 `run`。兼容旧值 `sync` → `auto`、`async` → `manual`。省略/`none` 的 `--cli` 亦落为 `manual` |
+| `post report --from <id> --target <call_id> [--status done\|error\|cancelled] [--summary <text>]` | 向原发件人手动回执纯收件箱工单并结单。默认状态为 `done`，摘要自动脱敏 |
 | `context --project <id> --agent <id>` | 输出按收发分栏与线程折叠的压缩上下文；支持 `--thread`、`--kind`、`--since`、`--search`、`--load` |
 | `list` / `show` / `check [path] [--workspace] [--json]` | 查询留言、查看完整 JSON 信封；`check` 传 `path` 时校验单条留言格式；省略路径或加 `--workspace` 则做工作区一致性体检（核对 `agents.json`、`projects.json`、孤儿 `inbox/`、缺失说明文档与悬空成员，支持 `--json`） |
 | `run <id> [--detach] [--force] [--expected-run-id <run_id>] [--idempotency-key <key>] [--no-feedback]` | 单并发安全执行 `call`。`--detach` 预占位并拉起后台 Worker 后立即返回 JSON。`--force` 可重跑并覆盖产出，`--no-feedback` 关闭自动脱敏 `report` 回执。`--worker` / `--run-id` 为内部入口，勿手动调用 |

@@ -476,10 +476,14 @@ def build_guide(root: Path) -> dict[str, Any]:
                 "--cli <cli_id> --dispatch-mode manual --subject '<标题>' --prompt '<任务内容>'"
             ),
             "inbox_only": "没有本地 CLI 的成员（如桌面端或纯收发成员）可跳过 runner register。"
-                          "派活或留言时省略 --cli，自动以 manual 模式投递到收件箱，由收件人处理。",
+                          "派活或留言时省略 --cli，自动以 manual 模式投递到收件箱。"
+                          "收件人处理后可用 collab post report 回执并结单。",
             "post_call_inbox": (
                 f"{cli_path} post call --from <your_id> --to <target_id> "
                 "--subject '<标题>' --prompt '<任务内容>'"
+            ),
+            "post_report_inbox": (
+                f"{cli_path} post report --from <your_id> --target <call_id> --status done --summary '<结果摘要>'"
             ),
             "register_quota_provider": f"{cli_path} quota provider register <provider> --file <provider.json>",
             "bind_quota_provider": f"{cli_path} agent quota <your_id> <provider>",
@@ -544,6 +548,7 @@ def format_guide_text(guide: dict[str, Any]) -> str:
             f"     {guide['onboarding']['register_custom_runner']}",
             f"     {guide['onboarding']['inbox_only']}",
             f"     {guide['onboarding']['post_call_inbox']}",
+            f"     {guide['onboarding']['post_report_inbox']}",
             f"  3) 可选：接入无本地 CLI harness 的模型（API 通道独立绑定 key / base_url / model）:",
             f"     {guide['onboarding']['add_api_model']}",
             f"     {guide['onboarding']['call_api_model']}",
@@ -555,7 +560,8 @@ def format_guide_text(guide: dict[str, Any]) -> str:
             f"     {guide['onboarding']['read_context']}",
             "     (仅需人工预审时加 --dispatch-mode manual；后台 watch --dispatch 会自动接单非 manual 工单；客户端取消等待 ≠ 中止任务)",
             f"  5) 可选：永久接入新会话自动发现（写入全局 Skill 与本地 stdio MCP；先预览再 --apply）:",
-            f"     {guide['cli_path']} setup --client auto [--apply]   # 或 --client custom 指定任意产品路径",
+            f"     {guide['cli_path']} setup --client auto [--apply]",
+            "     可用 --client custom 指定任意产品路径。",
             f"  6) {guide['onboarding']['quota_help']}",
             f"     {guide['onboarding']['register_quota_provider']}",
             f"     {guide['onboarding']['bind_quota_provider']}",
