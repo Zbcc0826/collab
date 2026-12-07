@@ -585,6 +585,14 @@ def _quota_provider_input(args: argparse.Namespace) -> dict:
             value = getattr(args, name)
             if value is not None:
                 tracks[name] = None if value == "none" else json.loads(value)
+    if args.arcs is not None:
+        if args.arcs in ("auto", "none"):
+            raw["arcs"] = args.arcs
+        else:
+            arcs = json.loads(args.arcs)
+            if not isinstance(arcs, (list, dict)):
+                raise ValueError("--arcs 必须是 auto、none、JSON 数组或 JSON 对象")
+            raw["arcs"] = arcs
     if args.argv is not None or args.timeout is not None:
         command = raw.get("command")
         if isinstance(command, list):
@@ -602,6 +610,31 @@ def _quota_provider_input(args: argparse.Namespace) -> dict:
     return raw
 
 
+def _set_quota_provider_arcs(root: Path, args: argparse.Namespace) -> dict[str, Any]:
+    slots = {
+        position: value for position, value in (("top", args.top), ("bottom", args.bottom))
+        if value is not None
+    }
+    if args.none and args.auto:
+        raise ValueError("--none 不能与 --auto 一起使用")
+    if args.none or args.auto:
+        if slots:
+            raise ValueError("--none 或 --auto 不能与 --top 或 --bottom 一起使用")
+        return quota.set_provider_arcs(root, args.id, "none" if args.none else "auto")
+    if not slots:
+        raise ValueError("请指定 --top、--bottom、--none 或 --auto")
+    for position, value in slots.items():
+        if value.lstrip().startswith("{"):
+            slots[position] = json.loads(value)
+    if len(slots) == 2:
+        return quota.set_provider_arcs(root, args.id, slots)
+    with registry.transaction(root):
+        existing = quota.ensure_known_provider(root, args.id)["arcs"] or {}
+        if "bottom" in slots and existing.get("top") is None:
+            raise ValueError("single arc must be bound to top")
+        return quota.set_provider_arcs(root, args.id, {**existing, **slots})
+
+
 def _print_quota_row(row: dict[str, Any]) -> None:
     if row["last_error"]:
         status = row["last_error"]
@@ -610,6 +643,14 @@ def _print_quota_row(row: dict[str, Any]) -> None:
     else:
         status = row["status_note"] or ("available" if row["available"] else "unavailable")
     print(f"{row['agent']}\t{row['provider_label']}\t{status}")
+    arcs = row["arcs"]
+    if arcs["mode"] != "auto":
+        slots = []
+        for position in ("top", "bottom"):
+            slot = arcs[position]
+            if slot is not None:
+                slots.append(f"{position}={slot['track']}:{slot['id']}:{slot['display']}")
+        print("  arcs " + (" ".join(slots) or "none"))
     for cycle in row["cycles"] or []:
         key = "used_pct" if cycle["mode"] == "used" else "remaining_pct"
         value = cycle.get(key)
@@ -639,13 +680,19 @@ def cmd_quota(args: argparse.Namespace) -> int:
                 print(json.dumps(spec, ensure_ascii=False, indent=2))
             else:
                 print(f"{spec['id']}\t{spec['mode']}\t{spec['label']}")
-                for key in ("description", "how_to_fetch", "ttl_sec", "command", "tracks", "updated_at"):
+                for key in ("description", "how_to_fetch", "ttl_sec", "command", "tracks", "arcs", "updated_at"):
                     if spec.get(key) is not None:
                         value = spec[key]
                         print(key, value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
         elif action == "register":
             spec = quota.register_provider(root, args.id, _quota_provider_input(args), overwrite=args.overwrite)
             print(f"registered {spec['id']}")
+        elif action == "arcs":
+            spec = _set_quota_provider_arcs(root, args)
+            if args.json:
+                print(json.dumps(spec, ensure_ascii=False, indent=2))
+            else:
+                print(f"updated arcs for {spec['id']}")
         else:
             if not quota.remove_provider(root, args.id, reset_agents=args.reset_agents):
                 raise ValueError("unknown quota provider")
@@ -794,9 +841,17 @@ def _add_quota_parser(parser: argparse.ArgumentParser) -> None:
     register.add_argument("--ttl", dest="ttl_sec", type=int)
     register.add_argument("--cycles")
     register.add_argument("--budget")
+    register.add_argument("--arcs", help="auto、none、JSON 数组或 JSON 对象")
     register.add_argument("--argv")
     register.add_argument("--timeout", type=float)
     register.add_argument("--overwrite", action="store_true")
+    arcs = providers.add_parser("arcs", help="设置头像额度环位")
+    arcs.add_argument("id")
+    arcs.add_argument("--top", help="track:id[:display]、JSON 对象或 none")
+    arcs.add_argument("--bottom", help="track:id[:display]、JSON 对象或 none")
+    arcs.add_argument("--none", action="store_true", help="隐藏头像额度环")
+    arcs.add_argument("--auto", action="store_true", help="恢复自动选择环位")
+    arcs.add_argument("--json", action="store_true")
     remove = providers.add_parser("remove")
     remove.add_argument("id")
     remove.add_argument("--reset-agents", action="store_true")

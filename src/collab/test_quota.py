@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,10 @@ class QuotaTests(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.now = datetime(2026, 6, 1, 12, tzinfo=timezone.utc)
         self.no_builtin_readings = {"agy": {"available": False}, "codex": {"available": False}}
+
+    def tearDown(self):
+        quota.wait_for_probes()
+        quota.reset_runtime_state()
 
     def register_push(self, *, ttl=3600, bind=True):
         spec = quota.register_provider(self.root, "cursor-meter", {
@@ -63,10 +68,10 @@ class QuotaTests(unittest.TestCase):
         registry.set_quota_provider(self.root, "cursor-cli", "local-meter")
         return spec
 
-    def resolve(self, *, now=None, allow_command=False, force_refresh=False):
+    def resolve(self, *, now=None, allow_command=False, force_refresh=False, background_command=False):
         return quota.resolve_agent_quota(
             self.root, "cursor-cli", "local-meter", now=now or self.now,
-            allow_command=allow_command, force_refresh=force_refresh,
+            allow_command=allow_command, force_refresh=force_refresh, background_command=background_command,
         )
 
     def check(self, now=None, overrides=None):
@@ -195,6 +200,171 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(tracks["how_to_fetch"], "Export a billing snapshot")
         self.assertEqual(tracks["plan_type"], "Pro")
         self.assertEqual(tracks["updated_at"], updated)
+
+    def test_arc_bindings_preserve_all_four_collected_items(self):
+        spec = self.register_push()
+        agent = "cursor-cli"
+        readings = {
+            "cycles": [{"id": "billing", "used_pct": 42.567}, {"id": "account", "remaining_pct": 92}],
+            "budget": [
+                {"id": "on-demand", "used": 125, "limit": 100},
+                {"id": "funds", "label": "Funds", "kind": "balance", "unit": "USD", "remaining": 70},
+            ],
+        }
+        quota.report_snapshot(self.root, agent, {
+            "budget": [dict(readings["budget"][1], remaining=100)],
+        }, now=self.now)
+        snapshot = quota.report_snapshot(self.root, agent, readings, now=self.now)
+
+        def resolve_arcs():
+            tracks = quota.resolve_agent_quota(self.root, agent, spec["id"], now=self.now)
+            self.assertEqual(tracks["cycles"], snapshot["cycles"])
+            self.assertEqual(tracks["budget"], snapshot["budget"])
+            return tracks["arcs"]
+
+        for raw in ("none", []):
+            with self.subTest(raw=raw):
+                quota.set_provider_arcs(self.root, spec["id"], raw)
+                self.assertEqual(resolve_arcs(), {"mode": "none", "top": None, "bottom": None})
+
+        quota.set_provider_arcs(self.root, spec["id"], ["cycles:billing:remaining"])
+        arcs = resolve_arcs()
+        self.assertEqual(arcs["mode"], "explicit")
+        self.assertIsNone(arcs["bottom"])
+        self.assertEqual((arcs["top"]["display"], arcs["top"]["pct"]), ("remaining", 57.43))
+
+        quota.set_provider_arcs(self.root, spec["id"], [
+            "cycles:billing", {"track": "budget", "id": "funds", "label": "Credit", "unit": "dollars"},
+        ])
+        arcs = resolve_arcs()
+        self.assertEqual((arcs["top"]["id"], arcs["top"]["display"], arcs["top"]["pct"]),
+                         ("billing", "used", 42.57))
+        self.assertEqual(arcs["bottom"], {
+            "track": "budget", "id": "funds", "label": "Credit", "display": "remaining", "pct": 70.0,
+            "remaining_pct": 70.0, "used_pct": 30.0, "unit": "dollars",
+            "kind": "balance", "baseline_mode": "high_water", "missing": False,
+        })
+        for display, pct in (("used", 100.0), ("remaining", 0.0)):
+            with self.subTest(display=display):
+                slot = "budget:on-demand" if display == "used" else "budget:on-demand:remaining"
+                quota.set_provider_arcs(self.root, spec["id"], {"top": "cycles:account", "bottom": slot})
+                bottom = resolve_arcs()["bottom"]
+                self.assertEqual((bottom["kind"], bottom["display"], bottom["pct"]), ("spend", display, pct))
+                self.assertEqual((bottom["used_pct"], bottom["remaining_pct"]), (125.0, -25.0))
+
+    def test_arc_validation(self):
+        spec = self.register_push()
+        disabled = quota.register_provider(self.root, "disabled-meter", {
+            "mode": "push", "tracks": {"cycles": {"enabled": False}, "budget": "none"},
+        })
+        for pid, raw, error in (
+            (spec["id"], ["cycles:billing"] * 3, "at most 2 primary slots"),
+            (spec["id"], {"bottom": "cycles:billing"}, "single arc must be bound to top"),
+            (disabled["id"], ["cycles:billing"], "disabled track"),
+            (disabled["id"], ["budget:funds"], "disabled track"),
+            (spec["id"], ["cycles:billing", "cycles:billing:used"], "same track item twice"),
+            (spec["id"], {"middle": "cycles:billing"}, "top/bottom"),
+        ):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, error):
+                quota.set_provider_arcs(self.root, pid, raw)
+        for raw in (
+            "cycles", "other:billing", "cycles:Billing", "cycles:billing:invalid",
+            {"track": "cycles", "id": "billing", "display": None},
+            {"track": "cycles", "id": "billing", "other": "value"},
+            {"track": "cycles", "id": "billing", "label": ""},
+            {"track": "cycles", "id": "billing", "label": "x" * 41},
+            {"track": "cycles", "id": "billing", "unit": "x" * 17},
+            {"track": "cycles", "id": "billing", "unit": "bad\nunit"},
+            {"track": "cycles", "id": "billing", "label": "password=fixture-value"},
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                quota.parse_arc_slot(raw)
+        for pid in quota.BUILTIN_PROVIDER_IDS:
+            with self.subTest(pid=pid), self.assertRaisesRegex(ValueError, "protected"):
+                quota.set_provider_arcs(self.root, pid, "none")
+        with self.assertRaisesRegex(ValueError, "unknown quota provider"):
+            quota.set_provider_arcs(self.root, "missing", "none")
+        self.assertEqual(quota.get_provider(self.root, spec["id"]), spec)
+
+    def test_explicit_arcs_before_first_snapshot(self):
+        spec = self.register_push()
+        top = {
+            "track": "cycles", "id": "billing", "label": "Billing cycle", "display": "used",
+            "pct": None, "remaining_pct": None, "used_pct": None, "unit": "%",
+            "kind": None, "baseline_mode": None, "missing": True,
+        }
+        for bindings, bottom_id in ((["cycles:billing"], None), (["cycles:billing", "budget:funds"], "funds")):
+            with self.subTest(bindings=bindings):
+                quota.set_provider_arcs(self.root, spec["id"], bindings)
+                tracks = quota.resolve_agent_quota(self.root, "cursor-cli", spec["id"], now=self.now)
+                arcs = tracks["arcs"]
+                self.assertEqual(arcs["mode"], "explicit")
+                self.assertEqual(arcs["top"], top)
+                if bottom_id is None:
+                    self.assertIsNone(arcs["bottom"])
+                else:
+                    bottom = arcs["bottom"]
+                    self.assertEqual((bottom["id"], bottom["label"], bottom["display"]),
+                                     (bottom_id, bottom_id, "remaining"))
+                    self.assertIsNone(bottom["pct"])
+                    self.assertTrue(bottom["missing"])
+
+    def test_legacy_providers_auto_select_declared_then_live_items(self):
+        spec = self.register_push()
+        del spec["arcs"]
+        registry.write_json(self.root / quota.PROVIDERS_FILENAME, {"v": 1, "providers": {spec["id"]: spec}})
+        self.assertIsNone(quota.get_provider(self.root, spec["id"])["arcs"])
+
+        def resolve_arcs():
+            tracks = quota.resolve_agent_quota(self.root, "cursor-cli", spec["id"], now=self.now)
+            self.assertEqual(tracks["arcs"]["mode"], "auto")
+            return tracks["arcs"]
+
+        arcs = resolve_arcs()
+        self.assertEqual([arcs[slot]["id"] for slot in ("top", "bottom")], ["billing", "account"])
+        self.assertTrue(arcs["top"]["missing"])
+        self.assertTrue(arcs["bottom"]["missing"])
+        readings = {"budget": [{"id": "on-demand", "used": 25, "limit": 100}]}
+        quota.report_snapshot(self.root, "cursor-cli", readings, now=self.now)
+        arcs = resolve_arcs()
+        self.assertEqual((arcs["top"]["id"], arcs["top"]["display"], arcs["top"]["pct"]), ("on-demand", "used", 25.0))
+        self.assertFalse(arcs["top"]["missing"])
+        self.assertIsNone(arcs["bottom"])
+        readings["cycles"] = [{"id": "account", "remaining_pct": 66}]
+        quota.report_snapshot(self.root, "cursor-cli", readings, now=self.now)
+        arcs = resolve_arcs()
+        self.assertEqual([arcs[slot]["id"] for slot in ("top", "bottom")], ["account", "on-demand"])
+
+    def test_builtin_arcs_and_probing(self):
+        providers = quota.builtin_providers()
+        none = {"top": None, "bottom": None}
+        self.assertEqual(providers["none"]["arcs"], none)
+        tracks = quota.builtin_tracks("none", None)
+        self.assertEqual(tracks["arcs"], dict(none, mode="none"))
+        self.assertFalse(tracks["probing"])
+
+        for pid in ("agy", "codex"):
+            with self.subTest(pid=pid):
+                self.assertEqual(providers[pid]["arcs"], {
+                    "top": {"track": "cycles", "id": "5h", "display": "remaining"},
+                    "bottom": {"track": "cycles", "id": "week", "display": "remaining"},
+                })
+                tracks = quota.builtin_tracks(pid, {
+                    "available": True, "probing": True,
+                    "quota_5h_remaining_pct": 70, "quota_week_remaining_pct": 80,
+                })
+                arcs = tracks["arcs"]
+                self.assertEqual(arcs["mode"], "explicit")
+                self.assertEqual((arcs["top"]["pct"], arcs["bottom"]["pct"]), (70.0, 80.0))
+                self.assertTrue(tracks["probing"])
+
+    def test_command_probe_timeout_limit(self):
+        raw = {"mode": "command", "command": {"argv": ["python3", "probe.py"], "timeout_sec": 30}}
+        self.assertEqual(quota.register_provider(self.root, "meter", raw)["command"]["timeout_sec"], 30)
+        raw["command"]["timeout_sec"] = 31
+        with self.assertRaisesRegex(ValueError, "command.timeout_sec"):
+            quota.register_provider(self.root, "meter", raw, overwrite=True)
+        self.assertEqual(quota.get_provider(self.root, "meter")["command"]["timeout_sec"], 30)
 
     def test_prepaid_reports_persist_the_high_water_mark(self):
         self.register_push()
@@ -378,6 +548,51 @@ class QuotaTests(unittest.TestCase):
         self.assertIsNone(recovered["last_error"])
         self.assertEqual(len(counter.read_text(encoding="utf-8").splitlines()), 3)
 
+    def test_background_probe_is_nonblocking_and_single_flight(self):
+        self.register_command(
+            "import time\n"
+            "from pathlib import Path\n"
+            "time.sleep(0.25)\n"
+            "with Path('count').open('a', encoding='utf-8') as counter:\n"
+            "    counter.write('probe\\n')\n"
+            "print('{\"plan_type\": \"Fresh\"}')\n"
+        )
+        started, release = threading.Event(), threading.Event()
+        probe_agent = quota.probe_agent
+
+        def probe(*args, **kwargs):
+            started.set()
+            if not release.wait(timeout=2.0):
+                raise AssertionError("background probe blocked its caller")
+            return probe_agent(*args, **kwargs)
+
+        with patch.object(quota, "probe_agent", side_effect=probe):
+            try:
+                first = self.resolve(allow_command=True, background_command=True)
+                self.assertTrue(first["probing"])
+                self.assertFalse(first["available"])
+                self.assertTrue(started.wait(timeout=2.0))
+                self.assertTrue(quota.is_probing(self.root, "cursor-cli"))
+                self.assertEqual(self.resolve(allow_command=True, background_command=True), first)
+                self.assertTrue(self.resolve()["probing"])
+                with patch.object(overlay_data, "_load_agy_live_quota", return_value=self.no_builtin_readings["agy"]):
+                    with patch.object(overlay_data, "_load_codex_live_quota", return_value=self.no_builtin_readings["codex"]):
+                        payload = overlay_data.build_quota_payload(self.root, now=self.now)
+                channel = next(row for row in payload["channels"] if row["id"] == "cursor-cli")
+                self.assertTrue(channel["probing"])
+                self.assertTrue(channel["quota_tracks"]["probing"])
+            finally:
+                release.set()
+                quota.wait_for_probes()
+
+        self.assertEqual((self.root / "count").read_text(encoding="utf-8").splitlines(), ["probe"])
+        self.assertFalse(quota.is_probing(self.root, "cursor-cli"))
+        fresh = self.resolve(now=datetime.now(timezone.utc), allow_command=True, background_command=True)
+        self.assertTrue(fresh["available"])
+        self.assertFalse(fresh["stale"])
+        self.assertFalse(fresh["probing"])
+        self.assertEqual(fresh["plan_type"], "Fresh")
+
     def test_command_probe_errors_and_force_refresh(self):
         self.register_command(f"print('x' * {quota.MAX_PROBE_STDOUT_BYTES + 1})\n")
         result = self.resolve(allow_command=True)
@@ -554,6 +769,45 @@ class QuotaTests(unittest.TestCase):
         self.assertIn("cursor-cli, meter-agent", error)
         self.run_cli("quota", "provider", "remove", "hidden", "--reset-agents")
         self.assertEqual(registry.read(self.root)["meter-agent"]["quota_provider"], "none")
+
+    def test_cli_register_and_update_arcs(self):
+        self.run_cli("quota", "provider", "register", "meter", "--mode", "push",
+                     "--cycles", "[]", "--budget", "[]", "--arcs", '["cycles:billing","budget:funds"]')
+        self.run_cli("agent", "quota", "cursor-cli", "meter")
+        command = ("quota", "provider", "arcs", "meter")
+
+        def update(*args):
+            output, _ = self.run_cli(*command, *args, "--json")
+            return json.loads(output)["arcs"]
+
+        arcs = update("--top", "cycles:billing:used")
+        self.assertEqual(arcs["top"], {"track": "cycles", "id": "billing", "display": "used"})
+        self.assertEqual(arcs["bottom"], {"track": "budget", "id": "funds"})
+        arcs = update("--bottom", "budget:spend")
+        self.assertEqual(arcs["top"]["display"], "used")
+        self.assertEqual(arcs["bottom"], {"track": "budget", "id": "spend"})
+        arcs = update("--top", '{"track":"cycles","id":"billing","label":"Monthly"}', "--bottom", "none")
+        self.assertEqual(arcs, {"top": {"track": "cycles", "id": "billing", "label": "Monthly"}, "bottom": None})
+        shown, _ = self.run_cli("quota", "show", "cursor-cli")
+        self.assertIn("arcs top=cycles:billing:remaining", shown)
+        shown, _ = self.run_cli("quota", "show", "cursor-cli", "--json")
+        self.assertEqual(json.loads(shown)["arcs"]["top"]["label"], "Monthly")
+        self.assertIsNone(json.loads(shown)["arcs"]["bottom"])
+        self.assertFalse(json.loads(shown)["probing"])
+
+        self.assertEqual(update("--none"), {"top": None, "bottom": None})
+        shown, _ = self.run_cli("quota", "show", "cursor-cli")
+        self.assertIn("arcs none", shown)
+        self.assertIsNone(update("--auto"))
+        shown, _ = self.run_cli("quota", "show", "cursor-cli")
+        self.assertNotIn("arcs", shown)
+        for args in (
+            ("--none", "--auto"), ("--none", "--top", "cycles:billing"),
+            ("--auto", "--bottom", "none"), ("--bottom", "budget:funds"), ("--bottom", "none"),
+        ):
+            with self.subTest(args=args):
+                self.run_cli(*command, *args, code=2)
+        self.assertIsNone(quota.get_provider(self.root, "meter")["arcs"])
 
     def test_cli_register_file_refresh_and_show_refresh(self):
         script = self.root / "local_probe.py"

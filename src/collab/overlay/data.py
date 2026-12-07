@@ -743,6 +743,7 @@ def build_quota_payload(
         root,
         live_quotas={"agy": agy_live, "codex": codex_live},
         now_dt=moment,
+        background_command=True,
     )
 
     helper_list = _load_helper_models_summary(root, cli_stats["api"]["models"])
@@ -829,7 +830,9 @@ def build_quota_payload(
                 tracks = quota.builtin_tracks("none", None)
                 quota_status = "无实时额度接口，按本地留言统计"
             else:
-                tracks = quota.resolve_agent_quota(root, agent, provider, now=moment)
+                tracks = quota.resolve_agent_quota(
+                    root, agent, provider, now=moment, allow_command=True, background_command=True,
+                )
                 if tracks["last_error"]:
                     quota_status = f"额度探测失败：{tracks['last_error']}"
                 elif tracks["stale"]:
@@ -848,7 +851,7 @@ def build_quota_payload(
                 "inbox_calls_7d": by_recipient_7d.get(agent, 0),
             }
             if provider != "none":
-                channel.update(plan_type=tracks["plan_type"], quota_groups=[])
+                channel.update(plan_type=tracks["plan_type"], quota_groups=[], probing=bool(tracks.get("probing")))
         if agent != provider:
             channel["inbox_calls_total"] = by_recipient.get(agent, 0)
             channel["inbox_calls_7d"] = by_recipient_7d.get(agent, 0)

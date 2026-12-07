@@ -7,6 +7,8 @@ import math
 import os
 import re
 import subprocess
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -20,9 +22,11 @@ BUILTIN_PROVIDER_IDS = ("none", "agy", "codex")
 PROVIDER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 ITEM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 CYCLE_MODES = ("remaining", "used")
+ARC_DISPLAY_MODES = ("remaining", "used")
 BUDGET_KINDS = ("spend", "balance", "credits", "tokens")
 BASELINE_MODES = ("high_water", "fixed")
 MAX_TRACK_ITEMS = 12
+MAX_PROBE_TIMEOUT_SEC = 30
 MAX_PROBE_STDOUT_BYTES = 65536
 ERROR_BACKOFF_SEC = 60
 DEFAULT_PUSH_TTL_SEC = 3600
@@ -46,6 +50,8 @@ _SECRET_KEY_RE = re.compile(
     r"cookie|authorization|x-api-key|api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|secret|password",
     re.IGNORECASE,
 )
+_probe_lock = threading.Lock()
+_probe_threads: dict[tuple[str, str], threading.Thread] = {}
 
 
 @contextmanager
@@ -131,7 +137,8 @@ def validate_probe_argv(argv: Any) -> list[str]:
 def builtin_providers() -> dict[str, dict[str, Any]]:
     providers = {
         "none": {"id": "none", "label": "None", "mode": "none",
-                 "tracks": {"cycles": None, "budget": None}},
+                 "tracks": {"cycles": None, "budget": None},
+                 "arcs": {"top": None, "bottom": None}},
     }
     for pid, label in (("agy", "Antigravity / Gemini"), ("codex", "Codex CLI")):
         windows = [
@@ -141,6 +148,10 @@ def builtin_providers() -> dict[str, dict[str, Any]]:
         providers[pid] = {
             "id": pid, "label": label, "mode": "builtin",
             "tracks": {"cycles": {"enabled": True, "windows": windows}, "budget": None},
+            "arcs": {
+                "top": {"track": "cycles", "id": "5h", "display": "remaining"},
+                "bottom": {"track": "cycles", "id": "week", "display": "remaining"},
+            },
         }
     return providers
 
@@ -282,13 +293,67 @@ def _track_spec(track: str, raw: Any) -> dict[str, Any] | None:
     return spec
 
 
+def parse_arc_slot(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, str):
+        parts = raw.split(":")
+        if len(parts) not in (2, 3):
+            raise ValueError("arc slot must use track:id[:display]")
+        raw = dict(zip(("track", "id", "display"), parts))
+    if not isinstance(raw, dict) or set(raw) - {"track", "id", "display", "label", "unit"}:
+        raise ValueError("arc slot must specify track and id and may specify display, label and unit")
+    _reject_secrets(raw, "arc slot")
+    track = raw.get("track")
+    if track not in ("cycles", "budget"):
+        raise ValueError("arc slot track must be cycles or budget")
+    slot = {"track": track, "id": _item_id(raw)}
+    if "display" in raw:
+        display = raw["display"]
+        if display not in ARC_DISPLAY_MODES:
+            raise ValueError("arc slot display must be remaining or used")
+        slot["display"] = display
+    for key, limit in (("label", 40), ("unit", 16)):
+        if key in raw:
+            slot[key] = _nonempty_text(raw[key], f"arc slot {key}", limit)
+    return slot
+
+
+def _arcs_spec(raw: Any, tracks: dict[str, Any]) -> dict[str, dict[str, Any] | None] | None:
+    if raw is None or raw == "auto":
+        return None
+    if raw == "none":
+        raw = []
+    if isinstance(raw, list):
+        if len(raw) > 2:
+            raise ValueError("arcs may bind at most 2 primary slots (top and bottom); extra items remain in detailed view")
+        slots = dict(zip(("top", "bottom"), map(parse_arc_slot, raw)))
+        top, bottom = slots.get("top"), slots.get("bottom")
+    elif isinstance(raw, dict) and not set(raw) - {"top", "bottom"}:
+        top, bottom = (
+            None if raw.get(position) in (None, "none") else parse_arc_slot(raw[position])
+            for position in ("top", "bottom")
+        )
+    else:
+        raise ValueError("arcs must be auto, none, a slot list, or a top/bottom object")
+    if top is None and bottom is not None:
+        raise ValueError("single arc must be bound to top")
+    for slot in (top, bottom):
+        if slot is not None and tracks.get(slot["track"]) is None:
+            raise ValueError(f"arc slot refers to a disabled track: {slot['track']}")
+    if top is not None and bottom is not None:
+        if (top["track"], top["id"]) == (bottom["track"], bottom["id"]):
+            raise ValueError("arcs cannot bind the same track item twice")
+    return {"top": top, "bottom": bottom}
+
+
 def _command_spec(raw: Any) -> dict[str, Any]:
     if isinstance(raw, list):
         raw = {"argv": raw}
     if not isinstance(raw, dict) or set(raw) - {"argv", "timeout_sec", "cwd"}:
         raise ValueError("command must specify argv and may specify timeout_sec and cwd")
     argv = validate_probe_argv(raw.get("argv"))
-    timeout = _number(raw.get("timeout_sec", 5.0), "command.timeout_sec", minimum=1, maximum=15)
+    timeout = _number(
+        raw.get("timeout_sec", 5.0), "command.timeout_sec", minimum=1, maximum=MAX_PROBE_TIMEOUT_SEC,
+    )
     if timeout is None:
         raise ValueError("command.timeout_sec must be a number")
     cwd = raw.get("cwd")
@@ -303,7 +368,7 @@ def _provider_spec(pid: str, raw: Any) -> dict[str, Any]:
     _check_custom_id(pid)
     if not isinstance(raw, dict):
         raise ValueError("quota provider must be an object")
-    _reject_secrets(raw, "quota provider configuration")
+    _reject_secrets({key: value for key, value in raw.items() if key != "arcs"}, "quota provider configuration")
     if "env" in raw:
         raise ValueError("quota providers cannot supply an environment")
     if raw.get("id", pid) != pid:
@@ -320,6 +385,7 @@ def _provider_spec(pid: str, raw: Any) -> dict[str, Any]:
     tracks = raw.get("tracks", {})
     if not isinstance(tracks, dict):
         raise ValueError("tracks must be an object")
+    normalized_tracks = {track: _track_spec(track, tracks.get(track)) for track in _TRACK_ENTRIES}
     return {
         "id": pid,
         "label": _nonempty_text(raw.get("label", pid), "label", 64),
@@ -328,7 +394,8 @@ def _provider_spec(pid: str, raw: Any) -> dict[str, Any]:
         "how_to_fetch": _optional_text(raw.get("how_to_fetch"), "how_to_fetch", 400),
         "command": command,
         "ttl_sec": _integer(raw.get("ttl_sec", default_ttl), "ttl_sec", 0, 2592000),
-        "tracks": {track: _track_spec(track, tracks.get(track)) for track in _TRACK_ENTRIES},
+        "tracks": normalized_tracks,
+        "arcs": _arcs_spec(raw.get("arcs"), normalized_tracks),
         "updated_at": _timestamp(raw.get("updated_at"), "updated_at"),
     }
 
@@ -383,6 +450,19 @@ def register_provider(root: Path, pid: str, raw_spec: Any, *, overwrite: bool = 
         if pid in providers and not overwrite:
             raise ValueError(f"quota provider {pid} is already registered")
         providers[pid] = spec
+        _write_providers(root, providers)
+    return spec
+
+
+def set_provider_arcs(root: Path, pid: str, raw_arcs: Any) -> dict[str, Any]:
+    _check_custom_id(pid)
+    with _maybe_locked(root):
+        providers = read_custom_providers(root)
+        if pid not in providers:
+            raise ValueError("unknown quota provider")
+        spec = providers[pid]
+        spec["arcs"] = _arcs_spec(raw_arcs, spec["tracks"])
+        spec["updated_at"] = schema.now_iso()
         _write_providers(root, providers)
     return spec
 
@@ -674,8 +754,68 @@ def probe_agent(root: Path, agent: str, *, now: datetime | None = None) -> dict[
     return snapshot
 
 
+def _resolve_arcs(spec: dict[str, Any], tracks_payload: dict[str, Any]) -> dict[str, Any]:
+    arcs = spec.get("arcs")
+    if arcs == {"top": None, "bottom": None}:
+        return {"mode": "none", "top": None, "bottom": None}
+
+    declared = {
+        track: {item["id"]: item for item in (spec["tracks"][track] or {}).get(entries, [])}
+        for track, entries in _TRACK_ENTRIES.items()
+    }
+    live = {
+        track: {
+            item["id"]: item for item in tracks_payload[track] or []
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
+        for track in _TRACK_ENTRIES
+    }
+
+    def resolve(slot: dict[str, Any] | None) -> dict[str, Any] | None:
+        if slot is None:
+            return None
+        track, item_id = slot["track"], slot["id"]
+        live_item = live[track].get(item_id)
+        reading = live_item or {}
+        definition = declared[track].get(item_id, {})
+        kind = reading.get("kind") or definition.get("kind")
+        display = slot.get("display")
+        if display is None:
+            if track == "cycles":
+                display = reading.get("mode") or definition.get("mode") or "remaining"
+            else:
+                display = "used" if kind == "spend" else "remaining"
+        remaining_pct, used_pct = reading.get("remaining_pct"), reading.get("used_pct")
+        pct = used_pct if display == "used" else remaining_pct
+        if type(pct) not in (int, float) or (isinstance(pct, float) and math.isnan(pct)):
+            pct = None
+        else:
+            pct = round(float(max(0.0, min(100.0, pct))), 2)
+        return {
+            "track": track,
+            "id": item_id,
+            "label": slot.get("label") or reading.get("label") or definition.get("label") or item_id,
+            "display": display,
+            "pct": pct,
+            "remaining_pct": remaining_pct,
+            "used_pct": used_pct,
+            "unit": slot.get("unit") or reading.get("unit") or definition.get("unit"),
+            "kind": kind,
+            "baseline_mode": reading.get("baseline_mode") or definition.get("baseline_mode"),
+            "missing": live_item is None,
+        }
+
+    if isinstance(arcs, dict):
+        return {"mode": "explicit", "top": resolve(arcs.get("top")), "bottom": resolve(arcs.get("bottom"))}
+    candidates = live if any(live.values()) else declared
+    slots = [{"track": track, "id": item_id} for track, items in candidates.items() for item_id in items]
+    top, bottom = (slots + [None, None])[:2]
+    return {"mode": "auto", "top": resolve(top), "bottom": resolve(bottom)}
+
+
 def _quota_tracks(
     spec: dict[str, Any], snapshot: dict[str, Any] | None, *, now: datetime | None = None,
+    probing: bool = False,
 ) -> dict[str, Any]:
     sample = snapshot or {}
     tracks = {
@@ -690,17 +830,66 @@ def _quota_tracks(
         "status_note": sample.get("status_note"),
         "how_to_fetch": spec.get("how_to_fetch"),
         "last_error": sample.get("last_error"),
+        "probing": bool(probing),
         "schema": {},
     }
     for track, track_spec in spec["tracks"].items():
         tracks[track] = None if track_spec is None else sample.get(track) or []
         tracks["schema"][track] = track_spec.get("schema") if track_spec else None
+    tracks["arcs"] = _resolve_arcs(spec, tracks)
     return tracks
+
+
+def is_probing(root: Path, agent: str) -> bool:
+    key = (str(root.resolve()), agent)
+    with _probe_lock:
+        thread = _probe_threads.get(key)
+        return thread is not None and thread.is_alive()
+
+
+def wait_for_probes(timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    with _probe_lock:
+        threads = list(_probe_threads.values())
+    for thread in threads:
+        if thread is not threading.current_thread() and thread.is_alive():
+            thread.join(max(0.0, deadline - time.monotonic()))
+
+
+def reset_runtime_state() -> None:
+    wait_for_probes(timeout=2.0)
+    with _probe_lock:
+        for key, thread in list(_probe_threads.items()):
+            if not thread.is_alive():
+                del _probe_threads[key]
+
+
+def _start_background_probe(root: Path, agent: str) -> bool:
+    key = (str(root.resolve()), agent)
+
+    def run() -> None:
+        try:
+            probe_agent(root, agent)
+        except Exception:
+            pass
+        finally:
+            with _probe_lock:
+                if _probe_threads.get(key) is threading.current_thread():
+                    del _probe_threads[key]
+
+    with _probe_lock:
+        existing = _probe_threads.get(key)
+        if existing is not None and existing.is_alive():
+            return False
+        thread = threading.Thread(target=run, name=f"collab-quota-{agent}", daemon=True)
+        thread.start()
+        _probe_threads[key] = thread
+    return True
 
 
 def resolve_agent_quota(
     root: Path, agent: str, provider_id: str, *, now: datetime | None = None,
-    allow_command: bool = False, force_refresh: bool = False,
+    allow_command: bool = False, force_refresh: bool = False, background_command: bool = False,
 ) -> dict[str, Any]:
     moment = availability._now_local(now)
     if provider_id in BUILTIN_PROVIDER_IDS:
@@ -714,9 +903,12 @@ def resolve_agent_quota(
         in_backoff = last_probe is not None and (moment - last_probe).total_seconds() < ERROR_BACKOFF_SEC
         needs_probe = not snapshot.get("updated_at") or is_snapshot_stale(snapshot, spec, now=moment)
         if force_refresh or (allow_command and needs_probe and not in_backoff):
+            if background_command and not force_refresh:
+                _start_background_probe(root, agent)
+                return _quota_tracks(spec, snapshot, now=moment, probing=True)
             refreshed = probe_agent(root, agent, now=moment)
             snapshot = refreshed if refreshed.get("provider_id") == provider_id else {}
-    return _quota_tracks(spec, snapshot, now=moment)
+    return _quota_tracks(spec, snapshot, now=moment, probing=is_probing(root, agent))
 
 
 def builtin_tracks(provider_id: str, live_payload: dict[str, Any] | None) -> dict[str, Any]:
@@ -743,4 +935,4 @@ def builtin_tracks(provider_id: str, live_payload: dict[str, Any] | None) -> dic
                 item["groups"] = live.get("groups") or [] if available else []
             windows.append(item)
         snapshot["cycles"] = windows
-    return _quota_tracks(spec, _redact_snapshot_strings(snapshot))
+    return _quota_tracks(spec, _redact_snapshot_strings(snapshot), probing=bool(live.get("probing")))

@@ -826,12 +826,14 @@ def _custom_quota_signals(tracks: dict[str, Any], now: datetime) -> tuple[dateti
     return max(candidates, default=None), bool(readings) and all(readings)
 
 
-def _custom_quota_tracks(root, agent, provider, now, live_quotas):
+def _custom_quota_tracks(root, agent, provider, now, live_quotas, *, background_command: bool = False):
     from collab import quota
 
     override = None if live_quotas is None else live_quotas.get(agent, live_quotas.get(provider))
     if override is None:
-        return quota.resolve_agent_quota(root, agent, provider, now=now, allow_command=True)
+        return quota.resolve_agent_quota(
+            root, agent, provider, now=now, allow_command=True, background_command=background_command,
+        )
     if "stale" in override:
         return override
     spec = quota.ensure_known_provider(root, provider)
@@ -865,6 +867,7 @@ def check_all(
     now_dt: datetime | None = None,
     codex_sessions_dir: Path | None = None,
     agy_daemon_dirs: tuple[Path, ...] | None = None,
+    background_command: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """计算所有已注册 Agent 的可用状态，并自动清理已到期或已恢复的冷却记录。"""
     agents = registry.read(root)
@@ -895,7 +898,9 @@ def check_all(
         if provider in ("none", "agy", "codex"):
             exhausted_until = _live_exhausted_until(live, now)
         else:
-            tracks = _custom_quota_tracks(root, agent, provider, now, live_quotas)
+            tracks = _custom_quota_tracks(
+                root, agent, provider, now, live_quotas, background_command=background_command,
+            )
             exhausted_until, all_blocking_positive = _custom_quota_signals(tracks, now)
 
         cd_until: datetime | None = None
