@@ -292,6 +292,7 @@ def render_skill_md(
         "- Never inspect, echo, or commit external API private credential files.\n"
         "- Keep `--sandbox read-only` / `--mode plan` unless workspace writes are explicitly requested.\n"
         "- In shell invocations, pass multi-line or backtick prompts via `--body-file` instead of inline `--body`.\n"
+        "- When providing copy-pasteable terminal commands to the user (e.g. host-terminal `collab run --detach`), put descriptions outside the code block and never include `#` comments inside the command block (macOS interactive `zsh` disables `INTERACTIVE_COMMENTS` by default).\n"
     )
 
 

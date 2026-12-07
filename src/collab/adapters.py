@@ -437,6 +437,8 @@ def build_guide(root: Path) -> dict[str, Any]:
     projects_out = projects.list_projects(root, include_archived=False)
     runners_out = list_runners(root)
     cli_path = _resolve_cli_path(root)
+    register = f"{cli_path} agent register <your_id> --short <短名>"
+    register_options = "[--name <显示名>] [--doc <md路径>] [--quota <provider>]"
     doc_candidates = [
         p
         for p in ("Agent_Description/collab.md", "README.md", "collab/README.md")
@@ -450,37 +452,39 @@ def build_guide(root: Path) -> dict[str, Any]:
         "projects": projects_out,
         "docs": doc_candidates,
         "onboarding": {
-            "register_identity": (
-                f"{cli_path} agent register <your_id> --short <2chars> "
-                "--wake poll --join default"
+            "register_identity": f"{register} --wake poll --join default {register_options}",
+            "register_identity_dispatch": f"{register} --wake dispatch --join default {register_options}",
+            "register_identity_help": "短名为 1–2 个可见字符。省略 --doc 时默认自动生成 Agent_Description/<id>.md。",
+            "rename_identity": f"{cli_path} agent rename <old_id> <new_id>",
+            "remove_identity": f"{cli_path} agent remove <id>",
+            "remove_identity_help": (
+                "历史留言不可变，注销只适用于没有历史留言的身份。"
+                f"已有历史时请用 agent rename 或 {cli_path} agent disable <id>。"
             ),
-            "register_identity_dispatch": (
-                f"{cli_path} agent register <your_id> --short <2chars> "
-                "--wake dispatch --join default"
-            ),
+            "identity_reload_help": "增删改 Agent 身份后浮层与 CLI 即时生效，无需重启浮层或 watch（仅修改 MCP 配置后需重载客户端）。",
             "register_custom_runner": (
                 f"{cli_path} runner register <cli_id> "
                 "--argv-json '[\"<bin>\", \"-p\", \"{prompt}\"]' "
                 "--readonly --desc '<描述>'"
             ),
             "post_call_inline": (
-                f"{cli_path} post call --from <your_id> --to <target> "
-                "--cli <runner_id> --subject '<标题>' --prompt '<任务内容>'"
+                f"{cli_path} post call --from <your_id> --to <target_id> "
+                "--cli <cli_id> --subject '<标题>' --prompt '<任务内容>'"
             ),
             "post_call_manual": (
-                f"{cli_path} post call --from <your_id> --to <target> "
-                "--cli <runner_id> --dispatch-mode manual --subject '<标题>' --prompt '<任务内容>'"
+                f"{cli_path} post call --from <your_id> --to <target_id> "
+                "--cli <cli_id> --dispatch-mode manual --subject '<标题>' --prompt '<任务内容>'"
             ),
             "inbox_only": "没有本地 CLI 的成员（如桌面端或纯收发成员）可跳过 runner register。"
                           "派活或留言时省略 --cli，自动以 manual 模式投递到收件箱，由收件人处理。",
             "post_call_inbox": (
-                f"{cli_path} post call --from <your_id> --to <target> "
+                f"{cli_path} post call --from <your_id> --to <target_id> "
                 "--subject '<标题>' --prompt '<任务内容>'"
             ),
             "register_quota_provider": f"{cli_path} quota provider register <provider> --file <provider.json>",
-            "bind_quota_provider": f"{cli_path} agent quota <agent-id> <provider>",
+            "bind_quota_provider": f"{cli_path} agent quota <your_id> <provider>",
             "quota_help": "可按需接入零 Token 双轨额度，配置详见 README.md。",
-            "avatar_path": "<COLLAB_ROOT>/avatars/<agent-id>.png",
+            "avatar_path": "<COLLAB_ROOT>/avatars/<your_id>.png",
             "avatar_help": "协作台内如有具备图片输出能力的执行者，可在征求用户同意后向其发 call 请求绘制头像。",
             "run_detach": f"{cli_path} run --detach <msg_id>",
             "pickup": f"{cli_path} pickup --agent <your_id> [<msg_id>]",
@@ -490,7 +494,7 @@ def build_guide(root: Path) -> dict[str, Any]:
                 "--base-url https://api.example.com/v1 --model <model_id> --key-env <ENV_VAR>"
             ),
             "call_api_model": (
-                f"{cli_path} post call --from <your_id> --to <target> "
+                f"{cli_path} post call --from <your_id> --to <target_id> "
                 "--cli api --model <alias> --subject '<标题>' --prompt '<任务内容>'"
             ),
             "check_inbox": f"{cli_path} list --to <your_id>",
@@ -530,7 +534,12 @@ def format_guide_text(guide: dict[str, Any]) -> str:
             "新 Agent 自助接入命令:",
             f"  1) 注册自身收发主体并加入默认项目:",
             f"     {guide['onboarding']['register_identity']}",
+            f"     {guide['onboarding']['register_identity_help']}",
             "     (若允许前台 watch --dispatch 唤醒，把 --wake poll 改为 --wake dispatch)",
+            f"     {guide['onboarding']['rename_identity']}",
+            f"     {guide['onboarding']['remove_identity']}",
+            f"     {guide['onboarding']['remove_identity_help']}",
+            f"     {guide['onboarding']['identity_reload_help']}",
             f"  2) 可选：注册自己被别人调用的 CLI 方法:",
             f"     {guide['onboarding']['register_custom_runner']}",
             f"     {guide['onboarding']['inbox_only']}",

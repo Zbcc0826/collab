@@ -17,7 +17,7 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 from collab import mail, projects, pulse, registry, runners, schema
 from collab.overlay import data as overlay_data
@@ -178,8 +178,22 @@ def make_handler_class(
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:
-            if not quiet:
-                print("[collab-overlay] HTTP request", file=sys.stderr, flush=True)
+            # send_error also emits a diagnostic through this hook. Log the response once.
+            if quiet or fmt != '"%s" %s %s':
+                return
+            method = self.command or "-"
+            code = str(args[1])
+            if (method in ("GET", "HEAD") and code.isdecimal() and 200 <= int(code) < 400
+                    and os.environ.get("COLLAB_OVERLAY_ACCESS_LOG") != "1"):
+                return
+            target = getattr(self, "path", "")
+            try:
+                path = urlsplit(target).path or "-"
+            except ValueError:
+                path = "-"
+            request = f"{method} {path}"
+            request = "".join(char if char.isprintable() else ascii(char)[1:-1] for char in request)
+            print(f"[{projects.now_iso()}] {request} {code}", file=sys.stderr, flush=True)
 
         def _send_bytes(self, code: int, content_type: str, body: bytes) -> None:
             self.send_response(code)

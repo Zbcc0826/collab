@@ -712,14 +712,15 @@ class SchemaTests(CollabCase):
             )
 
         # cli=gemini 通过命令行与 post file 均被拒绝
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as cm:
-                cli.main([
-                    "post", "call", "--from", "cursor-cli", "--to", "gemini",
-                    "--subject", "非法cli", "--cli", "gemini",
-                    "--input", str(self.task), "--output", str(self.output),
-                ])
-            self.assertEqual(cm.exception.code, 2)
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error):
+            self.assertEqual(cli.main([
+                "post", "call", "--from", "cursor-cli", "--to", "gemini",
+                "--subject", "非法cli", "--cli", "gemini",
+                "--input", str(self.task), "--output", str(self.output),
+            ]), 2)
+        self.assertIn("未知 CLI 通道 'gemini'", error.getvalue())
+        self.assertIn("collab runner register <cli_id>", error.getvalue())
 
         bad_file = self.root / "bad_cli.json"
         bad_file.write_text(

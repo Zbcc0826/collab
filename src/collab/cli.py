@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -206,12 +207,48 @@ def cmd_show(message_id: str) -> int:
     return 0
 
 
-def cmd_check(path: Path) -> int:
-    """只校验，不写入收件箱。"""
+def cmd_check(path: Path | None = None, *, workspace: bool = False, as_json: bool = False) -> int:
+    """体检工作区，或沿用单条留言的校验方式。"""
+    if path is None or workspace:
+        report = registry.check_workspace(_root())
+        if as_json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            status = "通过" if report["ok"] else "失败"
+            print(f"工作区体检{status}  Agent={report['agents_count']}  项目={report['projects_count']}")
+            for error in report["errors"]:
+                print(f"错误：{error}")
+            for warning in report["warnings"]:
+                print(f"警告：{warning}")
+        return 0 if report["ok"] else 2
+
     raw = json.loads(path.read_text(encoding="utf-8"))
     message = schema.assemble_message(raw, _root(), new=True)
     print(f"格式正确 {message['kind']} {message['from']} -> {message['to']}")
     return 0
+
+
+def _print_agent_table(rows: list[dict[str, Any]]) -> None:
+    def width(value: str) -> int:
+        return sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+                   for char in value if not unicodedata.category(char).startswith("M"))
+
+    table = [("ID", "SHORT", "NAME", "STATE", "WAKE", "AVAILABILITY", "INBOX", "DOC")]
+    for row in rows:
+        state = "enabled" if row["enabled"] else "disabled"
+        if row["available"]:
+            available = "available"
+        else:
+            reason = row["unavailable_reason"] or "unavailable"
+            until = f" (until {row['available_at']})" if row["available_at"] else ""
+            available = f"unavailable:{reason}{until}"
+        table.append((row["id"], row["short_name"], row["display_name"], state,
+                      row.get("wake_mode", registry.DEFAULT_WAKE_MODE), available, row["inbox"], row["cli_doc"]))
+
+    widths = [max(map(width, column)) for column in zip(*table)]
+    for line in table:
+        cells = [value + " " * (size - width(value)) for value, size in zip(line[:-1], widths)]
+        print("  ".join([*cells, line[-1]]))
 
 
 def cmd_run(
@@ -895,7 +932,7 @@ def _add_quota_parser(parser: argparse.ArgumentParser) -> None:
     show.add_argument("--json", action="store_true")
 
 
-def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     """命令行参数。"""
     parser = argparse.ArgumentParser(
         prog="collab",
@@ -910,8 +947,9 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     register.add_argument("--name")
     register.add_argument("--doc")
     register.add_argument("--quota", default="none")
-    register.add_argument("--wake", choices=registry.WAKE_MODES, default=registry.DEFAULT_WAKE_MODE, help="唤醒模式：poll（巡检）或 dispatch（允许分发唤醒）")
+    register.add_argument("--wake", default=registry.DEFAULT_WAKE_MODE, help="唤醒模式：poll（巡检）或 dispatch（允许分发唤醒）")
     register.add_argument("--join", action="append", help="注册后顺便加入指定项目（可重复，如 --join default）")
+    register.add_argument("--json", action="store_true")
     agent.add_parser("list").add_argument("--json", action="store_true")
     for action in ("enable", "disable"):
         agent.add_parser(action).add_argument("id")
@@ -940,8 +978,7 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
 
     call = post_sub.add_parser("call", help="投递任务或纯收件箱留言")
     _add_common(call)
-    available_clis = adapters.all_runnable_clis(_root()) if load_custom_clis else adapters.BUILTIN_CLIS
-    call.add_argument("--cli", required=False, choices=(*available_clis, "none"),
+    call.add_argument("--cli",
                       help="执行通道；省略或传 none 则仅投递收件箱")
     call.add_argument("--input", help="任务文件绝对路径（省略时使用 --prompt 或 --body 托管写入）")
     call.add_argument("--output", help="标准输出写入的绝对路径（省略时自动分配到项目托管目录）")
@@ -1036,8 +1073,10 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     show = sub.add_parser("show", help="查看一条留言")
     show.add_argument("id")
 
-    check = sub.add_parser("check", help="校验 JSON，不投递")
-    check.add_argument("path", type=Path)
+    check = sub.add_parser("check", help="体检工作区或校验留言 JSON")
+    check.add_argument("path", type=Path, nargs="?", help="要校验的留言 JSON 文件")
+    check.add_argument("--workspace", action="store_true", help="执行工作区一致性体检")
+    check.add_argument("--json", action="store_true", help="以 JSON 输出工作区体检结果")
 
     run = sub.add_parser("run", help="执行一条 call")
     run.add_argument("id")
@@ -1166,8 +1205,7 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw[:1] == ["api"]:
         return api_channel.main(raw[2:] if raw[1:2] == ["--"] else raw[1:])
-    # Setup and quota commands do not need the runner registry.
-    args = build_parser(load_custom_clis=not raw or raw[0] not in ("setup", "quota")).parse_args(raw)
+    args = build_parser().parse_args(raw)
     try:
         if args.command == "agent":
             root = _root()
@@ -1175,18 +1213,23 @@ def main(argv: list[str] | None = None) -> int:
                 join_projects = list(dict.fromkeys(args.join or []))
                 row = registry.record(args.id, args.short, args.name, args.doc, args.quota, wake_mode=args.wake)
                 with registry.transaction(root):
-                    quota.ensure_known_provider(root, args.quota)
                     if join_projects:
+                        registry.validate(root, row)
                         projects.ensure_default(root)
                         for pid in join_projects:
                             proj = projects.get_project(root, pid)
                             if proj.get("archived"):
                                 raise ValueError(f"项目 {pid} 已归档，不能加入")
-                    registry.register(root, row)
+                    doc_created = registry.register(root, row)
                     for pid in join_projects:
                         projects.add_collaborators(root, pid, [args.id])
-                joined = f" joined={','.join(join_projects)}" if join_projects else ""
-                print(f"{args.id} registered{joined}")
+                if args.json:
+                    result = dict(row, doc_created=doc_created, joined=join_projects)
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
+                else:
+                    joined = f" joined={','.join(join_projects)}" if join_projects else ""
+                    hint = " (已生成默认模板，请按实际能力补写)" if doc_created else ""
+                    print(f"{args.id} registered{joined} doc={row['cli_doc']}{hint}")
             elif args.action == "rename":
                 result = registry.rename_agent(root, args.old_id, args.new_id, short_name=args.short, display_name=args.name)
                 if args.json:
@@ -1200,7 +1243,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(json.dumps(result, ensure_ascii=False, indent=2))
                 else:
                     print(f"{args.id} removed projects={len(result['updated_projects'])} "
-                          f"files={len(result['removed_files'])}")
+                          f"files={len(result['removed_files'])} backup={result['backup_manifest']}")
             elif args.action == "wake":
                 updated = registry.set_wake_mode(root, args.id, args.mode)
                 print(f"{updated['id']} wake_mode={updated['wake_mode']}")
@@ -1222,24 +1265,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.json:
                     print(json.dumps(rows, ensure_ascii=False, indent=2))
                 else:
-                    for row in rows:
-                        state = "enabled" if row["enabled"] else "disabled"
-                        if row["available"]:
-                            avail_str = "available"
-                        else:
-                            reason = row["unavailable_reason"] or "unavailable"
-                            until = f" (until {row['available_at']})" if row.get("available_at") else ""
-                            avail_str = f"unavailable:{reason}{until}"
-                        print(
-                            row["id"],
-                            row["short_name"],
-                            row["display_name"],
-                            state,
-                            row.get("wake_mode", registry.DEFAULT_WAKE_MODE),
-                            avail_str,
-                            row["inbox"],
-                            row["cli_doc"],
-                        )
+                    _print_agent_table(rows)
             else:
                 enabled = args.action == "enable"
                 registry.set_enabled(root, args.id, enabled)
@@ -1264,7 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "show":
             return cmd_show(args.id)
         if args.command == "check":
-            return cmd_check(args.path)
+            return cmd_check(args.path, workspace=args.workspace, as_json=args.json)
         if args.command == "cancel":
             message = runners.cancel_call(_root(), args.id, args.reason, run_id=args.run_id)
             print(f"{message['status']} {message['id']}")

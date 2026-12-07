@@ -361,6 +361,48 @@ def _validate_project_id(project_id: str) -> str:
     return project_id
 
 
+def _check_workspace_rows(data: Any, agent_ids: set[str] | None, errors: list[str]) -> int:
+    if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
+        errors.append(f"{FILENAME}：项目表必须包含 projects 数组")
+        return 0
+    version = data.get("v", 1)
+    if type(version) is not int or version != 1:
+        errors.append(f"{FILENAME}：v 必须为 1")
+
+    seen = set()
+    for index, row in enumerate(data["projects"], 1):
+        label = f"{FILENAME} 第 {index} 项"
+        try:
+            if not isinstance(row, dict):
+                raise ValueError("项目记录必须是对象")
+            pid = _validate_project_id(row.get("id"))
+            label = f"{FILENAME} 项目 {pid}"
+            if pid in seen:
+                raise ValueError("项目 id 重复")
+            seen.add(pid)
+            if "name" in row:
+                _normalize_title(row["name"])
+            if "created_at" in row and not isinstance(row["created_at"], str):
+                raise ValueError("created_at 必须是字符串")
+            if row.get("cwd") is not None and not isinstance(row["cwd"], str):
+                raise ValueError("cwd 必须是字符串")
+            if "archived" in row and type(row["archived"]) is not bool:
+                raise ValueError("archived 必须是布尔值")
+            if pid == DEFAULT_ID and row.get("archived"):
+                raise ValueError("默认项目不能归档")
+            members = row.get("collaborators")
+            if not isinstance(members, list) or any(not isinstance(member, str) for member in members):
+                raise ValueError("collaborators 必须是字符串数组")
+            if not members and not (pid == DEFAULT_ID and agent_ids == set()):
+                raise ValueError("至少保留一个协作者")
+            if agent_ids is not None:
+                for member in sorted(set(members) - agent_ids):
+                    errors.append(f"{label}：引用未知协作者 {member!r}")
+        except ValueError as exc:
+            errors.append(f"{label}：{exc}")
+    return len(data["projects"])
+
+
 def _mark_summary_dirty_if_exists(root: Any, project_id: str) -> None:
     """仅当 projects/<id>/summary.md 已存在时在业务锁外标记脏状态。"""
     from collab import runners, schema

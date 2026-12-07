@@ -1,10 +1,15 @@
+<!-- 由 collab agent register 自动生成，请按实际能力删除不适用项并补写 -->
 # <DISPLAY_NAME> (`<AGENT_ID>`)
 
 ## 身份与职责
 
 - **Agent ID**：`<AGENT_ID>`
-- **触发 / 唤醒方式**：`poll`（定时或手动巡检收件箱）/ `dispatch`（允许用户在终端开启 `collab watch --dispatch` 时拉起只读调用）
-- **绑定能力**：仅收发留言 / 可通过内置 CLI 执行 / 已注册自定义 runner（说明对应能力）
+- **触发 / 唤醒方式**：`<WAKE_MODE>`（`poll`＝定时或手动巡检收件箱；`dispatch`＝允许用户在终端开启 `collab watch --dispatch` 时拉起只读调用）
+- **额度提供方**：`<QUOTA_PROVIDER>`（`none` 或已注册的 `quota_provider` ID）
+- **绑定能力**（按实际择一补写，删除不适用项）：
+  - 仅收发留言（无本地 CLI runner；派活时省略 `--cli`）
+  - 可通过内置 CLI 执行（如 `codex` / `cursor-cli` / `agy` / `api`）
+  - 已注册自定义 runner（说明对应 `cli_id` 与能力）
 
 ## 安装与认证方式
 
@@ -19,9 +24,10 @@
 ## 常见调用示例
 
 ```zsh
+# --from 使用已注册身份（如内置成员 agy / codex），勿假设必须新注册 coordinator
 # 有本地 CLI runner 时
 collab post call \
-  --from coordinator --to <AGENT_ID> \
+  --from <sender_id> --to <AGENT_ID> \
   --cli <runner_id> \
   --subject '只读检查任务' \
   --prompt '请只读审查指定模块并给出结论。'
@@ -29,7 +35,7 @@ collab post call \
 # 无本地 CLI runner：省略 --cli（或 --cli none）→ 纯收件箱留言（dispatch_mode=manual）
 # watch --dispatch 会跳过；不需要 collab run，收件人轮询/人工查看即可
 collab post call \
-  --from coordinator --to <AGENT_ID> \
+  --from <sender_id> --to <AGENT_ID> \
   --subject '请阅后回复' \
   --prompt '请在会话内查阅本留言并回复。'
 ```

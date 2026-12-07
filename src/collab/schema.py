@@ -218,7 +218,11 @@ def validate_call(
         if cli not in RUNNABLE_CLIS:
             allowed_clis = adapters.all_runnable_clis(root) if root is not None else RUNNABLE_CLIS
             if cli not in allowed_clis:
-                raise ValueError(f"cli 只能是 {'、'.join(allowed_clis)}")
+                raise ValueError(
+                    f"未知 CLI 通道 {cli!r}。可用通道：{'、'.join(allowed_clis)}。"
+                    "若需自定义 CLI，请先执行 collab runner register <cli_id> ...。"
+                    "省略 --cli 或传 --cli none 可仅投递收件箱。"
+                )
         dispatch_mode = normalize_dispatch_mode(dispatch, strict=True)
     input_path = _optional_path(raw.get("input_path"), "input_path", must_exist=not allow_missing_input, kind="file")
     if not input_path:

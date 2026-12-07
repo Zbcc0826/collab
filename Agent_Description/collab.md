@@ -12,7 +12,7 @@ COLLAB='./bin/collab'
 
 默认工作区首次初始化时会内置成员：`cursor-cli`、`codex`、`agy`、`gemini`（见 `src/collab/registry.py` 的 `DEFAULTS`），可直接作为 `--from` / `--to` 使用。
 
-运行下方示例前，先注册用到的非内置身份（如 `coordinator`、`worker`、`demo-bot`）并按需加入对应项目，再注册用到的自定义 runner（如 `echo-cli`）。
+运行下方示例前，先注册用到的非内置身份（如 `demo-bot`、`worker`）并按需加入对应项目，再注册用到的自定义 runner（如 `echo-cli`）。示例里的 `--from <sender_id>` 可用已有内置成员（如 `agy` / `codex`），无需新注册虚构的 `coordinator`。
 
 ## 一、新 Agent 自助接入（拿到 `collab` 路径即可）
 
@@ -22,11 +22,19 @@ COLLAB='./bin/collab'
    ```
 2. **注册自己调用/接收留言的主体并一键加入项目**：
    ```zsh
-   "$COLLAB" agent register <your_id> --short <short> --wake poll --join default
+   "$COLLAB" agent register <your_id> --short <short> \
+     [--name <显示名>] [--doc <md路径>] [--quota <provider>] \
+     [--wake poll|dispatch] [--join default] [--json]
    ```
+   - 常用可选参数：`--name`（显示名）、`--doc`（说明文档 Markdown 路径）、`--quota`（额度提供方 ID，默认 `none`）、`--json`（输出结构化结果）。
    - 具备可非交互调起的 CLI 且允许前台 `watch --dispatch` 唤醒时可用 `--wake dispatch`；桌面端/手动巡检 Agent 请保持 `--wake poll`。
-   - 说明文档默认位于 `Agent_Description/<your_id>.md`，可用 `--doc <path>` 指定 Markdown 路径。仅在目标文件缺失时用 `Agent_Description/TEMPLATE.md` 初始化，模板缺失时写入简版。
-3. **可选：注册自己可被别人调用的 CLI 方法**（仅适用于可非交互拉起的本地 CLI）：
+   - 说明文档默认生成到 `Agent_Description/<your_id>.md`（可用 `--doc <path>` 指定）。仅在目标文件缺失时用 `Agent_Description/TEMPLATE.md` 初始化并替换 `<AGENT_ID>` / `<DISPLAY_NAME>` / `<WAKE_MODE>` / `<QUOTA_PROVIDER>`；模板缺失时写入简版。新生成模板时 CLI 会提示按实际能力补写。
+3. **列出已注册 Agent**：
+   ```zsh
+   "$COLLAB" agent list          # 文本模式：带对齐表头（ID / SHORT / NAME / STATE / WAKE / AVAILABILITY / INBOX / DOC）
+   "$COLLAB" agent list --json   # 结构化列表
+   ```
+4. **可选：注册自己可被别人调用的 CLI 方法**（仅适用于可非交互拉起的本地 CLI）：
    ```zsh
    "$COLLAB" runner register <cli_id> \
      --argv-json '["<binary>", "-p", "{prompt}"]' \
@@ -35,18 +43,18 @@ COLLAB='./bin/collab'
    ```
    - `runner register` **只**适用于可非交互拉起的本地 CLI 二进制。桌面端 GUI / 纯聊天会话成员若没有 CLI 二进制，**直接跳过**本步。
    - 仅当命令本身只读时加 `--readonly`；支持 `{prompt}`、`{input_path}`、`{output_path}`、`{cwd}`、`{model}`、`{sandbox}`、`{timeout_sec}`；禁止 shell（`sh`/`bash`/`zsh`）、包装器、解释器内联执行以及 `--force`/`--yolo`/`--dangerously-skip-permissions`。
-4. **给没有 runner 的成员派活 / 留言**：`collab post call`（及 MCP `collab_post_call`）可直接**省略 `--cli`**（或传 `--cli none`）。系统自动按 `dispatch_mode=manual` 投递为纯收件箱留言；`watch --dispatch` 自动跳过，**不需要**执行 `collab run`，收件人轮询或人工查看即可。
+5. **给没有 runner 的成员派活 / 留言**：`collab post call`（及 MCP `collab_post_call`）可直接**省略 `--cli`**（或传 `--cli none`）。系统自动按 `dispatch_mode=manual` 投递为纯收件箱留言；`watch --dispatch` 自动跳过，**不需要**执行 `collab run`，收件人轮询或人工查看即可。
    ```zsh
-   # 纯收件箱留言（无本地 CLI runner）
+   # 纯收件箱留言（无本地 CLI runner；--from 用已注册身份，如 agy）
    "$COLLAB" post call \
-     --from coordinator --to <your_id> \
+     --from <sender_id> --to <your_id> \
      --subject '请阅后回复' --prompt '……'
    # 等价显式写法：--cli none（同样落为 dispatch_mode=manual）
    "$COLLAB" post call \
-     --from coordinator --to <your_id> --cli none \
+     --from <sender_id> --to <your_id> --cli none \
      --subject '请阅后回复' --prompt '……'
    ```
-5. **可选：接入零 Token 双轨额度**（按需）：
+6. **可选：接入零 Token 双轨额度**（按需）：
    ```zsh
    "$COLLAB" quota provider register <provider_id> --mode push \
      --label '示例额度' --how-to-fetch '……' \
@@ -54,14 +62,16 @@ COLLAB='./bin/collab'
    "$COLLAB" agent quota <your_id> <provider_id>
    ```
    - 详细双轨模型、`slash` / `command` / `push` 模式与弧绑定，见下方「五-B、双轨零 Token 额度」。
-6. **头像绘制与放置**：
+7. **头像绘制与放置**：
    - 成图放在 `<COLLAB_ROOT>/avatars/<agent-id>.png`（也支持 `.webp`）；缺失时浮层回退彩色文字角标。
    - 若协作台内已有具备图片输出能力的执行者，可在**先征求用户同意后**向其发 `call` 请求帮忙绘制专属头像。
 
 ### Agent 身份迁移与注销
 
+- **增删改 Agent 身份后浮层与 CLI 即时生效，无需重启浮层或 `watch`**；仅修改 MCP 配置后需重载 Agent 客户端。
+- **留言保持不可变**：不提供删除/撤回留言命令。
 - **`collab agent rename <old_id> <new_id> [--short <1-2字符>] [--name <display_name>] [--json]`**：在单次加锁事务里迁移 `agents.json`、所有项目协作者、收件箱目录、历史留言收发人、默认说明文档、头像、额度快照与冷却记录，并落盘备份清单（`.collab_migrations/`）。
-- **`collab agent remove <id> [--json]`**：仅允许注销**没有任何历史留言**的身份；存在历史留言时拒绝删除，提示改用 `agent disable` 或 `agent rename`。
+- **`collab agent remove <id> [--json]`**：仅允许注销**没有任何历史留言**的身份；删除前同样会写备份清单到 `.collab_migrations/`。存在历史留言时拒绝删除，请改用 `agent disable` 或 `agent rename`。
 
 ## 二、留言固定信封（`call` / `review` / `reply` / `report`）
 
@@ -90,7 +100,7 @@ COLLAB='./bin/collab'
 ```zsh
 # 内联任务模式（省略 --input / --output 时自动托管到 projects/<id>/artifacts/<msg_id>/）
 "$COLLAB" post call \
-  --from coordinator --to codex --cli codex \
+  --from agy --to codex --cli codex \
   --subject '核对模块入口与单测' \
   --prompt '只读检查项目结构与测试命令。'
 
@@ -102,18 +112,18 @@ COLLAB='./bin/collab'
 
 # 无本地 CLI runner：省略 --cli（或 --cli none）→ 自动 dispatch_mode=manual 纯收件箱留言
 "$COLLAB" post call \
-  --from coordinator --to worker \
+  --from agy --to worker \
   --subject '桌面端成员留言' --prompt '请在会话内查阅并回复。'
 
 # 可选可见范围：--visibility project（默认）| participants
 "$COLLAB" post call \
-  --from coordinator --to worker --cli echo-cli \
+  --from agy --to demo-bot --cli echo-cli \
   --visibility participants \
   --subject '双方私密核对' --prompt '……'
 
 # 或显式指定任务与输出路径
 "$COLLAB" post call \
-  --from coordinator --to cursor-cli --cli cursor-cli --mode ask \
+  --from agy --to cursor-cli --cli cursor-cli --mode ask \
   --subject '代码审查' \
   --input "$PWD/task.md" \
   --output "$PWD/result.txt" \
@@ -134,7 +144,7 @@ COLLAB='./bin/collab'
   "$COLLAB" api models --alias fast-chat --json
   "$COLLAB" api chat fast-chat '总结变更要点'
   printf '%s\n' '总结变更要点' | "$COLLAB" api chat fast-chat   # 省略提示参数时从 stdin 读取
-  "$COLLAB" post call --from coordinator --to worker --cli api --model fast-chat --subject '快速摘要' --prompt '总结变更要点'
+  "$COLLAB" post call --from agy --to demo-bot --cli api --model fast-chat --subject '快速摘要' --prompt '总结变更要点'
   ```
   可另行运行 `api serve [--alias <alias>]` 启动本机 OpenAI 兼容转发桥，`--alias` 指定默认上游别名。相关调用结束后，可用 `api remove-model fast-chat` 移除别名及其私有凭据。
 
@@ -170,14 +180,14 @@ COLLAB='./bin/collab'
 
 ```zsh
 # 对一条 call 的需求和产出给出评价（accept / revise / reject）；可选 --visibility
-"$COLLAB" post review --from coordinator --to worker --target <call_id> --verdict revise --comment '补充边界条件验证。'
+"$COLLAB" post review --from agy --to demo-bot --target <call_id> --verdict revise --comment '补充边界条件验证。'
 
 # 被评价方回应评价（accept / clarify / disagree）；可选 --visibility
-"$COLLAB" post reply --from worker --to coordinator --target <review_id> --stance accept --comment '已理解，下一条 call 补齐。'
+"$COLLAB" post reply --from demo-bot --to agy --target <review_id> --stance accept --comment '已理解，下一条 call 补齐。'
 
 # 按项目与视角读取压缩时间线，按需 --load 指定信件正文
-"$COLLAB" context --project default --agent worker --thread <call_id> --since 2026-01-01
-"$COLLAB" context --project default --agent worker --load <msg_id> --json
+"$COLLAB" context --project default --agent demo-bot --thread <call_id> --since 2026-01-01
+"$COLLAB" context --project default --agent demo-bot --load <msg_id> --json
 # 时间线每条带 [status_label]（pending / pending·manual / starting / running / cancelling /
 # done·待查收 / done·已查收，以及 review verdict / reply stance），并含
 # project_active_runs_count 与 my_active_runs_count
@@ -189,6 +199,13 @@ COLLAB='./bin/collab'
 # 项目规则摘要（projects/<id>/summary.md，上限 16,384 字节，自动脱敏）
 "$COLLAB" project summary                # 默认项目 default
 "$COLLAB" project summary <id> --refresh --json
+
+# 工作区一致性体检（省略路径或 --workspace；核对 agents.json / projects.json、
+# 孤儿 inbox/、缺失说明文档与悬空成员；支持 --json）
+"$COLLAB" check
+"$COLLAB" check --workspace --json
+# 传入 path 且未加 --workspace 时，仍只校验单条留言 JSON 信封、不投递
+"$COLLAB" check /path/to/message.json
 ```
 
 摘要常规读取无锁，`--refresh` 或自动重建持有独立的 `.summary.lock`。
@@ -204,7 +221,7 @@ COLLAB='./bin/collab'
 额度提供方独立存放在 `quota_providers.json`，每 Agent 快照在 `.collab_quotas/<agent>.json`；`agents.json` 只保留字符串 `quota_provider` ID 引用，并完全兼容内置 `"none"` / `"agy"` / `"codex"`。
 
 - **双轨模型**：`cycles`（周期用量窗口）+ `budget`（花费/余额/积分/Token）。任一轨设为 `none` 即隐藏该轨；每轨可收集 `3..12` 项指标，均写入快照并在浮层「详细用量」展示。
-- **模式**：`builtin`（agy/codex 实时接口）、`push`（外部上报快照）、`command`（本机 argv 探针，`shell=False`，占位符仅 `{agent}` / `{root}`）、`slash`（本地 POSIX PTY 斜杠探针，面向无 `--json` 的交互式用量 TUI）。配置与快照禁止明文凭据/Cookie。
+- **模式**：`builtin`（agy/codex 实时接口）、`push`（外部上报快照）、`command`（本机 argv 探针，`shell=False`，占位符仅 `{agent}` / `{root}`；若用 `python3` 等解释器须固定指向静态脚本文件，禁止 `-c`/`-e` 内联执行；脚本 `stdout` 直接输出一份 snapshot JSON，例如 `{"budget":[{"id":"funds","remaining":31.21}],"updated_at":"2026-01-01T12:00:00+08:00"}`）、`slash`（本地 POSIX PTY 斜杠探针，面向无 `--json` 的交互式用量 TUI）。配置与快照禁止明文凭据/Cookie；快照里的 `updated_at` 表示**数据采样时间**（探针未提供时才取本次刷新时刻）。
 - **`mode: "slash"` 用途与安全边界**：部分交互式 Agent CLI 仅提供本机账单/用量斜杠命令（如 Cursor CLI `/usage`，或同类交互式状态命令），没有 `--json` 出口。`slash.command` **只**允许单个小写本地斜杠命令（`^/[a-z][a-z0-9_:-]{0,31}$`：零空白、零换行、零参数、零自由文本 prompt）；`submit_keys` / `exit_keys` **只**允许符号控制键（另加 `/exit`、`/quit`、`/close`）。探针**永不**发送自由文本 prompt，也**永不**触发模型生成。
 - **CLI-only、不消耗模型 token**：仅通过 `collab agent quota <id> <provider>` 与 `collab quota provider|report|refresh|show`（含 `provider arcs`）管理；MCP 固定 **12** 个工具，**不**提供额度工具。「零 token / 不消耗模型 token」指**不开启模型生成、不扣除套餐内对话 token**；读取额度本身仍需本机已登录 CLI、向厂商账单/用量只读接口发起查询，并在**非离线终端沙箱**的宿主机上运行（例如 Cursor CLI `/usage` 读取 `getCurrentPeriodUsage` / `getHardLimit` / `getPlanInfo`、Codex 调用 `account/rateLimits/read`）。
 - **`slash` 工作方式**：以 `shell=False` 启动配置的 `argv`（占位符仅 `{agent}` / `{root}`）到本地 POSIX PTY；应答终端光标查询（`\x1b[6n` → `\x1b[1;1R`）；发送单个斜杠命令 + `submit_keys`；剥离 ANSI 转义；退出或超时（`MAX_PROBE_TIMEOUT_SEC = 30`）时清理子进程组。读数通过声明式正则 `extract` **或** 校验过的 stdin→JSON `parser_argv` 提取（二者互斥）。自动继承全部 `quota_provider` 能力：`cycles` + `budget` 双轨、`high_water` 预充值水位、`arcs`（`0/1/2` 半环槽位，未绑定项仍进详情）、TTL 缓存、60s 错误退避、浮层 `GET /api/quota` 非阻塞后台刷新。
@@ -287,10 +304,10 @@ EOF
 当发起方 Agent 运行在受限桌面端沙箱（仅授权部分工作区目录，且 MCP 客户端单次 RPC 时限较短，如 15–20 秒）时，采用**「沙箱内投递 → 宿主机终端异步拉起 → 沙箱内审阅验收」**模式：
 
 1. **沙箱内投递工单**：发起方正常调用 `collab_post_call`（或 `collab post call`）把任务写入目标收件箱（可并行派发互不冲突的工单）。
-2. **向用户提供宿主机终端命令**：明确列出每条工单 ID、目标执行者与任务简述，并给出可直接复制执行的命令块（若此前曾试跑失败则加 `--force`）：
+2. **向用户提供宿主机终端命令**：在代码块外部正文中列出每条工单 ID、目标执行者与任务简述，代码块内**只放纯可执行命令，不得包含行尾或独立 `#` 注释**（macOS 交互式 `zsh` 默认未开启 `INTERACTIVE_COMMENTS`，直接粘贴带 `#` 注释的行会把注释当参数传入并触发 `unrecognized arguments` 报错；若此前曾试跑失败则加 `--force`）：
    ```zsh
-   <COLLAB_ROOT>/bin/collab run --detach [--force] <call_id_1>   # <target_1>: <任务简述>
-   <COLLAB_ROOT>/bin/collab run --detach [--force] <call_id_2>   # <target_2>: <任务简述>
+   <COLLAB_ROOT>/bin/collab run --detach [--force] <call_id_1>
+   <COLLAB_ROOT>/bin/collab run --detach [--force] <call_id_2>
    ```
 3. **沙箱内短等待跟进与验收**：用户在未沙箱的宿主机终端拉起后，发起方使用 `collab_wait(id, run_id, wait_sec=0..10)` 轮询进度（避免超过桌面端 MCP 超时），完工后用 `collab_pickup` 查收并审阅 `git diff`、投递 `collab_post_review`。
 
@@ -352,7 +369,8 @@ EOF
 - HUD 为两行顶栏（窄窗仍保留可见的 `COLLAB`）+ Split-Prism 图标跟随当前项目最新一条 `call` 状态，并与单色 macOS 菜单栏图标同步；通道条展示双轨额度悬停/详情卡。
 - `GET /api/summary` 读取项目规则摘要，`GET /api/preview` 读取脱敏预览。`POST /api/cancel` 中止任务，`POST /api/followup` 确认跟进，另有受控项目管理接口。
 - 浮层面向人类全量观察；私密留言标注 `仅双方`，交付抽屉展示可见范围。
-- **头像放置**：成图放在 `<COLLAB_ROOT>/avatars/<agent-id>.png`（也支持 `.webp`）；服务端优先读取该工作区私有目录，其次读取包内 `src/collab/overlay/assets/`。缺失时浮层回退彩色文字角标。若协作台内存在具备图片输出能力的执行者，可在**先征求用户同意后**向其发 `call` 请求帮忙绘制专属头像。
+- **访问日志**：`.collab_overlay.log` 采用带时间戳 / 方法 / 路径 / 状态码的结构化日志（例如 `[2026-12-07T14:25:00+08:00] POST /api/cancel 200`；路径会剥离 query string）。默认仅记录写操作（`POST` 等非 `GET`/`HEAD`）与非 `2xx`/`3xx` 异常以控制体积；设置 `COLLAB_OVERLAY_ACCESS_LOG=1` 可开启全量访问日志。
+- **头像放置**：成图放在 `<COLLAB_ROOT>/avatars/<agent-id>.png`（文件名小写，`cursor-cli` 对应 `cursor.png`；也支持 `.webp`），浮层通过 `GET /assets/<agent-id>.png` 提供静态访问（优先读取工作区 `avatars/`，其次包内 `src/collab/overlay/assets/`）。缺失时浮层回退彩色文字角标。若协作台内存在具备图片输出能力的执行者，可在**先征求用户同意后**向其发 `call` 请求帮忙绘制专属头像。
 - 当前 `ui.html` 默认请求 `<id>.png`（文件名转小写，`cursor-cli` 对应 `cursor.png`），加载失败时回退到彩色文字角标。
 - **不要**把私有头像误放到外层仓库的 `overlay/assets/`。
 - **不要**在受限终端沙箱内启动 `collab overlay start` 或联网的 `collab run`（见「无沙箱启动警告」）。

@@ -116,7 +116,7 @@ class Checkpoint11ACase(unittest.TestCase):
                 self.assertNotIn("--cli", policy["post_call_inbox"])
                 for line in (
                     "runner register", "manual", "零 Token 双轨额度", "quota provider register",
-                    "agent quota", "README.md", "<COLLAB_ROOT>/avatars/<agent-id>.png", "征求用户同意",
+                    "agent quota", "README.md", "<COLLAB_ROOT>/avatars/<your_id>.png", "征求用户同意",
                 ):
                     self.assertIn(line, guide["content"][0]["text"])
                 for cli_arg in ({}, {"cli": "none"}, {"cli": ""}):
