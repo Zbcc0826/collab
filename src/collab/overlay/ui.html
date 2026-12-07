@@ -126,6 +126,8 @@ body:not(.collapsed) #hud.narrow-top .acts{gap:3px}
 .qbar-fill.err{background:#f87171}
 .qbar-fill.hw{background:linear-gradient(90deg,#34d399,#818cf8)}
 .qpill{display:inline-block;margin-left:5px;padding:0 5px;border-radius:999px;font-size:9.5px;line-height:1.45;border:1px solid rgba(255,255,255,.18);color:var(--fg2);background:rgba(255,255,255,.05)}
+.qp-probing{font-size:10.5px;color:#7dd3fc;background:rgba(14,116,144,.2);border:1px solid rgba(56,189,248,.38);border-radius:7px;padding:4px 7px;margin-bottom:6px;line-height:1.4}
+.qpill.arc-pill{border-color:rgba(56,189,248,.45);color:#bae6fd;background:rgba(56,189,248,.12)}
 /* Hover Codex-style Quota Popover */
 #qpop{
   position:absolute;top:86px;left:10px;width:226px;max-width:calc(100% - 20px);z-index:40;display:none;
@@ -577,16 +579,34 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     const tracks = (raw?.quota_tracks && typeof raw.quota_tracks === 'object') ? raw.quota_tracks : null;
     const cycles = Array.isArray(tracks?.cycles) ? tracks.cycles : null;
     const budget = Array.isArray(tracks?.budget) ? tracks.budget : null;
-    const hasTrack = cycles !== null || budget !== null;
+    const arcs = (tracks?.arcs && typeof tracks.arcs === 'object') ? tracks.arcs : null;
     const isCustom = Boolean(tracks && tracks.mode && !['none', 'builtin'].includes(tracks.mode));
+    // 弧位：内置通道固定双弧；自定义通道优先消费 backend 绑定的 arcs slots
+    let arcMode = 'auto';
+    let arcTopSlot = null;
+    let arcBotSlot = null;
     let arcTop = null;
     let arcBot = null;
     let arcCount = 2;
     if (!isCustom) {
+      arcMode = arcs?.mode || 'auto';
+      arcTopSlot = arcs?.top || null;
+      arcBotSlot = arcs?.bottom || null;
       arcTop = p5;
       arcBot = p7;
       arcCount = 2;
+    } else if (arcs) {
+      arcMode = arcs.mode || 'auto';
+      arcTopSlot = arcs.top || null;
+      arcBotSlot = arcs.bottom || null;
+      arcCount = (arcTopSlot ? 1 : 0) + (arcBotSlot ? 1 : 0);
+      arcTop = (arcTopSlot && arcTopSlot.pct != null) ? clampPct(arcTopSlot.pct) : null;
+      arcBot = (arcBotSlot && arcBotSlot.pct != null) ? clampPct(arcBotSlot.pct) : null;
     } else {
+      // arcs 缺失时回退：按收集到的百分比依次填上下弧
+      arcMode = 'auto';
+      arcTopSlot = null;
+      arcBotSlot = null;
       const vals = [];
       for (const it of (cycles || [])) {
         const v = it.remaining_pct != null ? clampPct(it.remaining_pct)
@@ -602,7 +622,10 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       arcBot = vals[1] ?? null;
       arcCount = Math.min(2, Math.max(1, (cycles?.length || 0) + (budget?.length || 0)));
     }
-    const dual = p5 != null || p7 != null || ['agy', 'codex'].includes(raw?.quota_provider ?? id) || hasTrack;
+    // 内置：有实时百分比或 agy/codex；自定义：非 none 且至少绑定 1 弧才画环（0 弧仍显示调用徽标）
+    const dual = !isCustom
+      ? (p5 != null || p7 != null || ['agy', 'codex'].includes(raw?.quota_provider ?? id))
+      : (arcMode !== 'none' && arcCount > 0);
     const calls = raw?.inbox_calls_total ?? raw?.today_calls ?? raw?.calls ?? 0;
     const todayTok = raw?.today_tokens;
     const shortName = raw?.short_name || SHORT_NAMES[id] || id.slice(0, 2).toUpperCase();
@@ -634,9 +657,13 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       cycles,
       budget,
       isCustom,
+      arcMode,
+      arcTopSlot,
+      arcBotSlot,
       arcTop,
       arcBot,
       arcCount,
+      probing: Boolean(raw?.probing || tracks?.probing),
     };
   }
 
@@ -655,19 +682,33 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     const unavail = ch.available === false;
     const trackStroke = unavail ? 'rgba(248,113,113,.32)' : 'rgba(255,255,255,.24)';
     const activeStroke = unavail ? '#f87171' : '#ffffff';
+    // used 显示比例：自定义通道按阈值着色；其余保持灰白 activeStroke
+    const slotStroke = (slot, pct) => {
+      if (ch.isCustom && slot?.display === 'used' && !unavail) {
+        return pct >= 90 ? '#f87171' : (pct >= 75 ? '#fbbf24' : '#38bdf8');
+      }
+      return activeStroke;
+    };
     const svg = svgEl('svg', { class: 'ch-arcs', viewBox: '0 0 32 32', fill: 'none', 'aria-hidden': 'true' });
     const topD = 'M 3.0 12.76 A 13.4 13.4 0 0 1 29.0 12.76';
     const botD = 'M 3.0 19.24 A 13.4 13.4 0 0 0 29.0 19.24';
-    const showBot = !ch.isCustom || ch.arcCount >= 2;
+    // 单弧仅画上半环；下弧需显式 bottom slot，或 auto 且 arcCount>=2
+    const showBot = !ch.isCustom || Boolean(ch.arcBotSlot || (ch.arcMode === 'auto' && ch.arcCount >= 2));
     svg.append(svgEl('path', { d: topD, stroke: trackStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round' }));
     if (showBot) {
       svg.append(svgEl('path', { d: botD, stroke: trackStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round' }));
     }
     if (ch.arcTop != null && ch.arcTop > 0) {
-      svg.append(svgEl('path', { d: topD, pathLength: 100, stroke: activeStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-dasharray': `${ch.arcTop} 100` }));
+      const topPath = svgEl('path', { d: topD, pathLength: 100, stroke: activeStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-dasharray': `${ch.arcTop} 100` });
+      const topStroke = slotStroke(ch.arcTopSlot, ch.arcTop);
+      if (topStroke !== activeStroke) topPath.setAttribute('stroke', topStroke);
+      svg.append(topPath);
     }
     if (showBot && ch.arcBot != null && ch.arcBot > 0) {
-      svg.append(svgEl('path', { d: botD, pathLength: 100, stroke: activeStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-dasharray': `${ch.arcBot} 100` }));
+      const botPath = svgEl('path', { d: botD, pathLength: 100, stroke: activeStroke, 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-dasharray': `${ch.arcBot} 100` });
+      const botStroke = slotStroke(ch.arcBotSlot, ch.arcBot);
+      if (botStroke !== activeStroke) botPath.setAttribute('stroke', botStroke);
+      svg.append(botPath);
     }
     return svg;
   }
@@ -742,6 +783,9 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       pNotice.append(pFilter);
       pop.append(pNotice);
     }
+    if (ch.isCustom && ch.probing) {
+      pop.append(el('div', 'qp-probing', '后台刷新额度中…'));
+    }
     if (ch.isCustom && ch.tracks?.stale) {
       pop.append(el('div', 'qp-stale', '快照已过期（可触发 CLI 刷新或重新上报）'));
     }
@@ -751,22 +795,57 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     pop.append(el('div', 'qp-title', ch.label), el('div', 'qp-src', `额度来源：${ch.status}`), el('div', 'qp-div'));
     const addRow = (k, v) => { const r = el('div', 'qp-row'); r.append(el('span', '', k), el('span', '', v)); pop.append(r); };
     if (ch.isCustom) {
-      if (ch.cycles !== null) {
-        if (ch.cycles.length) {
-          for (const item of ch.cycles.slice(0, 3)) {
-            addRow(item.label || item.id || '周期', fmtCycleValue(item, false));
-          }
-        } else {
-          addRow('周期额度', '待上报快照');
+      // 在已收集的 cycles/budget 中按 track+id 找回绑定弧位的 live 项
+      const findLiveItem = (track, id) => {
+        const list = track === 'cycles' ? (ch.cycles || []) : (track === 'budget' ? (ch.budget || []) : []);
+        return list.find(it => it && it.id === id) || null;
+      };
+      const slotBound = (slot, item, track) => slot && slot.track === track && slot.id === item.id;
+      if (ch.arcTopSlot || ch.arcBotSlot) {
+        for (const [tag, slot] of [['上弧', ch.arcTopSlot], ['下弧', ch.arcBotSlot]]) {
+          if (!slot) continue;
+          const live = findLiveItem(slot.track, slot.id);
+          const labelWrap = el('span', '');
+          labelWrap.append(document.createTextNode(slot.label || live?.label || slot.id || tag));
+          labelWrap.append(el('span', 'qpill arc-pill', tag));
+          const val = live
+            ? (slot.track === 'budget' ? fmtBudgetValue(live, true) : fmtCycleValue(live, false))
+            : '待上报快照';
+          const row = el('div', 'qp-row');
+          row.append(labelWrap, el('span', '', val));
+          pop.append(row);
         }
-      }
-      if (ch.budget !== null) {
-        if (ch.budget.length) {
-          for (const item of ch.budget.slice(0, 3)) {
-            addRow(item.label || item.id || '额度', fmtBudgetValue(item, true));
+        let extraCount = 0;
+        for (const item of (ch.cycles || [])) {
+          if (!slotBound(ch.arcTopSlot, item, 'cycles') && !slotBound(ch.arcBotSlot, item, 'cycles')) extraCount += 1;
+        }
+        for (const item of (ch.budget || [])) {
+          if (!slotBound(ch.arcTopSlot, item, 'budget') && !slotBound(ch.arcBotSlot, item, 'budget')) extraCount += 1;
+        }
+        if (extraCount > 0) {
+          pop.append(el('div', 'qp-src', `另有 ${extraCount} 项指标（点查看详细用量）`));
+        }
+      } else {
+        // arcMode=none 或未绑定：最多展示 3 条 live 指标，绝不渲染 null 轨
+        const allLive = [];
+        if (ch.cycles !== null) {
+          for (const item of (ch.cycles || [])) allLive.push(['cycles', item]);
+        }
+        if (ch.budget !== null) {
+          for (const item of (ch.budget || [])) allLive.push(['budget', item]);
+        }
+        if (allLive.length) {
+          for (const [track, item] of allLive.slice(0, 3)) {
+            addRow(
+              item.label || item.id || (track === 'budget' ? '额度' : '周期'),
+              track === 'budget' ? fmtBudgetValue(item, true) : fmtCycleValue(item, false)
+            );
+          }
+          if (allLive.length > 3) {
+            pop.append(el('div', 'qp-src', `另有 ${allLive.length - 3} 项指标（点查看详细用量）`));
           }
         } else {
-          addRow('额度预算', '待上报快照');
+          addRow(ch.cycles !== null ? '周期额度' : '额度预算', '待上报快照');
         }
       }
       addRow('留言调用', String(ch.calls));
@@ -814,8 +893,13 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     }
     let badge = '计数';
     if (ch.isCustom) {
-      badge = (ch.cycles !== null && ch.budget !== null) ? '双轨'
-        : (ch.cycles !== null ? '周期' : (ch.budget !== null ? '额度' : '追踪'));
+      if (ch.arcMode === 'none') badge = '无弧';
+      else if (ch.arcCount === 1) badge = '单弧';
+      else if (ch.arcCount === 2) badge = '双弧';
+      else {
+        badge = (ch.cycles !== null && ch.budget !== null) ? '双轨'
+          : (ch.cycles !== null ? '周期' : (ch.budget !== null ? '额度' : '追踪'));
+      }
     } else if (ch.dual) {
       badge = '双额度';
     }
@@ -823,8 +907,22 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     h.append(el('span', '', `${ch.label} · ${ch.status}`), el('span', '', badge));
     c.append(h, el('div', 'qp-div'));
     const addRow = (k, v) => { const r = el('div', 'qp-row'); r.append(el('span', '', k), el('span', '', v)); c.append(r); };
+    // 详情卡：给绑定到上/下弧的指标挂 arc-pill（含 display 提示）
+    const appendArcPill = (labelWrap, track, item) => {
+      if (ch.arcTopSlot && ch.arcTopSlot.track === track && ch.arcTopSlot.id === item.id) {
+        const pill = el('span', 'qpill arc-pill', '上弧');
+        pill.title = ch.arcTopSlot.display === 'used' ? '按已用比例绘制' : '按剩余比例绘制';
+        labelWrap.append(pill);
+      }
+      if (ch.arcBotSlot && ch.arcBotSlot.track === track && ch.arcBotSlot.id === item.id) {
+        const pill = el('span', 'qpill arc-pill', '下弧');
+        pill.title = ch.arcBotSlot.display === 'used' ? '按已用比例绘制' : '按剩余比例绘制';
+        labelWrap.append(pill);
+      }
+    };
 
     if (ch.isCustom) {
+      if (ch.probing) c.append(el('div', 'qp-probing', '后台刷新额度中…'));
       if (ch.tracks?.stale) c.append(el('div', 'qp-stale', '快照已过期（可触发 CLI 刷新或重新上报）'));
       if (ch.tracks?.last_error) c.append(el('div', 'qp-err', `探针异常：${ch.tracks.last_error}`));
       if (ch.planType) addRow('订阅档位', String(ch.planType));
@@ -838,6 +936,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
             labelWrap.append(document.createTextNode(item.label || item.id || '周期'));
             if (item.period_label) labelWrap.append(document.createTextNode(` · ${item.period_label}`));
             if (item.blocking) labelWrap.append(el('span', 'qpill', '拦单'));
+            appendArcPill(labelWrap, 'cycles', item);
             const row = el('div', 'qp-row');
             row.append(labelWrap, el('span', '', fmtCycleValue(item, true)));
             c.append(row);
@@ -861,6 +960,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
             labelWrap.append(document.createTextNode(item.label || item.id || '额度'));
             if (item.baseline_mode === 'high_water') labelWrap.append(el('span', 'qpill', '高水位'));
             if (item.blocking) labelWrap.append(el('span', 'qpill', '拦单'));
+            appendArcPill(labelWrap, 'budget', item);
             const row = el('div', 'qp-row');
             row.append(labelWrap, el('span', '', fmtBudgetValue(item, false)));
             c.append(row);
@@ -881,7 +981,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
 
       addRow('留言调用', ch.calls7d != null ? `${ch.calls}（近 7 天 ${ch.calls7d}）` : String(ch.calls));
       if (focusedFlag && ch.tracks?.how_to_fetch) {
-        c.append(el('div', 'qp-hint', `获取方式（0 token）：${ch.tracks.how_to_fetch}`));
+        c.append(el('div', 'qp-hint', `获取方式（不消耗模型 token）：${ch.tracks.how_to_fetch}`));
       }
     } else if (ch.dual) {
       const p5Val = ch.p5 != null ? `剩余 ${ch.p5}%${ch.resetAt ? ` · 重置 ${formatRecoverHHMM(ch.resetAt)}` : ''}` : '--';

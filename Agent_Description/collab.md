@@ -167,18 +167,25 @@ COLLAB='./bin/collab'
 
 额度提供方独立存放在 `quota_providers.json`，每 Agent 快照在 `.collab_quotas/<agent>.json`；`agents.json` 只保留字符串 `quota_provider` ID 引用，并完全兼容内置 `"none"` / `"agy"` / `"codex"`。
 
-- **双轨模型**：`cycles`（周期用量窗口）+ `budget`（花费/余额/积分/Token）。任一轨设为 `none` 即隐藏该轨。
+- **双轨模型**：`cycles`（周期用量窗口）+ `budget`（花费/余额/积分/Token）。任一轨设为 `none` 即隐藏该轨；每轨可收集 `3..12` 项指标，均写入快照并在浮层「详细用量」展示。
 - **模式**：`builtin`（agy/codex 实时接口）、`push`（外部上报快照）、`command`（本机探针，`shell=False`，占位符仅 `{agent}` / `{root}`）。配置与快照禁止明文凭据/Cookie。
-- **CLI-only、0 LLM Token**：仅通过 `collab agent quota <id> <provider>` 与 `collab quota provider|report|refresh|show` 管理；MCP 固定 **12** 个工具，**不**提供 Agent 自报/查询额度工具，查额度不消耗 LLM Token。
+- **CLI-only、不消耗模型 token**：仅通过 `collab agent quota <id> <provider>` 与 `collab quota provider|report|refresh|show`（含 `provider arcs`）管理；MCP 固定 **12** 个工具，**不**提供 Agent 自报/查询额度工具。「零 token / 不消耗模型 token」指**不开启模型生成、不扣除套餐内对话 token**；读取额度本身仍需本机已登录，并向对应厂商账单/用量只读接口发起一次查询（例如 Cursor CLI `/usage` 读取 `getCurrentPeriodUsage` / `getHardLimit` / `getPlanInfo`、Codex 调用 `account/rateLimits/read`）。
+- **头像 0 / 1 / 2 弧绑定（`arcs`）**：注册时可用 `--arcs <auto|none|json>`；之后用 `collab quota provider arcs <id> [--top <track:id[:display]|none>] [--bottom <track:id[:display]|none>] [--none|--auto] [--json]` 调整。`display` 为 `remaining`（按剩余比例）或 `used`（按已用比例）。**0 槽**（`--none` / 无绑定）隐藏头像环，仍保留调用次数徽标；**1 槽**只画**上半环**；**2 槽**分别映射上/下半环到独立的 `cycles`/`budget` 指标。未绑定到弧位的其余收集项仍持久化，并在详情弹窗标注 `上弧` / `下弧`。
+- **探针超时与异步刷新**：`command.timeout_sec` 允许 `1..30` 秒；浮层 `GET /api/quota` 对过期的 `command` 探针在后台 **single-flight** 线程刷新（响应带 `probing: true`），不阻塞 HUD 轮询。
 
 ```zsh
 # 示例 1：Cursor 计费周期（cycles used_pct）+ 按需花费（budget spend USD，blocking=false）
+# 显式绑定双弧：上弧=billing(used)，下弧=on-demand(used)
 "$COLLAB" quota provider register cursor-meter --mode push \
   --label 'Cursor billing' --how-to-fetch 'Export billing snapshot from account page' \
   --cycles '[{"id":"billing","label":"Billing cycle","mode":"used","window_sec":2592000}]' \
-  --budget '[{"id":"on-demand","label":"On-demand","kind":"spend","unit":"USD","blocking":false}]'
+  --budget '[{"id":"on-demand","label":"On-demand","kind":"spend","unit":"USD","blocking":false}]' \
+  --arcs '["cycles:billing:used","budget:on-demand:used"]'
 "$COLLAB" agent quota cursor-cli cursor-meter
 "$COLLAB" quota report cursor-cli --json-data '{"cycles":[{"id":"billing","used_pct":42.5}],"budget":[{"id":"on-demand","used":12.4,"limit":50}]}'
+"$COLLAB" quota provider arcs cursor-meter --top cycles:billing:used --bottom budget:on-demand:used --json
+"$COLLAB" quota provider arcs cursor-meter --bottom none --json   # 单弧：仅上半环
+"$COLLAB" quota provider arcs cursor-meter --none --json          # 0 弧：隐藏环，保留调用徽标
 
 # 示例 2：纯预充值 API 余额（kind=balance 默认 baseline_mode=high_water）
 # 首次 remaining 记为 100%；充值/查询得到更大余额时自动抬高水位；可用 --reset-baseline 重置

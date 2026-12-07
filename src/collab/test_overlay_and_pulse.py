@@ -678,7 +678,7 @@ class OverlayHttpTests(OverlayAndPulseCase):
 
     def test_overlay_dual_track_and_latest_call_icon_state(self) -> None:
         ui_text = overlay_server.UI_HTML_PATH.read_text(encoding="utf-8")
-        for needle in ("quota_tracks", "high_water", "how_to_fetch", ".qbar"):
+        for needle in ("quota_tracks", "high_water", "how_to_fetch", ".qbar", "上弧", "下弧", "probing", "不消耗模型 token", "arc-pill"):
             self.assertIn(needle, ui_text)
         self.assertNotIn("counts.error ? 'state-err'", ui_text)
         self.assertNotIn("dot.className", ui_text)
