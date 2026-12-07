@@ -199,7 +199,7 @@ COLLAB='./bin/collab'
 
 ### 查收与跟进确认
 
-受管轮次进入终态（`done`、`error`、`cancelled`）且尚未确认时，交付态为 `awaiting_pickup`，由发起方显式确认。
+受管轮次结束于 `done` 或 `error` 且尚未确认时，交付态为 `awaiting_pickup`（主动中止的 `cancelled` 轮次交付态为 `none`，不进入待查收）。发起方可通过 `pickup --ack`（逐轮快照防呆确认，仅写 `acked_at`/`acked_by`）、`followup`（人工或浮层「标记已跟进」收尾）或直接由原发起方提交 `post review --verdict accept`（自动顺带确认对应已结束受管轮次）完成收尾。
 
 列出待查收的交付，或分页读取指定快照。
 
@@ -208,7 +208,7 @@ COLLAB='./bin/collab'
 "$COLLAB" pickup <msg_id> --run-id <run_id> --snapshot-id <snap_id>
 ```
 
-核对快照后显式确认查收。
+核对快照后显式确认查收（`--run-id` 与 `--snapshot-id` 必填）。
 
 ```zsh
 "$COLLAB" pickup <msg_id> --run-id <run_id> --snapshot-id <snap_id> --ack --by <initiator_id>
@@ -224,16 +224,17 @@ COLLAB='./bin/collab'
 
 `accept` 与 `call.status` 独立。已结束但非 `done`（如 `error`/超时/`cancelled`）的工单在最新评价为 `accept` 时，`context`、`summary.md` 和浮层显示「部分完成」，原始执行状态保持不变。
 
-对工单的需求和产出给出 `accept`、`revise` 或 `reject` 评价，可用 `--visibility` 指定可见范围。
+对工单的需求和产出给出 `accept`、`revise` 或 `reject` 评价（`--subject` 与 `--comment` 必填），可用 `--visibility` 指定可见范围。
 
 ```zsh
-"$COLLAB" post review --from agy --to demo-bot --target <call_id> --verdict revise --comment '补充边界条件验证。'
+"$COLLAB" post review --from agy --to demo-bot --target <call_id> --verdict accept --subject '验收通过' --comment '产出符合预期。'
+"$COLLAB" post review --from agy --to demo-bot --target <call_id> --verdict revise --subject '需补充边界验证' --comment '补充边界条件验证。'
 ```
 
-被评价方可回应 `accept`、`clarify` 或 `disagree`，也可指定 `--visibility`。
+被评价方可回应 `accept`、`clarify` 或 `disagree`（`--subject` 与 `--comment` 必填），也可指定 `--visibility`。
 
 ```zsh
-"$COLLAB" post reply --from demo-bot --to agy --target <review_id> --stance accept --comment '已理解，下一条 call 补齐。'
+"$COLLAB" post reply --from demo-bot --to agy --target <review_id> --stance accept --subject '收到评价' --comment '已理解，下一条 call 补齐。'
 ```
 
 按项目与身份读取压缩时间线，用 `--load` 加载指定留言正文。

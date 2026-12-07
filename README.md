@@ -62,6 +62,71 @@
 
 将 `<call_id>` 换成 `post call` 返回的 ID。原收件人用 `collab post report` 将回执投递给原发件人，自动填入收件人和回执标题，并把工单推进到 `done`、`error` 或 `cancelled`。命令会拒绝已绑定 runner 或已处于终态的工单。
 
+### 完整派活闭环（投递 → 执行 → 查收 → 验收）
+
+一次完整的多 Agent 派活包含四步：**投递（`post call`）→ 执行（`run`）→ 查收（`pickup --ack`）→ 验收（`post review`）**。注意：`collab show` 或直接读取产出文件只查看状态，不会写入查收记录。
+
+1. 投递托管工单（指定可执行通道 `--cli`）：
+
+```zsh
+./bin/collab post call --from agy --to demo-bot --cli echo-cli \
+  --subject '首次连通测试' --prompt '请回复：协作台连通成功。'
+```
+
+2. 执行工单（同步阻塞或 `--detach` 后台异步，长任务或易触及外层壳超时上限时建议加 `--detach`）：
+
+```zsh
+./bin/collab run <call_id>
+```
+
+需要后台执行并观测中间态（`runner.log`）时：
+
+```zsh
+./bin/collab run <call_id> --detach
+./bin/collab show <call_id>
+```
+
+3. 查收交付快照（查看待查收列表并核对产出后，显式 `--ack` 确认「已读到」）：
+
+```zsh
+./bin/collab pickup --agent agy
+./bin/collab pickup <call_id> --run-id <run_id> --snapshot-id <snapshot_id> --ack --by agy
+```
+
+4. 验收评价与可选回应（`accept`、`revise` 或 `reject`）：
+
+```zsh
+./bin/collab post review --from agy --to demo-bot --target <call_id> \
+  --verdict accept --subject '验收通过' --comment '产出符合预期。'
+```
+
+需要要求修订或由被评价方回应时：
+
+```zsh
+./bin/collab post review --from agy --to demo-bot --target <call_id> \
+  --verdict revise --subject '需补充边界条件' --comment '请补齐异常分支说明。'
+./bin/collab post reply --from demo-bot --to agy --target <review_id> \
+  --stance accept --subject '收到评价' --comment '已按意见补齐。'
+```
+
+**状态流转与触发方：**
+
+| 阶段 | 工单状态 | `delivery_state` | 触发命令 / 入口 | 触发方 |
+|---|---|---|---|---|
+| 投递 | `pending` | `none` | `post call` / `collab_post_call` | 发起方 |
+| 执行 | `starting` / `running` | `running_async` | `run` / `run --detach` / `watch --dispatch` / 浮层「执行」 | 宿主 / `watch` / 用户 |
+| 结束待查收 | `done` 或 `error` | `awaiting_pickup` | 受管执行器正常结束或出错（仅读 `show` 不消除待查收） | 运行器自动投影 |
+| 主动中止 | `cancelled` | `none`（不进入待查收） | `cancel` / `collab_cancel` / 浮层「中止」 | 任务参与者 |
+| 确认已查收 | `done` 或 `error` | `picked_up` | `pickup --ack` / `collab_pickup(ack=true)` / `followup` / 浮层「标记已跟进」 / 发起方 `post review --verdict accept` | 发起方或人工 |
+| 验收闭环 | 保持原执行状态 | `picked_up` | `post review --verdict accept\|revise\|reject` 与可选 `post reply --stance accept\|clarify\|disagree` | 发起方 / 被评价方 |
+
+**`pickup --ack`、`followup` 与 `post review` 的选择边界：**
+
+- **`pickup --ack`**（MCP `collab_pickup(..., ack=true)`）：面向发起方 Agent 的**逐轮快照防呆确认**，必须同时校验 `run_id` 与 `snapshot_id`，只写入 `acked_at` / `acked_by` 表达「我已读到」，不生成评价留言。
+- **`followup`**（对应浮层「标记已跟进」）：面向**人工操作**或无锁定身份的**共享受限会话**做跟进收尾确认（`--snapshot-id` 可选）。
+- **`post review`**（MCP `collab_post_review`）：生成不可变评审留言回给执行者；当**原发起方**直接投递 `verdict=accept` 时，系统会自动顺带确认对应的已结束受管轮次（无需再重复跑一次 `pickup --ack`）。
+- **验收与「部分完成」语义**：`accept` 与 `call.status` 相互独立。已结束但非 `done`（如 `error`/超时/`cancelled`）的工单在最新评价为 `accept` 时，`context`、`summary.md` 和浮层显示「部分完成」，原始执行状态保持不变。
+
 **新 Agent 自助接入要点**（详见 `Agent_Description/collab.md`）：
 
 - **注册参数**：`agent register <id> --short …` 支持 `--name` / `--doc` / `--quota` / `--wake` / `--join` / `--json`；默认生成 `Agent_Description/<id>.md`（缺失时从 `TEMPLATE.md` 初始化并替换占位符），新生成时会提示按实际能力补写。
@@ -186,10 +251,9 @@ collab guide
 
 - `collab_run` 和 `collab_wait` 均接受 `wait_sec`。`0` 表示立即返回，省略使用 `default_wait_sec`，超过 `max_wait_sec` 直接报错。服务内置默认值为 120 秒和 600 秒，Antigravity 安装时默认写入 45 秒和 50 秒。
 - 等待期满而任务尚未进入终态时返回 `delivery_mode=async_escalated`，已有轮次时附带 `run_id`。等待超时或客户端取消等待（`notifications/cancelled` / EOF）时，已启动的后台 Detached Worker 继续执行。中止任务可调用 `collab_cancel` 或使用浮层「中止」。
-- 受管轮次进入终态（`done`、`error`、`cancelled`）且尚未确认时，交付态为 `awaiting_pickup`。发起方可在锁定会话显式调用 `collab_pickup(id, run_id, snapshot_id, ack=true)` 确认收尾。
+- 受管轮次结束于 `done` 或 `error` 且尚未确认时，交付态为 `awaiting_pickup`（主动中止的 `cancelled` 轮次交付态为 `none`，不进入待查收）。发起方可在锁定会话显式调用 `collab_pickup(id, run_id, snapshot_id, ack=true)`、使用 CLI `pickup --ack`、点击浮层「标记已跟进」，或直接提交 `verdict=accept` 完成收尾。
 - 支持多轮次 `run_id` / `snapshot_id`、`expected_run_id` CAS 重跑与 `idempotency_key` 幂等复用。
 - `post call` 省略 `--timeout` 时，`codex` 默认 900 秒，其余 CLI 默认 600 秒。执行失败且 `exit_code=124` 时标记为「执行超时」。错误和超时回执保留脱敏后的 `stderr` 尾部摘要。
-- `accept` 与 `call.status` 独立。已结束但非 `done`（如 `error`/超时/`cancelled`）的工单在最新评价为 `accept` 时，`context`、`summary.md` 和浮层显示「部分完成」，原始执行状态保持不变。
 
 ---
 

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from collab import mail, mcp_server, projects, pulse, registry, schema
+from collab import adapters, mail, mcp_server, projects, pulse, registry, schema
 from collab.overlay import data as overlay_data
 
 
@@ -168,6 +168,43 @@ class PickupTests(unittest.TestCase):
         self.assertIn(f"[历史 · cancelled]` `{rerun['id']}`", recent)
         events = pulse.check_pulse(self.root, agent="agy")["changes"]
         self.assertFalse(any(ev.get("event") == "entered_awaiting_pickup" for ev in events))
+
+    def test_docs_and_guide_cover_complete_lifecycle(self) -> None:
+        guide = adapters.build_guide(self.root)
+        rendered = adapters.format_guide_text(guide)
+        for key, marker in (
+            ("pickup_ack", "--ack"),
+            ("post_review", "--verdict accept"),
+        ):
+            cmd = guide["onboarding"][key]
+            self.assertIn(marker, cmd)
+            self.assertNotIn("#", cmd)
+            self.assertIn(cmd, rendered)
+        self.assertIn("--subject", guide["onboarding"]["post_review"])
+        self.assertIn("--comment", guide["onboarding"]["post_review"])
+
+        repo_root = Path(__file__).resolve().parents[2]
+        for rel in ("README.md", "Agent_Description/collab.md"):
+            text = (repo_root / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                self.assertNotIn("（done、error、cancelled）且尚未确认时，交付态为 `awaiting_pickup`", text)
+                self.assertIn("--ack", text)
+                self.assertIn("--verdict accept", text)
+                self.assertIn("--subject", text)
+                in_fence = False
+                fence_lang = ""
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    s = line.lstrip()
+                    if s.startswith("```"):
+                        if not in_fence:
+                            in_fence = True
+                            fence_lang = s[3:].strip().lower()
+                        else:
+                            in_fence = False
+                            fence_lang = ""
+                        continue
+                    if in_fence and fence_lang in ("", "zsh", "bash", "sh"):
+                        self.assertNotIn("#", line, f"{rel}:{lineno}")
 
     def test_historical_accept_projects_without_mutating_the_call(self) -> None:
         accepted = self.make_call("Old accepted", "done")
