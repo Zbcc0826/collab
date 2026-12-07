@@ -25,6 +25,15 @@ CYCLE_MODES = ("remaining", "used")
 ARC_DISPLAY_MODES = ("remaining", "used")
 BUDGET_KINDS = ("spend", "balance", "credits", "tokens")
 BASELINE_MODES = ("high_water", "fixed")
+PROBE_MODES = ("command", "slash")
+SLASH_COMMAND_RE = re.compile(r"^/[a-z][a-z0-9_:-]{0,31}$")
+SLASH_EXIT_CMD_RE = re.compile(r"^/(?:exit|quit|close)$")
+SAFE_SUBMIT_KEYS = {"enter": b"\r", "lf": b"\n", "tab": b"\t", "esc": b"\x1b",
+                    "down": b"\x1b[B", "up": b"\x1b[A"}
+SAFE_EXIT_KEYS = {"esc": b"\x1b", "ctrl_c": b"\x03", "ctrl_d": b"\x04", "enter": b"\r", "q": b"q"}
+MAX_SLASH_REGEX_LEN = 200
+MAX_SLASH_RAW_BYTES = 524288
+MAX_SLASH_TEXT_BYTES = 131072
 MAX_TRACK_ITEMS = 12
 MAX_PROBE_TIMEOUT_SEC = 30
 MAX_PROBE_STDOUT_BYTES = 65536
@@ -96,41 +105,41 @@ def _redact_snapshot_strings(obj: Any) -> Any:
     return obj
 
 
-def validate_probe_argv(argv: Any) -> list[str]:
+def validate_probe_argv(argv: Any, *, field_name: str = "command.argv") -> list[str]:
     if not isinstance(argv, list) or not 1 <= len(argv) <= 32:
-        raise ValueError("command.argv must contain 1 to 32 arguments")
+        raise ValueError(f"{field_name} must contain 1 to 32 arguments")
     for index, token in enumerate(argv):
         if (not isinstance(token, str) or not token.strip() or len(token) > 256
                 or not token.isprintable() or "\x00" in token):
-            raise ValueError(f"command.argv[{index}] must be printable, with 1 to 256 characters")
+            raise ValueError(f"{field_name}[{index}] must be printable, with 1 to 256 characters")
         if adapters._is_forbidden_flag(token):
-            raise ValueError("command.argv contains a forbidden flag")
-        _reject_secrets(token, f"command.argv[{index}]")
+            raise ValueError(f"{field_name} contains a forbidden flag")
+        _reject_secrets(token, f"{field_name}[{index}]")
 
     exe = argv[0]
     exe_name = Path(exe).name.lower()
     if (not exe_name or any(ch.isspace() for ch in exe) or "{" in exe or "}" in exe
             or ".." in Path(exe).parts or exe_name in adapters.FORBIDDEN_BINARIES):
-        raise ValueError("command.argv[0] must name a permitted executable without placeholders")
+        raise ValueError(f"{field_name}[0] must name a permitted executable without placeholders")
 
     if adapters._INTERPRETER_RE.fullmatch(exe_name):
         if len(argv) < 2:
-            raise ValueError("an interpreter requires a static script in command.argv[1]")
+            raise ValueError(f"an interpreter requires a static script in {field_name}[1]")
         script = argv[1]
         if (script.lstrip().startswith("-") or "{" in script or "}" in script
                 or ".." in Path(script).parts):
-            raise ValueError("an interpreter requires a static script in command.argv[1]")
+            raise ValueError(f"an interpreter requires a static script in {field_name}[1]")
         for token in argv[1:]:
             flag = token.strip().lower().split("=", 1)[0]
             if flag in adapters._INLINE_EVAL_FLAGS or flag.startswith(("-c", "-e")):
-                raise ValueError("inline evaluation is forbidden in quota probes")
+                raise ValueError(f"inline evaluation is forbidden in {field_name}")
 
     for token in argv[1:]:
         if "{prompt}" in token or "{input_path}" in token:
-            raise ValueError("{prompt} and {input_path} are forbidden in quota probes")
+            raise ValueError("{prompt} and {input_path} are forbidden in " + field_name)
         remainder = _PLACEHOLDER_RE.sub("", token)
         if "{" in remainder or "}" in remainder:
-            raise ValueError("quota probe placeholders are limited to {agent} and {root}")
+            raise ValueError(f"{field_name} placeholders are limited to {{agent}} and {{root}}")
     return list(argv)
 
 
@@ -364,23 +373,143 @@ def _command_spec(raw: Any) -> dict[str, Any]:
     return {"argv": argv, "timeout_sec": float(timeout), "cwd": cwd}
 
 
+def _compile_regex(value: Any, field: str) -> re.Pattern[str]:
+    pattern = _optional_text(value, field, MAX_SLASH_REGEX_LEN)
+    if not pattern or not pattern.isprintable():
+        raise ValueError(f"{field} must be a non-empty printable regular expression")
+    try:
+        return re.compile(pattern, re.MULTILINE)
+    except re.error:
+        raise ValueError(f"{field} must be a valid regular expression") from None
+
+
+def _slash_extract_spec(raw: Any) -> dict[str, Any]:
+    field = "slash.extract"
+    top_patterns = {"available_regex", "plan_type_regex", "status_note_regex"}
+    if not isinstance(raw, dict) or set(raw) - (top_patterns | {"require_match", "cycles", "budget"}):
+        raise ValueError(f"{field} must be an object with supported fields")
+    spec = {key: _compile_regex(raw[key], f"{field}.{key}").pattern for key in raw.keys() & top_patterns}
+    require_match = _boolean(raw.get("require_match", True), f"{field}.require_match")
+    spec["require_match"] = require_match
+    common_patterns = {"used_pct_regex", "remaining_pct_regex", "used_regex", "limit_regex",
+                       "reset_at_regex", "note_regex"}
+    for track in _TRACK_ENTRIES:
+        track_field = f"{field}.{track}"
+        rules = raw.get(track, [])
+        if not isinstance(rules, list) or len(rules) > MAX_TRACK_ITEMS:
+            raise ValueError(f"{track_field} must be a list of at most {MAX_TRACK_ITEMS} items")
+        cycles = track == "cycles"
+        choice_field, choices = ("mode", CYCLE_MODES) if cycles else ("kind", BUDGET_KINDS)
+        patterns = common_patterns if cycles else common_patterns | {"remaining_regex"}
+        allowed = patterns | {"id", "label", "unit", "blocking", "optional", choice_field,
+                              "period_label" if cycles else "baseline_mode"}
+        seen = set()
+        items = []
+        for rule in rules:
+            item_id = _item_id(rule)
+            item_field = f"{track_field}.{item_id}"
+            if item_id in seen:
+                raise ValueError(f"{track_field} contains a duplicate item id")
+            seen.add(item_id)
+            if set(rule) - allowed or not (rule.keys() & patterns):
+                raise ValueError(f"{item_field} must specify at least one regex and only supported fields")
+            item = {"id": item_id, "optional": _boolean(rule.get("optional", True), f"{item_field}.optional")}
+            for key in rule.keys() & patterns:
+                item[key] = _compile_regex(rule[key], f"{item_field}.{key}").pattern
+            for key in ("label", "unit", "period_label"):
+                if key in rule:
+                    item[key] = _nonempty_text(rule[key], f"{item_field}.{key}")
+            if "blocking" in rule:
+                item["blocking"] = _boolean(rule["blocking"], f"{item_field}.blocking")
+            if choice_field in rule:
+                if rule[choice_field] not in choices:
+                    raise ValueError(f"{item_field}.{choice_field} must be one of {', '.join(choices)}")
+                item[choice_field] = rule[choice_field]
+            if "baseline_mode" in rule:
+                item["baseline_mode"] = _baseline_mode(rule["baseline_mode"])
+            items.append(item)
+        spec[track] = items
+    if not (spec["cycles"] or spec["budget"]):
+        if require_match:
+            raise ValueError(f"{field}.require_match requires at least one cycle or budget rule")
+        if not (spec.keys() & top_patterns):
+            raise ValueError(f"{field} must specify at least one regex")
+    return spec
+
+
+def _slash_spec(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) - {
+        "argv", "command", "timeout_sec", "cwd", "cols", "rows", "startup_delay_sec", "ready_pattern",
+        "confirm_delay_sec", "submit_keys", "done_pattern", "settle_sec", "exit_keys", "extract", "parser_argv",
+    }:
+        raise ValueError("slash must be an object with supported fields")
+    argv = validate_probe_argv(raw.get("argv"), field_name="slash.argv")
+    command = raw.get("command")
+    if not isinstance(command, str) or SLASH_COMMAND_RE.fullmatch(command) is None:
+        raise ValueError("slash.command must be a single lowercase slash command without arguments or whitespace")
+    cwd = raw.get("cwd")
+    if cwd is not None:
+        cwd = _nonempty_text(cwd, "slash.cwd")
+        if "{" in cwd or "}" in cwd or ".." in Path(cwd).parts:
+            raise ValueError("slash.cwd must be a static directory without parent traversal")
+    spec = {
+        "argv": argv, "command": command, "cwd": cwd,
+        "cols": _integer(raw.get("cols", 120), "slash.cols", 40, 240),
+        "rows": _integer(raw.get("rows", 40), "slash.rows", 12, 120),
+    }
+    for key, default, minimum, maximum in (
+        ("timeout_sec", 15.0, 1, MAX_PROBE_TIMEOUT_SEC), ("startup_delay_sec", 2.0, 0, 15),
+        ("confirm_delay_sec", 0.8, 0, 10), ("settle_sec", 0.5, 0, 10),
+    ):
+        seconds = _number(raw.get(key, default), f"slash.{key}", minimum=minimum, maximum=maximum)
+        if seconds is None:
+            raise ValueError(f"slash.{key} must be a number")
+        spec[key] = float(seconds)
+    for key in ("ready_pattern", "done_pattern"):
+        value = raw.get(key)
+        spec[key] = None if value is None else _compile_regex(value, f"slash.{key}").pattern
+
+    submit_keys = raw.get("submit_keys", ["enter"])
+    if (not isinstance(submit_keys, list) or not 1 <= len(submit_keys) <= 4
+            or any(not isinstance(key, str) or key not in SAFE_SUBMIT_KEYS for key in submit_keys)):
+        raise ValueError("slash.submit_keys must contain 1 to 4 supported submit keys")
+    exit_keys = raw.get("exit_keys", ["esc", "ctrl_c", "ctrl_c"])
+    if (not isinstance(exit_keys, list) or len(exit_keys) > 6
+            or any(not isinstance(key, str) or (key not in SAFE_EXIT_KEYS and SLASH_EXIT_CMD_RE.fullmatch(key) is None)
+                   for key in exit_keys)):
+        raise ValueError("slash.exit_keys must contain at most 6 supported exit keys or commands")
+    spec.update(submit_keys=list(submit_keys), exit_keys=list(exit_keys))
+
+    extract, parser_argv = raw.get("extract"), raw.get("parser_argv")
+    if (extract is None) == (parser_argv is None):
+        raise ValueError("slash must specify exactly one of extract or parser_argv")
+    spec["extract"] = _slash_extract_spec(extract) if extract is not None else None
+    spec["parser_argv"] = (validate_probe_argv(parser_argv, field_name="slash.parser_argv")
+                           if parser_argv is not None else None)
+    return spec
+
+
 def _provider_spec(pid: str, raw: Any) -> dict[str, Any]:
     _check_custom_id(pid)
     if not isinstance(raw, dict):
         raise ValueError("quota provider must be an object")
-    _reject_secrets({key: value for key, value in raw.items() if key != "arcs"}, "quota provider configuration")
     if "env" in raw:
         raise ValueError("quota providers cannot supply an environment")
     if raw.get("id", pid) != pid:
         raise ValueError("quota provider ID must match its registry key")
     mode = raw.get("mode")
-    if mode not in ("push", "command"):
-        raise ValueError("quota provider mode must be push or command")
-    command = raw.get("command")
+    if mode not in ("push", *PROBE_MODES):
+        raise ValueError("quota provider mode must be push, command or slash")
+    command, slash = raw.get("command"), raw.get("slash")
+    if command is not None and mode != "command":
+        raise ValueError(f"{mode} providers cannot specify a command")
+    if slash is not None and mode != "slash":
+        raise ValueError(f"{mode} providers cannot specify a slash probe")
     if mode == "command":
         command = _command_spec(command)
-    elif command is not None:
-        raise ValueError("push providers cannot specify a command")
+    elif mode == "slash":
+        slash = _slash_spec(slash)
+    _reject_secrets({key: value for key, value in raw.items() if key != "arcs"}, "quota provider configuration")
     default_ttl = DEFAULT_PUSH_TTL_SEC if mode == "push" else DEFAULT_COMMAND_TTL_SEC
     tracks = raw.get("tracks", {})
     if not isinstance(tracks, dict):
@@ -393,6 +522,7 @@ def _provider_spec(pid: str, raw: Any) -> dict[str, Any]:
         "description": _optional_text(raw.get("description"), "description", 300),
         "how_to_fetch": _optional_text(raw.get("how_to_fetch"), "how_to_fetch", 400),
         "command": command,
+        "slash": slash,
         "ttl_sec": _integer(raw.get("ttl_sec", default_ttl), "ttl_sec", 0, 2592000),
         "tracks": normalized_tracks,
         "arcs": _arcs_spec(raw.get("arcs"), normalized_tracks),
@@ -702,44 +832,284 @@ def is_snapshot_stale(
     return updated is not None and (moment - updated).total_seconds() > ttl
 
 
+def _probe_argv(argv: list[str], root: Path, agent: str) -> list[str]:
+    substitutions = {"{agent}": agent, "{root}": str(root.absolute())}
+    return [_PLACEHOLDER_RE.sub(lambda match: substitutions[match[0]], arg) for arg in argv]
+
+
+def _probe_json_result(result: subprocess.CompletedProcess[bytes], name: str) -> Any:
+    if len(result.stdout) > MAX_PROBE_STDOUT_BYTES:
+        raise ValueError(f"{name} stdout exceeds {MAX_PROBE_STDOUT_BYTES} bytes")
+    if result.returncode:
+        stderr = _redact_text(result.stderr.decode("utf-8", errors="replace")).strip()[:400]
+        suffix = f" ({stderr})" if stderr else ""
+        raise ValueError(f"{name} exited with status {result.returncode}{suffix}")
+    try:
+        return json.loads(result.stdout)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        raise ValueError(f"{name} returned invalid JSON") from None
+
+
 def _probe_command(
     root: Path, agent: str, spec: dict[str, Any], now: datetime, *,
     previous_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     command = spec["command"]
-    substitutions = {"{agent}": agent, "{root}": str(root.absolute())}
-    argv = [_PLACEHOLDER_RE.sub(lambda match: substitutions[match[0]], arg) for arg in command["argv"]]
+    argv = _probe_argv(command["argv"], root, agent)
     result = subprocess.run(
         argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         cwd=root / (command["cwd"] or "."), timeout=command["timeout_sec"], check=False,
     )
-    if len(result.stdout) > MAX_PROBE_STDOUT_BYTES:
-        raise ValueError(f"quota probe stdout exceeds {MAX_PROBE_STDOUT_BYTES} bytes")
-    if result.returncode:
-        stderr = _redact_text(result.stderr.decode("utf-8", errors="replace")).strip()[:400]
-        raise ValueError(f"quota probe exited with status {result.returncode}" + (f" ({stderr})" if stderr else ""))
-    try:
-        raw = json.loads(result.stdout)
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-        raise ValueError("quota probe returned invalid JSON") from None
+    raw = _probe_json_result(result, "quota probe")
     return normalize_snapshot(spec, raw, now=now, source="command", previous_snapshot=previous_snapshot)
+
+
+def _strip_ansi(raw: bytes) -> str:
+    text = raw.decode("utf-8", errors="replace")
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
+    text = re.sub(r"\x1b[PX^_].*?\x1b\\", "", text, flags=re.DOTALL)
+    text = re.sub(r"\x1b\[[0-9]*C", " ", text)
+    text = re.sub(r"\x1b\[[0-9;]*[HfEB]", "\n", text)
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]", "", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+    lines = (re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n"))
+    normalized = "\n".join(line for line in lines if line)
+    return normalized.encode("utf-8")[-MAX_SLASH_TEXT_BYTES:].decode("utf-8", errors="ignore")
+
+
+def _run_slash_pty(root: Path, agent: str, slash_spec: dict[str, Any]) -> tuple[str, float]:
+    try:
+        import errno
+        import fcntl
+        import pty
+        import select
+        import signal
+        import struct
+        import termios
+    except ImportError:
+        raise ValueError("slash quota probes require POSIX PTY support") from None
+
+    argv = _probe_argv(slash_spec["argv"], root, agent)
+    ready = slash_spec["ready_pattern"]
+    done = slash_spec["done_pattern"]
+    ready_pattern = _compile_regex(ready, "slash.ready_pattern") if ready is not None else None
+    done_pattern = _compile_regex(done, "slash.done_pattern") if done is not None else None
+    raw_buf = bytearray()
+    dsr_tail = b""
+    after_submit_offset = 0
+    eof = False
+    proc = None
+    master_fd, slave_fd = pty.openpty()
+
+    def drain_until(deadline: float, pattern: re.Pattern[str] | None = None) -> bool:
+        nonlocal dsr_tail, after_submit_offset, eof
+        while time.monotonic() < deadline:
+            if pattern is not None and pattern.search(_strip_ansi(bytes(raw_buf[after_submit_offset:]))):
+                return time.monotonic() < deadline
+            if eof or not select.select([master_fd], [], [], max(0.0, deadline - time.monotonic()))[0]:
+                break
+            try:
+                chunk = os.read(master_fd, 4096)
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                chunk = b""
+            if not chunk:
+                eof = True
+                continue
+            raw_buf.extend(chunk)
+            excess = len(raw_buf) - MAX_SLASH_RAW_BYTES
+            if excess > 0:
+                del raw_buf[:excess]
+                after_submit_offset = max(0, after_submit_offset - excess)
+            dsr_data = dsr_tail + chunk
+            for _ in range(dsr_data.count(b"\x1b[6n")):
+                try:
+                    os.write(master_fd, b"\x1b[1;1R")
+                except OSError:
+                    pass
+            dsr_tail = dsr_data[-3:]
+        return False
+
+    def drain_for(seconds: float, pattern: re.Pattern[str] | None = None) -> bool:
+        return drain_until(min(end_time, time.monotonic() + seconds), pattern)
+
+    def send(data: bytes) -> None:
+        while data:
+            remaining = end_time - time.monotonic()
+            if remaining <= 0 or not select.select([], [master_fd], [], remaining)[1]:
+                if done_pattern is not None:
+                    raise TimeoutError("slash quota probe timed out waiting for done_pattern")
+                raise TimeoutError("slash quota probe timed out while submitting the command")
+            if eof:
+                raise OSError("slash quota probe closed before submitting the command")
+            try:
+                data = data[os.write(master_fd, data):]
+            except BlockingIOError:
+                continue
+
+    def signal_group(sig: int) -> bool:
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return False
+        return True
+
+    try:
+        size = struct.pack("HHHH", slash_spec["rows"], slash_spec["cols"], 0, 0)
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, size)
+        os.set_blocking(master_fd, False)
+        proc = subprocess.Popen(
+            argv, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+            cwd=root / (slash_spec["cwd"] or "."), shell=False, start_new_session=True, close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = None
+        end_time = time.monotonic() + slash_spec["timeout_sec"]
+
+        if drain_for(slash_spec["startup_delay_sec"], ready_pattern):
+            drain_for(0.25)
+        send(slash_spec["command"].encode("ascii"))
+        drain_for(slash_spec["confirm_delay_sec"])
+        for index, key in enumerate(slash_spec["submit_keys"]):
+            if index:
+                drain_for(0.15)
+            send(SAFE_SUBMIT_KEYS[key])
+        after_submit_offset = len(raw_buf)
+
+        matched = drain_until(end_time, done_pattern)
+        if done_pattern is not None:
+            if not matched:
+                raise TimeoutError("slash quota probe timed out waiting for done_pattern")
+            drain_for(slash_spec["settle_sec"])
+    finally:
+        try:
+            if proc is not None:
+                if proc.poll() is None:
+                    for key in slash_spec["exit_keys"]:
+                        try:
+                            os.write(master_fd, SAFE_EXIT_KEYS[key] if key in SAFE_EXIT_KEYS else key.encode("ascii") + b"\r")
+                        except OSError:
+                            break
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                # Descendants may still hold the PTY even after the CLI exits.
+                if proc.poll() is None or signal_group(0):
+                    signal_group(signal.SIGTERM)
+                    term_deadline = time.monotonic() + 1.0
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    while time.monotonic() < term_deadline and signal_group(0):
+                        time.sleep(min(0.025, max(0.0, term_deadline - time.monotonic())))
+                if proc.poll() is None or signal_group(0):
+                    signal_group(signal.SIGKILL)
+                    proc.wait(timeout=1.0)
+        finally:
+            for fd in (slave_fd, master_fd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    tail_text = _strip_ansi(bytes(raw_buf[after_submit_offset:]))
+    return tail_text or _strip_ansi(bytes(raw_buf)), max(0.0, end_time - time.monotonic())
+
+
+def _last_capture(pattern: str, text: str) -> str | None:
+    value = None
+    for match in re.finditer(pattern, text, re.MULTILINE):
+        value = match.group(1) if match.lastindex else match.group(0)
+    return value.strip() if value is not None else None
+
+
+def _last_float(pattern: str, text: str, field: str) -> float | None:
+    value = _last_capture(pattern, text)
+    if value is None:
+        return None
+    try:
+        number = float(value.replace(",", ""))
+        if math.isfinite(number):
+            return number
+    except ValueError:
+        pass
+    raise ValueError(f"{field} must match a finite number")
+
+
+def _extract_slash_snapshot(text: str, extract_spec: dict[str, Any]) -> dict[str, Any]:
+    available = extract_spec.get("available_regex")
+    snapshot = {"available": bool(re.search(available, text, re.MULTILINE)) if available else True}
+    for field in ("plan_type", "status_note"):
+        pattern = extract_spec.get(f"{field}_regex")
+        snapshot[field] = _last_capture(pattern, text) if pattern else None
+    for track in _TRACK_ENTRIES:
+        items = []
+        for rule in extract_spec.get(track, []):
+            item = {}
+            values = {}
+            for key, value in rule.items():
+                if key.endswith("_regex"):
+                    field = key[:-len("_regex")]
+                    captured = (_last_capture(value, text) if field in ("note", "reset_at")
+                                else _last_float(value, text, f"slash.extract.{track}.{rule['id']}.{key}"))
+                    if captured is not None:
+                        values[field] = captured
+                elif key != "optional":
+                    item[key] = value
+            if values:
+                items.append(dict(item, **values))
+            elif not rule.get("optional", True):
+                raise ValueError(f"slash probe missing required {track} item: {rule['id']}")
+        snapshot[track] = items
+    if extract_spec.get("require_match", True) and not (snapshot["cycles"] or snapshot["budget"]):
+        raise ValueError("slash quota probe output did not match any extraction rule")
+    return snapshot
+
+
+def _probe_slash(
+    root: Path, agent: str, spec: dict[str, Any], now: datetime, *,
+    previous_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    slash = spec["slash"]
+    text, remaining = _run_slash_pty(root, agent, slash)
+    if slash["extract"] is not None:
+        raw = _extract_slash_snapshot(text, slash["extract"])
+    else:
+        argv = _probe_argv(slash["parser_argv"], root, agent)
+        try:
+            result = subprocess.run(
+                argv, shell=False, input=text.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=root / (slash["cwd"] or "."), timeout=min(10.0, max(2.0, remaining)), check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise TimeoutError("slash quota parser timed out") from None
+        raw = _probe_json_result(result, "slash quota parser")
+    return normalize_snapshot(spec, raw, now=now, source="slash", previous_snapshot=previous_snapshot)
 
 
 def probe_agent(root: Path, agent: str, *, now: datetime | None = None) -> dict[str, Any]:
     moment = availability._now_local(now)
     with registry.transaction(root) as agents:
         spec = _agent_provider(root, agents, agent)
-        if spec["mode"] != "command":
-            raise ValueError("refresh requires a command quota provider")
+        if spec["mode"] not in PROBE_MODES:
+            raise ValueError("refresh requires a command or slash quota provider")
         previous = read_snapshot(root, agent)
 
     previous_for_provider = previous if previous and previous.get("provider_id") == spec["id"] else None
     try:
-        snapshot = _probe_command(root, agent, spec, moment, previous_snapshot=previous_for_provider)
+        probe = _probe_slash if spec["mode"] == "slash" else _probe_command
+        snapshot = probe(root, agent, spec, moment, previous_snapshot=previous_for_provider)
         last_error = None
-    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, RecursionError, TimeoutError, subprocess.TimeoutExpired) as exc:
         snapshot = (dict(previous_for_provider) if previous_for_provider else
-                    dict(source="command", available=False, updated_at=None, cycles=None, budget=None))
+                    dict(source=spec["mode"], available=False, updated_at=None, cycles=None, budget=None))
         last_error = _redact_text(str(exc))[:500]
     snapshot.update(provider_id=spec["id"], last_error=last_error, last_probe_at=moment.isoformat())
     snapshot = _redact_snapshot_strings(snapshot)
@@ -898,7 +1268,7 @@ def resolve_agent_quota(
     snapshot = read_snapshot(root, agent) or {}
     if snapshot.get("provider_id") != provider_id:
         snapshot = {}
-    if spec["mode"] == "command":
+    if spec["mode"] in PROBE_MODES:
         last_probe = availability._parse_iso_dt(snapshot.get("last_probe_at"), moment.tzinfo)
         in_backoff = last_probe is not None and (moment - last_probe).total_seconds() < ERROR_BACKOFF_SEC
         needs_probe = not snapshot.get("updated_at") or is_snapshot_stale(snapshot, spec, now=moment)

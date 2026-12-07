@@ -190,10 +190,13 @@ collab guide
 额度提供方独立存放在 `quota_providers.json`，每 Agent 快照在 `.collab_quotas/<agent>.json`；`agents.json` 只保留字符串 `quota_provider` ID 引用，并兼容内置 `"none"` / `"agy"` / `"codex"`。
 
 - **双轨模型**：`cycles`（周期用量窗口）+ `budget`（花费/余额/积分/Token）。任一轨设为 `none` 即隐藏该轨；每轨可收集 `3..12` 项指标，均写入快照并在浮层「详细用量」展示。
-- **模式**：`builtin`（agy/codex 实时接口）、`push`（外部上报快照）、`command`（本机探针，`shell=False`，占位符仅 `{agent}` / `{root}`）。配置与快照禁止明文凭据/Cookie。
-- **CLI-only、不消耗模型 token**：仅通过 `collab agent quota <id> <provider>` 与 `collab quota provider|report|refresh|show`（含 `provider arcs`）管理；MCP 固定 **12** 个工具，**不**提供 Agent 自报/查询额度工具。「零 token / 不消耗模型 token」指**不开启模型生成、不扣除套餐内对话 token**；读取额度本身仍需本机已登录，并向对应厂商账单/用量只读接口发起一次查询（例如 Cursor CLI `/usage` 读取 `getCurrentPeriodUsage` / `getHardLimit` / `getPlanInfo`、Codex 调用 `account/rateLimits/read`）。
+- **模式**：`builtin`（agy/codex 实时接口）、`push`（外部上报快照）、`command`（本机 argv 探针，`shell=False`，占位符仅 `{agent}` / `{root}`）、`slash`（本地 POSIX PTY 斜杠探针，面向无 `--json` 的交互式用量 TUI）。配置与快照禁止明文凭据/Cookie。
+- **`mode: "slash"` 用途与安全边界**：部分交互式 Agent CLI 仅提供本机账单/用量斜杠命令（如 Cursor CLI `/usage`，或同类交互式状态命令），没有 `--json` 出口。`slash.command` **只**允许单个小写本地斜杠命令（`^/[a-z][a-z0-9_:-]{0,31}$`：零空白、零换行、零参数、零自由文本 prompt）；`submit_keys` / `exit_keys` **只**允许符号控制键（另加 `/exit`、`/quit`、`/close`）。探针**永不**发送自由文本 prompt，也**永不**触发模型生成。
+- **CLI-only、不消耗模型 token**：仅通过 `collab agent quota <id> <provider>` 与 `collab quota provider|report|refresh|show`（含 `provider arcs`）管理；MCP 固定 **12** 个工具，**不**提供额度工具。「零 token / 不消耗模型 token」指**不开启模型生成、不扣除套餐内对话 token**；读取额度本身仍需本机已登录 CLI、向厂商账单/用量只读接口发起查询，并在**非离线终端沙箱**的宿主机上运行（例如 Cursor CLI `/usage` 读取 `getCurrentPeriodUsage` / `getHardLimit` / `getPlanInfo`、Codex 调用 `account/rateLimits/read`）。
+- **`slash` 工作方式**：以 `shell=False` 启动配置的 `argv`（占位符仅 `{agent}` / `{root}`）到本地 POSIX PTY；应答终端光标查询（`\x1b[6n` → `\x1b[1;1R`）；发送单个斜杠命令 + `submit_keys`；剥离 ANSI 转义；退出或超时（`MAX_PROBE_TIMEOUT_SEC = 30`）时清理子进程组。读数通过声明式正则 `extract` **或** 校验过的 stdin→JSON `parser_argv` 提取（二者互斥）。自动继承全部 `quota_provider` 能力：`cycles` + `budget` 双轨、`high_water` 预充值水位、`arcs`（`0/1/2` 半环槽位，未绑定项仍进详情）、TTL 缓存、60s 错误退避、浮层 `GET /api/quota` 非阻塞后台刷新。
+- **注册标志**：`collab quota provider register` 支持 `--mode slash`、`--slash`（slash 探针 JSON 对象）、`--slash-command`（单个本地斜杠命令，如 `/usage`）、`--argv`、`--timeout`、`--file`（完整 provider JSON）。
 - **头像 0 / 1 / 2 弧绑定（`arcs`）**：注册时可用 `--arcs <auto|none|json>`；之后用 `collab quota provider arcs <id> [--top <track:id[:display]|none>] [--bottom <track:id[:display]|none>] [--none|--auto] [--json]` 调整。`display` 为 `remaining`（按剩余比例）或 `used`（按已用比例）。**0 槽**（`--none` / 无绑定）隐藏头像环，仍保留调用次数徽标；**1 槽**只画**上半环**；**2 槽**分别映射上/下半环到独立的 `cycles`/`budget` 指标。未绑定到弧位的其余收集项仍持久化，并在详情弹窗标注 `上弧` / `下弧`。
-- **探针超时与异步刷新**：`command.timeout_sec` 允许 `1..30` 秒；浮层 `GET /api/quota` 对过期的 `command` 探针在后台 **single-flight** 线程刷新（响应带 `probing: true`），不阻塞 HUD 轮询。
+- **探针超时与异步刷新**：`command` / `slash` 的 `timeout_sec` 允许 `1..30` 秒（`MAX_PROBE_TIMEOUT_SEC = 30`）；浮层 `GET /api/quota` 对过期的 `command` / `slash` 探针在后台 **single-flight** 线程刷新（响应带 `probing: true`），不阻塞 HUD 轮询。
 
 ```zsh
 # 示例 1：Cursor 计费周期（cycles used_pct）+ 按需花费（budget spend USD，blocking=false）
@@ -218,6 +221,49 @@ collab guide
 ./bin/collab quota report api-bot --json-data '{"budget":[{"id":"funds","remaining":64}]}'  # 抬高高水位
 ./bin/collab quota report api-bot --json-data '{"budget":[{"id":"funds","remaining":10}]}' --reset-baseline
 ./bin/collab quota show api-bot --json
+
+# 示例 3：Cursor CLI /usage（mode=slash；无 --json 时的本地 PTY 斜杠探针，不消耗模型 token）
+# 主弧绑定 included + api；auto / on_demand 仍写入快照并在详情展示
+cat > /tmp/cursor-usage-provider.json <<'EOF'
+{
+  "mode": "slash",
+  "label": "Cursor CLI /usage",
+  "how_to_fetch": "Local PTY slash probe of Cursor CLI /usage (read-only billing TUI; no model generation)",
+  "slash": {
+    "argv": ["agent", "--workspace", "{root}"],
+    "command": "/usage",
+    "timeout_sec": 15,
+    "submit_keys": ["enter"],
+    "exit_keys": ["esc", "ctrl_c", "ctrl_c"],
+    "extract": {
+      "require_match": true,
+      "cycles": [
+        {"id": "included", "label": "Included", "mode": "used", "used_pct_regex": "Included\\s+(\\d+(?:\\.\\d+)?)%"},
+        {"id": "auto", "label": "Auto", "mode": "used", "used_pct_regex": "Auto\\s+(\\d+(?:\\.\\d+)?)%", "optional": true},
+        {"id": "api", "label": "API", "mode": "used", "used_pct_regex": "API\\s+(\\d+(?:\\.\\d+)?)%"}
+      ],
+      "budget": [
+        {"id": "on_demand", "label": "On-demand", "kind": "spend", "unit": "USD", "blocking": false, "used_regex": "On-demand\\s+\\$?(\\d+(?:\\.\\d+)?)", "optional": true}
+      ]
+    }
+  },
+  "tracks": {
+    "cycles": [
+      {"id": "included", "label": "Included", "mode": "used"},
+      {"id": "auto", "label": "Auto", "mode": "used"},
+      {"id": "api", "label": "API", "mode": "used"}
+    ],
+    "budget": [
+      {"id": "on_demand", "label": "On-demand", "kind": "spend", "unit": "USD", "blocking": false}
+    ]
+  },
+  "arcs": ["cycles:included:used", "cycles:api:used"]
+}
+EOF
+./bin/collab quota provider register cursor-usage --file /tmp/cursor-usage-provider.json
+# 等价短写：--mode slash --slash-command /usage --argv '["agent","--workspace","{root}"]' --timeout 15 --slash '{...}' --cycles '...' --budget '...' --arcs '...'
+./bin/collab agent quota cursor-cli cursor-usage
+./bin/collab quota refresh cursor-cli --json
 ```
 
 ### 无沙箱启动警告
@@ -327,7 +373,7 @@ COLLAB_API_MODEL="fast-chat-v1" \
 
 ## 安全边界与已知局限
 
-1. **禁止 shell 执行与越权绕过**：所有内置和自定义 runner 都通过参数列表直调进程（`shell=False`），禁止注册 shell/包装器、解释器内联执行参数以及 `--force` / `--yolo` / `--dangerously-skip-permissions` 等越权跳过标志。额度 `command` 探针同样 `shell=False`，占位符仅 `{agent}` / `{root}`，且拒绝明文凭据。
+1. **禁止 shell 执行与越权绕过**：所有内置和自定义 runner 都通过参数列表直调进程（`shell=False`），禁止注册 shell/包装器、解释器内联执行参数以及 `--force` / `--yolo` / `--dangerously-skip-permissions` 等越权跳过标志。额度 `command` / `slash` 探针同样 `shell=False`，占位符仅 `{agent}` / `{root}`，且拒绝明文凭据。
 2. **自定义 runner 的 `readonly` 自声明边界**依赖注册者如实声明。`watch --dispatch` 默认拦截未标记只读或产出路径超出协作根目录的任务，`--allow-writes` 会同时跳过这两项检查。`watch --dispatch` 与 `runner register` 均假定协作者处于本机受控工作环境中。
 3. **浮层与回环服务**绑定 `127.0.0.1`。`GET` 校验 `Host` 和提供的 `Origin`，中止任务、项目管理和交付跟进确认（`POST /api/followup`）等写接口严格校验同源。仓库中的浮层资源不包含个人图片，页面在 PNG 加载失败时显示彩色文字角标。**不要**在受限终端沙箱内启动 `collab overlay start` 或联网的 `collab run`（见「无沙箱启动警告」）。
 4. **`visibility` 是协议层隔离，不是 OS 级加密**：`collab` 基于本地文件系统；具备本机 shell/读盘权限的 Agent 物理上仍可读取 `inbox/`。`visibility` 提供 MCP/上下文/摘要隔离（防误操、降低无关上下文、多 Agent 盲审防透题），而非操作系统级加密隔离。

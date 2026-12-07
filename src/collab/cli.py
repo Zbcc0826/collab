@@ -593,20 +593,31 @@ def _quota_provider_input(args: argparse.Namespace) -> dict:
             if not isinstance(arcs, (list, dict)):
                 raise ValueError("--arcs 必须是 auto、none、JSON 数组或 JSON 对象")
             raw["arcs"] = arcs
-    if args.argv is not None or args.timeout is not None:
-        command = raw.get("command")
-        if isinstance(command, list):
-            command = {"argv": command}
-        elif command is None:
-            command = {}
-        if not isinstance(command, dict):
-            raise ValueError("command 必须是对象或数组")
+    if args.slash is not None:
+        slash = json.loads(args.slash)
+        if not isinstance(slash, dict):
+            raise ValueError("--slash 必须是 JSON 对象")
+        raw["slash"] = slash
+    is_slash = (raw.get("mode") == "slash" or args.slash is not None or args.slash_command is not None
+                or (raw.get("slash") is not None and args.mode != "command"))
+    if args.argv is not None or args.timeout is not None or args.slash_command is not None:
+        key = "slash" if is_slash else "command"
+        probe = raw.get(key)
+        if key == "command" and isinstance(probe, list):
+            probe = {"argv": probe}
+        elif probe is None:
+            probe = {}
+        if not isinstance(probe, dict):
+            raise ValueError("slash 必须是对象" if is_slash else "command 必须是对象或数组")
+        if args.slash_command is not None:
+            probe["command"] = args.slash_command
         if args.argv is not None:
-            command["argv"] = json.loads(args.argv)
+            probe["argv"] = json.loads(args.argv)
         if args.timeout is not None:
-            command["timeout_sec"] = args.timeout
-        raw["command"] = command
-    raw.setdefault("mode", "command" if raw.get("command") is not None else "push")
+            probe["timeout_sec"] = args.timeout
+        raw[key] = probe
+    default_mode = "slash" if raw.get("slash") is not None else "command" if raw.get("command") is not None else "push"
+    raw.setdefault("mode", default_mode)
     return raw
 
 
@@ -680,7 +691,7 @@ def cmd_quota(args: argparse.Namespace) -> int:
                 print(json.dumps(spec, ensure_ascii=False, indent=2))
             else:
                 print(f"{spec['id']}\t{spec['mode']}\t{spec['label']}")
-                for key in ("description", "how_to_fetch", "ttl_sec", "command", "tracks", "arcs", "updated_at"):
+                for key in ("description", "how_to_fetch", "ttl_sec", "command", "slash", "tracks", "arcs", "updated_at"):
                     if spec.get(key) is not None:
                         value = spec[key]
                         print(key, value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
@@ -724,9 +735,9 @@ def cmd_quota(args: argparse.Namespace) -> int:
     for agent in ([args.agent] if args.agent is not None else agents):
         provider = agents[agent]["quota_provider"]
         if refresh:
-            if quota.ensure_known_provider(root, provider)["mode"] != "command":
+            if quota.ensure_known_provider(root, provider)["mode"] not in quota.PROBE_MODES:
                 if args.agent is not None:
-                    raise ValueError("refresh requires a command quota provider")
+                    raise ValueError("refresh requires a command or slash quota provider")
                 continue
         tracks = quota.resolve_agent_quota(root, agent, provider, force_refresh=refresh or args.refresh)
         rows.append(dict(tracks, agent=agent))
@@ -834,7 +845,7 @@ def _add_quota_parser(parser: argparse.ArgumentParser) -> None:
     register = providers.add_parser("register")
     register.add_argument("id")
     register.add_argument("--file", type=Path)
-    register.add_argument("--mode", choices=("push", "command"))
+    register.add_argument("--mode", choices=("push", *quota.PROBE_MODES))
     register.add_argument("--label")
     register.add_argument("--description")
     register.add_argument("--how-to-fetch")
@@ -844,6 +855,8 @@ def _add_quota_parser(parser: argparse.ArgumentParser) -> None:
     register.add_argument("--arcs", help="auto、none、JSON 数组或 JSON 对象")
     register.add_argument("--argv")
     register.add_argument("--timeout", type=float)
+    register.add_argument("--slash", help="slash 探针 JSON 配置对象")
+    register.add_argument("--slash-command", help="单个本地斜杠命令，如 /usage")
     register.add_argument("--overwrite", action="store_true")
     arcs = providers.add_parser("arcs", help="设置头像额度环位")
     arcs.add_argument("id")

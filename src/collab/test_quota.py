@@ -20,6 +20,78 @@ from collab import availability, cli, mcp_server, quota, registry
 from collab.overlay import data as overlay_data
 
 
+SLASH_FIXTURE = r"""
+import os
+import signal
+import subprocess
+import sys
+import time
+import tty
+from pathlib import Path
+
+if sys.argv[1:] == ["child"]:
+    while True:
+        signal.pause()
+
+
+def read_exact(size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = os.read(0, size - len(data))
+        if not chunk:
+            raise EOFError("terminal closed")
+        data.extend(chunk)
+    return bytes(data)
+
+
+assert Path(sys.argv[2]) == Path.cwd()
+assert os.get_terminal_size(0) == (132, 48)
+tty.setraw(0)
+with Path("probe-count").open("a", encoding="utf-8") as counter:
+    counter.write(sys.argv[1] + "\n")
+Path("probe-pid").write_text(str(os.getpid()), encoding="utf-8")
+os.write(1, b"\x1b[")
+time.sleep(0.02)
+os.write(1, b"6n\x1b[6n")
+assert read_exact(12) == b"\x1b[1;1R" * 2
+os.write(1, b"Plan: Banner\r\nEsc to close\r\nReady\r\n")
+assert read_exact(7) == b"/usage\r"
+
+if Path("balance").exists():
+    balance = Path("balance").read_bytes()
+    os.write(1, b"\x1b[32mBalance:\x1b[2C" + balance + b"\x1b[0m\r\n")
+    sys.exit(0)
+
+scenario_path = Path("scenario")
+scenario = scenario_path.read_text(encoding="utf-8") if scenario_path.exists() else "usage"
+if scenario == "usage":
+    os.write(1, b"\x1b]0;Title\x07\x1b[2J\x1b[H\x1b[32mPlan: Pro\x1b[0m\r\n")
+    os.write(1, b"Available\rNote: Current\x1b[2;1HShort\x1b[8C85%\x1b[1BWeek\t\t60%\r\n")
+    os.write(1, b"Monthly\x1b[3C32%\r\nBudget: disabled\r\nCredits: 1,234.50\r\n")
+    os.write(1, b"Reset: 2026-06-01T14:00:00+00:00\x1b[1E\x1b[1;1fShort\x1b[4C73%\r\n")
+else:
+    child = subprocess.Popen([sys.executable, __file__, "child"])
+    Path("child-pid").write_text(str(child.pid), encoding="utf-8")
+
+    def exit_group(signum, frame):
+        child.wait(timeout=1)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, exit_group)
+    os.write(1, b"authorization: Bearer fixture-value\r\n")
+    if scenario == "timeout":
+        while True:
+            signal.pause()
+
+os.write(1, b"Esc to close\r\n")
+assert read_exact(7) == b"/close\r"
+if scenario == "unmatched":
+    child.terminate()
+    child.wait(timeout=1)
+Path("probe-closed").touch()
+"""
+
+
 class QuotaTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -67,6 +139,40 @@ class QuotaTests(unittest.TestCase):
         })
         registry.set_quota_provider(self.root, "cursor-cli", "local-meter")
         return spec
+
+    def slash_provider(self):
+        (self.root / "slash_probe.py").write_text(SLASH_FIXTURE, encoding="utf-8")
+        return {
+            "mode": "slash", "tracks": {"cycles": [], "budget": []},
+            "arcs": ["cycles:short:remaining", "cycles:week:used"],
+            "slash": {
+                "argv": [sys.executable, "slash_probe.py", "{agent}", "{root}"],
+                "command": "/usage", "cols": 132, "rows": 48, "timeout_sec": 3,
+                "ready_pattern": "^Ready$", "confirm_delay_sec": 0.02,
+                "done_pattern": "^Esc to close$", "settle_sec": 0.02, "exit_keys": ["/close"],
+                "extract": {
+                    "available_regex": "^Available$", "plan_type_regex": "^Plan: (.+)$",
+                    "status_note_regex": "^Note: (.+)$",
+                    "cycles": [
+                        {"id": "short", "label": "Short window", "period_label": "Five hours", "blocking": True,
+                         "remaining_pct_regex": r"^Short (\d+)%$", "reset_at_regex": "^Reset: (.+)$"},
+                        {"id": "week", "mode": "used", "remaining_pct_regex": r"^Week (\d+)%$"},
+                        {"id": "month", "remaining_pct_regex": r"^Monthly (\d+)%$"},
+                        {"id": "absent", "remaining_pct_regex": r"^Absent (\d+)%$"},
+                    ],
+                    "budget": [
+                        {"id": "spend", "kind": "spend", "unit": "USD", "note_regex": "^Budget: (.+)$"},
+                        {"id": "credits", "kind": "credits", "unit": "credits",
+                         "remaining_regex": r"^Credits: ([\d,.]+)$"},
+                    ],
+                },
+            },
+        }
+
+    def register_slash(self, spec):
+        registered = quota.register_provider(self.root, "local-meter", spec)
+        registry.set_quota_provider(self.root, "cursor-cli", "local-meter")
+        return registered
 
     def resolve(self, *, now=None, allow_command=False, force_refresh=False, background_command=False):
         return quota.resolve_agent_quota(
@@ -155,6 +261,97 @@ class QuotaTests(unittest.TestCase):
                 "mode": "command", "command": {"argv": ["probe"], "env": {"ANY": "fixture-value"}},
             })
         self.assertFalse((self.root / quota.PROVIDERS_FILENAME).exists())
+
+    def test_slash_provider_rejects_unsafe_configuration(self):
+        extract = {"cycles": [{"id": "short", "used_pct_regex": r"Used: (\d+)"}]}
+        base = {"argv": ["meter"], "command": "/usage", "extract": extract}
+
+        def register(**changes):
+            return quota.register_provider(self.root, "local-meter", {"mode": "slash", "slash": dict(base, **changes)})
+
+        for command in ("usage", "/usage hello", "/usage\nexplain", "/usage\n", "", "//usage", "/Usage",
+                        "/../etc", "/" + "a" * 33, ["/usage"]):
+            with self.subTest(command=command), self.assertRaisesRegex(ValueError, "slash.command"):
+                register(command=command)
+        for field, values in {
+            "submit_keys": ([], ["enter"] * 5, ["enter", "/other"], ["answer yes"], [None], "enter"),
+            "exit_keys": (["q"] * 7, ["/usage"], ["/exit\n"], ["/quit now"], ["finish"], [{}], "esc"),
+            "cwd": ("..", "nested/../probe", "{agent}", ""),
+            "timeout_sec": (None, 0.9, 31, True), "startup_delay_sec": (None, -1, 16),
+            "confirm_delay_sec": (-1, 11), "settle_sec": (-1, 11),
+            "rows": (11, 121, False), "cols": (39, 241, 120.0),
+            "ready_pattern": ("", "[", "x\ny", "x" * (quota.MAX_SLASH_REGEX_LEN + 1)),
+            "done_pattern": ([], "(", "\t"),
+        }.items():
+            for value in values:
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "slash." + field):
+                    register(**{field: value})
+        for fields in ({"extract": None}, {"parser_argv": ["meter"]}):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "exactly one"):
+                register(**fields)
+        invalid_argv = (["sh", "probe.sh"], ["python3", "-c", "print(1)"], ["meter", "--force=true"],
+                        ["meter", "token=fixture-value"], ["meter", "{prompt}"], ["meter", "{input_path}"])
+        for argv in invalid_argv:
+            with self.subTest(argv=argv):
+                with self.assertRaisesRegex(ValueError, "slash.argv"):
+                    register(argv=argv)
+                with self.assertRaisesRegex(ValueError, "slash.parser_argv"):
+                    register(extract=None, parser_argv=argv)
+        command = {"argv": ["meter"]}
+        for raw in (
+            {"mode": "slash", "slash": base, "command": command}, {"mode": "slash"},
+            {"mode": "push", "slash": base}, {"mode": "push", "command": command},
+            {"mode": "command", "slash": base, "command": command}, {"mode": "command"},
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                quota.register_provider(self.root, "local-meter", raw)
+        self.run_cli("quota", "provider", "register", "local-meter", "--slash", "[]", code=2)
+        self.assertFalse((self.root / quota.PROVIDERS_FILENAME).exists())
+
+    def test_slash_extract_spec_validates_rules_and_keeps_patterns_serializable(self):
+        rule = {"id": "sample", "note_regex": "^Meter: (.+)$"}
+        bad_extracts = ([], {}, {"require_match": False}, {"plan_type_regex": "Plan"},
+                        {"plan_type_regex": ")"}, {"require_match": 1}, {"cycles": {}}, {"budget": None},
+                        {"cycles": [rule, rule]}, {"budget": [rule] * (quota.MAX_TRACK_ITEMS + 1)},
+                        {"cycles": [{"id": "sample"}]}, {"cycles": [dict(rule, remaining_regex="x")]},
+                        {"cycles": [dict(rule, mode="invalid")]}, {"cycles": [dict(rule, period_label="a\nb")]},
+                        {"budget": [dict(rule, kind="invalid")]}, {"budget": [dict(rule, label="")]},
+                        {"budget": [dict(rule, baseline_mode="invalid")]}, {"budget": [dict(rule, unit=False)]},
+                        {"budget": [dict(rule, optional=0)]}, {"budget": [dict(rule, blocking="yes")]},
+                        {"budget": [dict(rule, note_regex="[")]}, {"extra": "Plan"})
+        for extract in bad_extracts:
+            with self.subTest(extract=extract), self.assertRaises(ValueError):
+                quota._slash_extract_spec(extract)
+        raw = {"mode": "slash", "slash": {"argv": ["meter"], "command": "/usage:meter_1-test",
+               "extract": {"cycles": [rule], "budget": [dict(rule, baseline_mode="fixed")]},
+               "submit_keys": list(quota.SAFE_SUBMIT_KEYS)[:4], "exit_keys": ["/exit", "/quit", "/close"]}}
+        spec = quota.register_provider(self.root, "local-meter", raw)
+        stored = json.loads((self.root / quota.PROVIDERS_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(stored["providers"]["local-meter"], spec)
+        self.assertEqual(quota.get_provider(self.root, "local-meter"), spec)
+        self.assertEqual(spec["ttl_sec"], quota.DEFAULT_COMMAND_TTL_SEC)
+        self.assertEqual(spec["slash"]["extract"]["budget"][0]["note_regex"], rule["note_regex"])
+        self.assertTrue(spec["slash"]["extract"]["cycles"][0]["optional"])
+
+    def test_slash_text_cleaning_and_extraction(self):
+        raw = (b"\x1b]a\x07\x1b]b\x1b\\\x1bPsecret\ntext\x1b\\\x1bXtext\x1b\\"
+               b"\x1b^text\x1b\\\x1b_text\x1b\\\x1bM\x1b[2JFirst\x1b[Ccolumn\x1b[3Cnext\r\n"
+               b"\x1b[1;1H \x00 Second\x1b[2BThird\x1b[2E\tFourth  word\x1b[3;1fFifth\x7f\rEnd\xff")
+        self.assertEqual(quota._strip_ansi(raw), "First column next\nSecond\nThird\nFourth word\nFifth\nEnd\ufffd")
+        char = "\u20ac"
+        text = quota._strip_ansi(b"prefix\r\n" + char.encode() * quota.MAX_SLASH_TEXT_BYTES)
+        self.assertEqual(text, char * (quota.MAX_SLASH_TEXT_BYTES // 3))
+        spec = quota._slash_extract_spec({"require_match": False, "available_regex": "^Ready$",
+                                          "plan_type_regex": "Basic", "status_note_regex": "^Note: (.+)$"})
+        self.assertEqual(quota._extract_slash_snapshot("Basic\nNote: Current", spec),
+                         {"available": False, "plan_type": "Basic", "status_note": "Current", "cycles": [], "budget": []})
+        required = quota._slash_extract_spec({"budget": [{"id": "funds", "optional": False,
+                                                         "remaining_regex": "^Funds: (.+)$"}]})
+        with self.assertRaisesRegex(ValueError, "missing required budget item: funds"):
+            quota._extract_slash_snapshot("No funds listed", required)
+        for invalid in ("NaN", "inf", "not a number"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "finite number"):
+                quota._extract_slash_snapshot("Funds: " + invalid, required)
 
     def test_dual_track_normalization_and_redaction(self):
         spec = self.register_push()
@@ -592,6 +789,164 @@ class QuotaTests(unittest.TestCase):
         self.assertFalse(fresh["stale"])
         self.assertFalse(fresh["probing"])
         self.assertEqual(fresh["plan_type"], "Fresh")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX PTY support")
+    def test_slash_pty_probe_and_cli_register_refresh(self):
+        raw = self.slash_provider()
+        self.register_slash(raw)
+
+        def check_readings(snapshot):
+            self.assertTrue(snapshot["available"])
+            self.assertIsNone(snapshot["last_error"])
+            self.assertEqual(snapshot["plan_type"], "Pro")
+            self.assertEqual(snapshot["status_note"], "Current")
+            self.assertEqual([(item["id"], item["remaining_pct"]) for item in snapshot["cycles"]],
+                             [("short", 73), ("week", 60), ("month", 32)])
+            first = snapshot["cycles"][0]
+            self.assertEqual(first["period_label"], "Five hours")
+            self.assertTrue(first["blocking"])
+            self.assertEqual(first["reset_at"], "2026-06-01T14:00:00+00:00")
+            spend, credits = snapshot["budget"]
+            self.assertEqual((spend["id"], spend["note"], spend["used_pct"]), ("spend", "disabled", None))
+            self.assertEqual((credits["id"], credits["remaining"]), ("credits", 1234.5))
+
+        def check_arcs(row):
+            arcs = row["arcs"]
+            self.assertEqual(set(arcs), {"mode", "top", "bottom"})
+            self.assertEqual(arcs["mode"], "explicit")
+            self.assertEqual((arcs["top"]["id"], arcs["top"]["pct"]), ("short", 73))
+            self.assertEqual((arcs["bottom"]["id"], arcs["bottom"]["pct"]), ("week", 40))
+
+        snapshot = quota.probe_agent(self.root, "cursor-cli", now=self.now)
+        check_readings(snapshot)
+        self.assertEqual(snapshot["source"], "slash")
+        check_arcs(self.resolve())
+        close_marker = self.root / "probe-closed"
+        self.assertTrue(close_marker.exists())
+        close_marker.unlink()
+
+        slash = dict(raw["slash"], command="/overridden", argv=["missing-meter"], timeout_sec=30)
+        self.run_cli("quota", "provider", "register", "cli-meter", "--slash", json.dumps(slash),
+                     "--slash-command", "/usage", "--argv", json.dumps(raw["slash"]["argv"]), "--timeout", "3",
+                     "--cycles", "[]", "--budget", "[]", "--arcs", json.dumps(raw["arcs"]))
+        shown, _ = self.run_cli("quota", "provider", "show", "cli-meter")
+        self.assertTrue(any(line.startswith("slash ") for line in shown.splitlines()))
+        shown, _ = self.run_cli("quota", "provider", "show", "cli-meter", "--json")
+        provider = json.loads(shown)
+        self.assertEqual(provider["mode"], "slash")
+        self.assertEqual(provider["slash"], quota.get_provider(self.root, "local-meter")["slash"])
+
+        self.run_cli("agent", "quota", "cursor-cli", "cli-meter")
+        refreshed, _ = self.run_cli("quota", "refresh", "cursor-cli", "--json")
+        row = json.loads(refreshed)
+        self.assertEqual(row["mode"], "slash")
+        check_readings(row)
+        check_arcs(row)
+        self.assertEqual(quota.read_snapshot(self.root, "cursor-cli")["source"], "slash")
+        self.assertTrue(close_marker.exists())
+
+        path = self.root / "provider.json"
+        path.write_text(json.dumps({"slash": raw["slash"]}), encoding="utf-8")
+        self.run_cli("quota", "provider", "register", "file-meter", "--mode", "slash", "--file", str(path),
+                     "--argv", json.dumps(raw["slash"]["argv"]), "--timeout", "4")
+        self.assertEqual(quota.get_provider(self.root, "file-meter")["slash"]["timeout_sec"], 4.0)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX PTY support")
+    def test_slash_parser_persists_high_water_balance_and_redacts_errors(self):
+        spec = self.slash_provider()
+        parser = self.root / "parse_usage.py"
+        parser.write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "assert Path(sys.argv[2]) == Path.cwd()\n"
+            "text = sys.stdin.read()\n"
+            "assert text.startswith('Balance: ')\n"
+            "item = dict(id='funds', kind='balance', unit='USD', baseline_mode='high_water', "
+            "remaining=float(text.split()[1]))\n"
+            "print(json.dumps(dict(plan_type=sys.argv[1], budget=[item])))\n",
+            encoding="utf-8",
+        )
+        spec["slash"].update(extract=None, done_pattern=None, parser_argv=[sys.executable, parser.name, "{agent}", "{root}"])
+        self.register_slash(spec)
+        for remaining, pct in ((20, 100), (14, 70)):
+            with self.subTest(remaining=remaining):
+                (self.root / "balance").write_text(str(remaining), encoding="utf-8")
+                snapshot = quota.probe_agent(self.root, "cursor-cli", now=self.now)
+                self.assertIsNone(snapshot["last_error"])
+                self.assertEqual((snapshot["source"], snapshot["plan_type"]), ("slash", "cursor-cli"))
+                item, = snapshot["budget"]
+                self.assertEqual(item["baseline_mode"], "high_water")
+                self.assertEqual((item["baseline"], item["remaining"], item["remaining_pct"]), (20, remaining, pct))
+
+        parser.write_text("import sys\nsys.exit('authorization: Bearer fixture-value')\n", encoding="utf-8")
+        failed = quota.probe_agent(self.root, "cursor-cli", now=self.now + timedelta(seconds=1))
+        self.assertEqual(failed["budget"], snapshot["budget"])
+        self.assertIn("status 1", failed["last_error"])
+        self.assertIn("***", failed["last_error"])
+        self.assertNotIn("fixture-value", failed["last_error"])
+        self.assertEqual(quota.read_snapshot(self.root, "cursor-cli"), failed)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX PTY support")
+    def test_slash_failures_preserve_snapshot_and_reap_process_group(self):
+        spec = self.slash_provider()
+        spec["slash"]["timeout_sec"] = 1.5
+        self.register_slash(spec)
+        previous = quota.probe_agent(self.root, "cursor-cli", now=self.now)
+        self.assertIsNone(previous["last_error"])
+        self.assertTrue(previous["available"])
+
+        for seconds, scenario, expected in (
+            (1, "timeout", "timed out waiting for done_pattern"),
+            (2, "unmatched", "did not match any extraction rule"),
+        ):
+            with self.subTest(scenario=scenario):
+                (self.root / "scenario").write_text(scenario, encoding="utf-8")
+                now = self.now + timedelta(seconds=seconds)
+                failed = quota.probe_agent(self.root, "cursor-cli", now=now)
+                self.assertIn(expected, failed["last_error"])
+                self.assertNotIn("fixture-value", failed["last_error"])
+                self.assertEqual(failed["last_probe_at"], now.isoformat())
+                self.assertEqual(failed, dict(previous, last_probe_at=now.isoformat(), last_error=failed["last_error"]))
+                self.assertEqual(quota.read_snapshot(self.root, "cursor-cli"), failed)
+                leader = int((self.root / "probe-pid").read_text(encoding="utf-8"))
+                child = int((self.root / "child-pid").read_text(encoding="utf-8"))
+                for pid in (leader, child):
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(leader, 0)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX PTY support")
+    def test_slash_background_probe_is_single_flight(self):
+        self.register_slash(self.slash_provider())
+        started, release = threading.Event(), threading.Event()
+        run_pty = quota._run_slash_pty
+
+        def run(*args):
+            started.set()
+            if not release.wait(timeout=2.0):
+                raise AssertionError("background slash probe blocked its caller")
+            return run_pty(*args)
+
+        with patch.object(quota, "_run_slash_pty", side_effect=run) as probe:
+            try:
+                first = self.resolve(allow_command=True, background_command=True)
+                self.assertTrue(first["probing"])
+                self.assertFalse(first["available"])
+                self.assertTrue(started.wait(timeout=2.0))
+                self.assertEqual(self.resolve(allow_command=True, background_command=True), first)
+                self.assertTrue(self.resolve()["probing"])
+            finally:
+                release.set()
+                quota.wait_for_probes()
+            probe.assert_called_once()
+
+        self.assertEqual((self.root / "probe-count").read_text(encoding="utf-8").splitlines(), ["cursor-cli"])
+        self.assertEqual(quota.read_snapshot(self.root, "cursor-cli")["source"], "slash")
+        fresh = self.resolve(now=datetime.now(timezone.utc), allow_command=True, background_command=True)
+        self.assertTrue(fresh["available"])
+        self.assertFalse(fresh["probing"])
+        self.assertEqual(fresh["plan_type"], "Pro")
 
     def test_command_probe_errors_and_force_refresh(self):
         self.register_command(f"print('x' * {quota.MAX_PROBE_STDOUT_BYTES + 1})\n")
