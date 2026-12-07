@@ -6,6 +6,7 @@ agents.json
 projects.json
 helper_models.json
 runners.json
+quota_providers.json
 .collab_*
 .collab-*.tmp
 ..collab_pulse.*.tmp

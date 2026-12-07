@@ -17,6 +17,7 @@ from collab import (
     mcp_server,
     projects,
     pulse,
+    quota,
     registry,
     runners,
     schema,
@@ -557,6 +558,139 @@ def cmd_runner(args: argparse.Namespace) -> int:
     return 2
 
 
+def _quota_json_input(*, path: Path | None = None, inline: str | None = None, stdin: bool = False) -> dict:
+    if path is not None:
+        with registry.public_file(path, encoding="utf-8") as stream:
+            data = json.load(stream)
+    elif stdin:
+        data = json.load(sys.stdin)
+    else:
+        data = json.loads(inline) if inline is not None else {}
+    if not isinstance(data, dict):
+        raise ValueError("额度 JSON 必须是对象")
+    return data
+
+
+def _quota_provider_input(args: argparse.Namespace) -> dict:
+    raw = _quota_json_input(path=args.file)
+    for name in ("mode", "label", "description", "how_to_fetch", "ttl_sec"):
+        value = getattr(args, name)
+        if value is not None:
+            raw[name] = value
+    if args.cycles is not None or args.budget is not None:
+        tracks = raw.setdefault("tracks", {})
+        if not isinstance(tracks, dict):
+            raise ValueError("tracks 必须是对象")
+        for name in ("cycles", "budget"):
+            value = getattr(args, name)
+            if value is not None:
+                tracks[name] = None if value == "none" else json.loads(value)
+    if args.argv is not None or args.timeout is not None:
+        command = raw.get("command")
+        if isinstance(command, list):
+            command = {"argv": command}
+        elif command is None:
+            command = {}
+        if not isinstance(command, dict):
+            raise ValueError("command 必须是对象或数组")
+        if args.argv is not None:
+            command["argv"] = json.loads(args.argv)
+        if args.timeout is not None:
+            command["timeout_sec"] = args.timeout
+        raw["command"] = command
+    raw.setdefault("mode", "command" if raw.get("command") is not None else "push")
+    return raw
+
+
+def _print_quota_row(row: dict[str, Any]) -> None:
+    if row["last_error"]:
+        status = row["last_error"]
+    elif row["stale"]:
+        status = "stale"
+    else:
+        status = row["status_note"] or ("available" if row["available"] else "unavailable")
+    print(f"{row['agent']}\t{row['provider_label']}\t{status}")
+    for cycle in row["cycles"] or []:
+        key = "used_pct" if cycle["mode"] == "used" else "remaining_pct"
+        value = cycle.get(key)
+        if value is not None:
+            print(f"  {cycle['label']}  {value}% {cycle['mode']}")
+    for item in row["budget"] or []:
+        key = "used" if item["kind"] == "spend" else "remaining"
+        value = item.get(key)
+        if value is not None:
+            print(f"  {item['label']}  {value} {item['unit']}")
+
+
+def cmd_quota(args: argparse.Namespace) -> int:
+    root = _root()
+    if args.quota_action == "provider":
+        action = args.provider_action
+        if action == "list":
+            providers = quota.list_providers(root)
+            if args.json:
+                print(json.dumps(providers, ensure_ascii=False, indent=2))
+            else:
+                for spec in providers:
+                    print(f"{spec['id']}\t{spec['mode']}\t{spec['label']}")
+        elif action == "show":
+            spec = quota.ensure_known_provider(root, args.id)
+            if args.json:
+                print(json.dumps(spec, ensure_ascii=False, indent=2))
+            else:
+                print(f"{spec['id']}\t{spec['mode']}\t{spec['label']}")
+                for key in ("description", "how_to_fetch", "ttl_sec", "command", "tracks", "updated_at"):
+                    if spec.get(key) is not None:
+                        value = spec[key]
+                        print(key, value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+        elif action == "register":
+            spec = quota.register_provider(root, args.id, _quota_provider_input(args), overwrite=args.overwrite)
+            print(f"registered {spec['id']}")
+        else:
+            if not quota.remove_provider(root, args.id, reset_agents=args.reset_agents):
+                raise ValueError("unknown quota provider")
+            print(f"removed {args.id}")
+        return 0
+
+    if args.quota_action == "report":
+        if args.clear:
+            if args.plan is not None or args.note is not None:
+                raise ValueError("--clear 不能与 --plan 或 --note 一起使用")
+            print("cleared" if quota.clear_snapshot(root, args.agent) else "no snapshot")
+        else:
+            raw = _quota_json_input(path=args.file, inline=args.json_data, stdin=args.stdin)
+            if args.plan is not None:
+                raw["plan_type"] = args.plan
+            if args.note is not None:
+                raw["status_note"] = args.note
+            saved = quota.report_snapshot(root, args.agent, raw, reset_baseline=args.reset_baseline)
+            print(f"reported {args.agent} {saved['updated_at']}")
+        return 0
+
+    refresh = args.quota_action == "refresh"
+    if refresh and args.agent and args.all:
+        raise ValueError("Agent 和 --all 只能用一个")
+    agents = registry.read(root)
+    if args.agent is not None and args.agent not in agents:
+        raise ValueError("unknown Agent")
+    rows = []
+    for agent in ([args.agent] if args.agent is not None else agents):
+        provider = agents[agent]["quota_provider"]
+        if refresh:
+            if quota.ensure_known_provider(root, provider)["mode"] != "command":
+                if args.agent is not None:
+                    raise ValueError("refresh requires a command quota provider")
+                continue
+        tracks = quota.resolve_agent_quota(root, agent, provider, force_refresh=refresh or args.refresh)
+        rows.append(dict(tracks, agent=agent))
+    if args.json:
+        print(json.dumps(rows[0] if args.agent is not None else rows, ensure_ascii=False, indent=2))
+    else:
+        for row in rows:
+            _print_quota_row(row)
+    return int(refresh and any(row["last_error"] for row in rows))
+
+
 def cmd_guide(args: argparse.Namespace) -> int:
     """打印新 Agent 自助发现与注册指南。"""
     guide = adapters.build_guide(_root())
@@ -643,6 +777,51 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--visibility", choices=schema.VISIBILITIES, default=None, help="留言可见范围")
 
 
+def _add_quota_parser(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest="quota_action", required=True)
+    providers = actions.add_parser("provider").add_subparsers(dest="provider_action", required=True)
+    providers.add_parser("list").add_argument("--json", action="store_true")
+    show_provider = providers.add_parser("show")
+    show_provider.add_argument("id")
+    show_provider.add_argument("--json", action="store_true")
+    register = providers.add_parser("register")
+    register.add_argument("id")
+    register.add_argument("--file", type=Path)
+    register.add_argument("--mode", choices=("push", "command"))
+    register.add_argument("--label")
+    register.add_argument("--description")
+    register.add_argument("--how-to-fetch")
+    register.add_argument("--ttl", dest="ttl_sec", type=int)
+    register.add_argument("--cycles")
+    register.add_argument("--budget")
+    register.add_argument("--argv")
+    register.add_argument("--timeout", type=float)
+    register.add_argument("--overwrite", action="store_true")
+    remove = providers.add_parser("remove")
+    remove.add_argument("id")
+    remove.add_argument("--reset-agents", action="store_true")
+
+    report = actions.add_parser("report")
+    report.add_argument("agent")
+    inputs = report.add_mutually_exclusive_group()
+    inputs.add_argument("--file", type=Path)
+    inputs.add_argument("--stdin", action="store_true")
+    inputs.add_argument("--json-data")
+    inputs.add_argument("--clear", action="store_true")
+    report.add_argument("--plan")
+    report.add_argument("--note")
+    report.add_argument("--reset-baseline", action="store_true", help="重置高水位预充值基线为本次余额")
+
+    refresh = actions.add_parser("refresh")
+    refresh.add_argument("agent", nargs="?")
+    refresh.add_argument("--all", action="store_true")
+    refresh.add_argument("--json", action="store_true")
+    show = actions.add_parser("show")
+    show.add_argument("agent", nargs="?")
+    show.add_argument("--refresh", action="store_true")
+    show.add_argument("--json", action="store_true")
+
+
 def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     """命令行参数。"""
     parser = argparse.ArgumentParser(
@@ -657,7 +836,7 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     register.add_argument("--short", required=True)
     register.add_argument("--name")
     register.add_argument("--doc")
-    register.add_argument("--quota", choices=("agy", "codex", "none"), default="none")
+    register.add_argument("--quota", default="none")
     register.add_argument("--wake", choices=registry.WAKE_MODES, default=registry.DEFAULT_WAKE_MODE, help="唤醒模式：poll（巡检）或 dispatch（允许分发唤醒）")
     register.add_argument("--join", action="append", help="注册后顺便加入指定项目（可重复，如 --join default）")
     agent.add_parser("list").add_argument("--json", action="store_true")
@@ -666,6 +845,11 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     wake_parser = agent.add_parser("wake", help="设置 Agent 唤醒模式（poll 或 dispatch）")
     wake_parser.add_argument("id")
     wake_parser.add_argument("mode", choices=registry.WAKE_MODES)
+    agent_quota = agent.add_parser("quota", help="绑定 Agent 的额度提供方")
+    agent_quota.add_argument("id")
+    agent_quota.add_argument("provider")
+
+    _add_quota_parser(sub.add_parser("quota", help="管理和读取本地额度快照"))
 
     post = sub.add_parser("post", help="投递一条留言")
     post_sub = post.add_subparsers(dest="post_command", required=True)
@@ -899,8 +1083,8 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw[:1] == ["api"]:
         return api_channel.main(raw[2:] if raw[1:2] == ["--"] else raw[1:])
-    # Setup does not read the default workspace's runner registry or take its lock.
-    args = build_parser(load_custom_clis=raw[:1] != ["setup"]).parse_args(raw)
+    # Setup and quota commands do not need the runner registry.
+    args = build_parser(load_custom_clis=not raw or raw[0] not in ("setup", "quota")).parse_args(raw)
     try:
         if args.command == "agent":
             root = _root()
@@ -908,6 +1092,7 @@ def main(argv: list[str] | None = None) -> int:
                 join_projects = list(dict.fromkeys(args.join or []))
                 row = registry.record(args.id, args.short, args.name, args.doc, args.quota, wake_mode=args.wake)
                 with registry.transaction(root):
+                    quota.ensure_known_provider(root, args.quota)
                     if join_projects:
                         projects.ensure_default(root)
                         for pid in join_projects:
@@ -920,6 +1105,9 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "wake":
                 updated = registry.set_wake_mode(root, args.id, args.mode)
                 print(f"{updated['id']} wake_mode={updated['wake_mode']}")
+            elif args.action == "quota":
+                updated = registry.set_quota_provider(root, args.id, args.provider)
+                print(f"{updated['id']} quota_provider={updated['quota_provider']}")
             elif args.action == "list":
                 statuses = availability.check_all(root)
                 rows = [
@@ -956,6 +1144,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 registry.set_enabled(root, args.id, args.action == "enable")
             return 0
+        if args.command == "quota":
+            return cmd_quota(args)
         if args.command == "path":
             print(_root())
             return 0

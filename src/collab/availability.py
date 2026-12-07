@@ -796,6 +796,48 @@ def _live_exhausted_until(live: dict[str, Any] | None, now: datetime) -> datetim
     return max(candidates) if candidates else None
 
 
+def _custom_quota_signals(tracks: dict[str, Any], now: datetime) -> tuple[datetime | None, bool]:
+    if tracks.get("available") is not True or tracks.get("stale") is not False:
+        return None, False
+    candidates = []
+    readings = []
+    fallback = now + timedelta(minutes=DEFAULT_COOLDOWN_MINUTES)
+    for track in ("cycles", "budget"):
+        for item in tracks.get(track) or []:
+            if item.get("blocking") is not True:
+                continue
+            reset_at = item.get("reset_at")
+            reset = _parse_iso_dt(reset_at, now.tzinfo)
+            if track == "cycles":
+                remaining = item.get("remaining_pct")
+            elif item.get("kind") == "spend":
+                limit, used = item.get("limit"), item.get("used")
+                remaining = float(limit) - float(used) if (
+                    _is_valid_number(limit) and limit > 0 and _is_valid_number(used)
+                ) else None
+            else:
+                remaining = item.get("remaining")
+            readings.append(_is_valid_number(remaining) and float(remaining) > 0)
+            if _is_valid_number(remaining) and float(remaining) <= 0:
+                if reset is not None and reset > now:
+                    candidates.append(reset)
+                elif track == "budget" or not reset_at:
+                    candidates.append(fallback)
+    return max(candidates, default=None), bool(readings) and all(readings)
+
+
+def _custom_quota_tracks(root, agent, provider, now, live_quotas):
+    from collab import quota
+
+    override = None if live_quotas is None else live_quotas.get(agent, live_quotas.get(provider))
+    if override is None:
+        return quota.resolve_agent_quota(root, agent, provider, now=now, allow_command=True)
+    if "stale" in override:
+        return override
+    spec = quota.ensure_known_provider(root, provider)
+    return quota._quota_tracks(spec, quota.normalize_snapshot(spec, override, now=now), now=now)
+
+
 def _cleanup_cooldowns(root: Path, to_clear: dict[str, str]) -> None:
     if not to_clear or not _state_path(root).exists():
         return
@@ -846,8 +888,15 @@ def check_all(
     to_clear: dict[str, str] = {}
 
     for agent, row in agents.items():
-        live = resolved_live.get(row["quota_provider"])
-        exhausted_until = _live_exhausted_until(live, now)
+        provider = row["quota_provider"]
+        live = resolved_live.get(provider)
+        tracks = None
+        all_blocking_positive = False
+        if provider in ("none", "agy", "codex"):
+            exhausted_until = _live_exhausted_until(live, now)
+        else:
+            tracks = _custom_quota_tracks(root, agent, provider, now, live_quotas)
+            exhausted_until, all_blocking_positive = _custom_quota_signals(tracks, now)
 
         cd_until: datetime | None = None
         cd = cooldowns.get(agent)
@@ -855,15 +904,22 @@ def check_all(
             cd_dt = _parse_iso_dt(cd.get("available_at"), now.tzinfo)
             if cd_dt is None or now >= cd_dt:
                 to_clear[agent] = str(cd.get("recorded_at") or "")
-            elif exhausted_until is None and _live_recovered_since_cooldown(
-                cd,
-                live,
-                provider=row["quota_provider"],
-                now=now,
-            ):
-                to_clear[agent] = str(cd.get("recorded_at") or "")
             else:
-                cd_until = cd_dt.astimezone(now.tzinfo)
+                if tracks is None:
+                    recovered = exhausted_until is None and _live_recovered_since_cooldown(
+                        cd,
+                        live,
+                        provider=provider,
+                        now=now,
+                    )
+                else:
+                    updated = _parse_iso_dt(tracks.get("updated_at"), now.tzinfo)
+                    recorded = _parse_iso_dt(cd.get("recorded_at"), now.tzinfo)
+                    recovered = all_blocking_positive and updated is not None and recorded is not None and updated > recorded
+                if recovered:
+                    to_clear[agent] = str(cd.get("recorded_at") or "")
+                else:
+                    cd_until = cd_dt.astimezone(now.tzinfo)
 
         block_candidates = [dt for dt in (exhausted_until, cd_until) if dt is not None]
         if block_candidates:

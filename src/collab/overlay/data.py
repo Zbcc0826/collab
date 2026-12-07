@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from collab import availability, helper_models, mail, projects, runners, schema
+from collab import availability, helper_models, mail, projects, quota, runners, schema
 from collab import codex_probe
 
 PREVIEW_MAX_BYTES = 16_384
@@ -755,6 +755,7 @@ def build_quota_payload(
         {
             "id": "agy",
             "label": "Antigravity / Gemini",
+            "quota_tracks": quota.builtin_tracks("agy", agy_live),
             "quota_5h_remaining_pct": agy_live.get("quota_5h_remaining_pct") if agy_live.get("available") else None,
             "quota_week_remaining_pct": agy_live.get("quota_week_remaining_pct") if agy_live.get("available") else None,
             "reset_at": agy_live.get("reset_at") if agy_live.get("available") else None,
@@ -775,6 +776,7 @@ def build_quota_payload(
         {
             "id": "codex",
             "label": "Codex CLI",
+            "quota_tracks": quota.builtin_tracks("codex", codex_live),
             "quota_5h_remaining_pct": codex_live.get("quota_5h_remaining_pct") if codex_live.get("available") else None,
             "quota_week_remaining_pct": codex_live.get("quota_week_remaining_pct") if codex_live.get("available") else None,
             "reset_at": codex_live.get("reset_5h_at") if codex_live.get("available") else None,
@@ -803,6 +805,7 @@ def build_quota_payload(
         {
             "id": "api",
             "label": "API 通道 (OpenAI-compatible)",
+            "quota_tracks": quota.builtin_tracks("none", {"status_note": api_status}),
             "quota_5h_remaining_pct": None,
             "quota_week_remaining_pct": None,
             "reset_at": None,
@@ -819,17 +822,33 @@ def build_quota_payload(
     channels = []
     for agent, row in agents.items():
         provider = row["quota_provider"]
-        if provider in providers:
+        if provider in ("agy", "codex"):
             channel = dict(providers[provider])
         else:
+            if provider == "none":
+                tracks = quota.builtin_tracks("none", None)
+                quota_status = "无实时额度接口，按本地留言统计"
+            else:
+                tracks = quota.resolve_agent_quota(root, agent, provider, now=moment)
+                if tracks["last_error"]:
+                    quota_status = f"额度探测失败：{tracks['last_error']}"
+                elif tracks["stale"]:
+                    quota_status = "额度快照已过期"
+                elif tracks["available"]:
+                    quota_status = tracks["status_note"] or "已读取额度快照"
+                else:
+                    quota_status = tracks["status_note"] or "暂无可用额度快照"
             channel = {
                 "quota_5h_remaining_pct": None,
                 "quota_week_remaining_pct": None,
                 "reset_at": None,
-                "quota_status": "无实时额度接口，按本地留言统计",
+                "quota_status": quota_status,
+                "quota_tracks": tracks,
                 "inbox_calls_total": by_recipient.get(agent, 0),
                 "inbox_calls_7d": by_recipient_7d.get(agent, 0),
             }
+            if provider != "none":
+                channel.update(plan_type=tracks["plan_type"], quota_groups=[])
         if agent != provider:
             channel["inbox_calls_total"] = by_recipient.get(agent, 0)
             channel["inbox_calls_7d"] = by_recipient_7d.get(agent, 0)

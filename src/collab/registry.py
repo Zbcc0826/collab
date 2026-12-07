@@ -1,4 +1,7 @@
 """Workspace agent registry and serialized filesystem updates."""
+
+from __future__ import annotations
+
 import fcntl
 import json
 import os
@@ -96,7 +99,7 @@ def locked(directory):
 def write_json(path, value):
     tmp = f".collab-{uuid.uuid4().hex}.tmp"
     with directory_fd(path.parent) as parent:
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent)
         try:
             with os.fdopen(fd, "w") as stream:
                 json.dump(value, stream, ensure_ascii=False, indent=2)
@@ -118,13 +121,15 @@ def record(agent, short, name=None, doc=None, quota="none", wake_mode=DEFAULT_WA
 
 
 def validate(root, row):
+    from collab import quota
+
     if (not isinstance(row, dict) or set(row) not in (_BASE_KEYS, _ALL_KEYS)
             or not all(isinstance(row[k], str) for k in row if k != "enabled")
             or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", row["id"])
             or not 1 <= len(row["short_name"].strip()) <= 2
             or len(row["short_name"]) > 2 or not row["short_name"].isprintable()
             or not row["display_name"].strip() or not row["display_name"].isprintable()
-            or row["quota_provider"] not in ("none", "agy", "codex")
+            or not quota.is_known_provider(root, row["quota_provider"])
             or row.get("wake_mode", DEFAULT_WAKE_MODE) not in WAKE_MODES
             or type(row["enabled"]) is not bool):
         raise ValueError("Agent 注册字段无效")
@@ -318,6 +323,21 @@ def set_enabled(root, agent, enabled):
             raise ValueError("未知 Agent")
         agents[agent]["enabled"] = enabled
         write_json(root / "agents.json", list(agents.values()))
+
+
+def set_quota_provider(root, agent, provider_id):
+    from collab import quota
+
+    with transaction(root) as agents:
+        if agent not in agents:
+            raise ValueError("未知 Agent")
+        quota.ensure_known_provider(root, provider_id)
+        updated = dict(agents[agent], quota_provider=provider_id)
+        write_json(safe_path(root, "agents.json"), [
+            updated if key == agent else row for key, row in agents.items()
+        ])
+        agents[agent] = updated
+        return dict(updated)
 
 
 def set_wake_mode(root, agent, wake_mode):
