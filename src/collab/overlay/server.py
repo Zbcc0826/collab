@@ -1,4 +1,4 @@
-"""协作台群聊浮层本地 HTTP 服务（仅监听 127.0.0.1；提供状态查询与本机项目/中止控制）。"""
+"""协作台群聊浮层本地 HTTP 服务（仅监听 127.0.0.1，提供状态查询与工单、项目控制）。"""
 
 from __future__ import annotations
 
@@ -172,7 +172,7 @@ def make_handler_class(
     assets_dir: Path | None = None,
     quiet: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
-    """构造绑定指定协作工作区的只读请求处理器。"""
+    """构造绑定指定协作工作区的请求处理器。"""
 
     class OverlayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -239,6 +239,48 @@ def make_handler_class(
             if not isinstance(body, dict):
                 raise ValueError("请求必须是 JSON 对象")
             return body
+
+        def _run_call(self, body: dict[str, Any]) -> None:
+            msg_id = body.get("id")
+            if not isinstance(msg_id, str) or not msg_id.strip():
+                self._send_json(400, {"ok": False, "error": "缺少有效的 id 参数"})
+                return
+            msg_id = msg_id.strip()
+            force = body.get("force", False)
+            if not isinstance(force, bool):
+                self._send_json(400, {"ok": False, "error": "force 必须是布尔值"})
+                return
+            expected_run_id = body.get("expected_run_id")
+            if expected_run_id is not None:
+                if not isinstance(expected_run_id, str) or not expected_run_id.strip():
+                    self._send_json(400, {"ok": False, "error": "expected_run_id 必须是非空字符串"})
+                    return
+                expected_run_id = expected_run_id.strip()
+            try:
+                res = runners.start_detached_run(
+                    root,
+                    msg_id,
+                    force=force,
+                    expected_run_id=expected_run_id,
+                    require_expected_run_id=force,
+                )
+            except runners.RunConflict as exc:
+                self._send_json(409, {"ok": False, "error": str(exc), "error_code": exc.code, "run_id": exc.run_id})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except RuntimeError:
+                self._send_json(409, {"ok": False, "error": "请求处理失败"})
+            except Exception:
+                self._send_json(500, {"ok": False, "error": "请求处理失败"})
+            else:
+                self._send_json(200, {
+                    "ok": True,
+                    "id": msg_id,
+                    "run_id": res["run_id"],
+                    "state": res["state"],
+                    "status": res["message"]["status"],
+                    "reused": False,
+                })
 
         def _cancel_call(self, body: dict[str, Any]) -> None:
             raw_run_id = body.get("run_id")
@@ -308,11 +350,14 @@ def make_handler_class(
 
         def do_POST(self) -> None:
             path = urlparse(self.path or "/").path
-            if path not in ("/api/cancel", "/api/followup", "/api/projects", "/api/projects/update"):
+            if path not in ("/api/run", "/api/cancel", "/api/followup", "/api/projects", "/api/projects/update"):
                 self._send_json(404, {"ok": False, "error": "未知路径"})
                 return
             try:
                 body = self._read_json_body()
+                if path == "/api/run":
+                    self._run_call(body)
+                    return
                 if path == "/api/cancel":
                     self._cancel_call(body)
                     return

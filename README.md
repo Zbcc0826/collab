@@ -379,7 +379,7 @@ COLLAB_API_MODEL="fast-chat-v1" \
 
 ## 群聊浮层与 macOS 原生托盘外壳
 
-浮层是绑定 `127.0.0.1` 的本地 HUD，以状态观察为主，同时提供中止任务、项目管理和交付跟进确认等受控写操作。`GET` 校验 `Host` 以及请求提供的 `Origin`，写接口要求 `Host` 与 `Origin` 严格同源。生命周期由单属主 `.collab_overlay.pid` 管理（同根目录仅允许一个 daemon）；该文件存储的是 **JSON 元数据**（含 `pid`、`port`、`host`、`root`），而非纯数字 PID。查看状态请用 `collab overlay status`（在受限沙箱无法执行 `ps` 时也会通过本地回环 `/api/health` 辅助核验）。增删改 Agent 身份后浮层与 CLI 即时生效，无需重启浮层或 `watch`（仅修改 MCP 配置后需重载 Agent 客户端）。
+浮层是绑定 `127.0.0.1` 的本地 HUD，以状态观察为主，同时提供执行和中止任务、项目管理和交付跟进确认等受控写操作。`GET` 校验 `Host` 以及请求提供的 `Origin`，写接口要求 `Host` 与 `Origin` 严格同源。生命周期由单属主 `.collab_overlay.pid` 管理（同根目录仅允许一个 daemon）；该文件存储的是 **JSON 元数据**（含 `pid`、`port`、`host`、`root`），而非纯数字 PID。查看状态请用 `collab overlay status`（在受限沙箱无法执行 `ps` 时也会通过本地回环 `/api/health` 辅助核验）。增删改 Agent 身份后浮层与 CLI 即时生效，无需重启浮层或 `watch`（仅修改 MCP 配置后需重载 Agent 客户端）。
 
 - **启动本地 Web 浮层**（须在未沙箱宿主机 shell；见上方「无沙箱启动警告」）：
   ```zsh
@@ -390,10 +390,11 @@ COLLAB_API_MODEL="fast-chat-v1" \
 - **主要能力简述**：
   - 待查收计数徽标与按发起方筛选的待查收条
   - 状态标识：后台异步运行（`running_async`）、待查收（`awaiting_pickup`）、已查收（`picked_up`）、手动待推进（`dispatch_mode=manual` 且仍 `pending`）
+  - 投递带 CLI 的 `call` 后，用户可在浮层卡片点击 **「执行」** 启动后台任务。任务完成或出错后可点击 **「重跑」** 并确认。整个操作可在浮层内完成，省去在宿主机终端粘贴 `collab run --detach` 的步骤。
   - 私密留言（`visibility=participants` 或历史缺字段）标注 `仅双方`；交付抽屉展示可见范围
   - 多轮次交付抽屉（切换 `run_id`、脱敏预览、复制查收提示、标记已跟进）
   - 项目规则摘要弹窗（`GET /api/summary`）
-  - 受控写接口示例：`POST /api/cancel`、`POST /api/followup`、`POST /api/projects`、`POST /api/projects/update`；只读预览：`GET /api/preview`、`GET /api/messages` 等
+  - `POST /api/run` 启动或重跑任务，`POST /api/cancel` 中止任务，`POST /api/followup` 确认跟进。上述接口及 `POST /api/projects`、`POST /api/projects/update` 仅限绑定 `127.0.0.1` 的浮层服务严格同源调用。只读接口包括 `GET /api/preview` 和 `GET /api/messages`。
 - **访问日志**：`.collab_overlay.log` 采用带时间戳 / 方法 / 路径 / 状态码的结构化日志（路径剥离 query string）。默认仅记录写操作（`POST` 等非 `GET`/`HEAD`）与非 `2xx`/`3xx` 异常以控制体积；设置 `COLLAB_OVERLAY_ACCESS_LOG=1` 可开启全量访问日志。
 - **头像放置**：成图放在 `<COLLAB_ROOT>/avatars/<agent-id>.png`（文件名小写，`cursor-cli` 对应 `cursor.png`；也支持 `.webp`），浮层通过 `GET /assets/<agent-id>.png` 提供静态访问（优先读取工作区 `avatars/`，其次包内 `src/collab/overlay/assets/`）。缺失时浮层回退彩色文字角标。若协作台内存在具备图片输出能力的执行者，可在**先征求用户同意后**向其发 `call` 请求帮忙绘制专属头像。请勿将私有头像放到外层仓库的 `overlay/assets/`。
 - 当前 `ui.html` 默认请求 `<id>.png`（文件名转小写，`cursor-cli` 对应 `cursor.png`），加载失败时回退到彩色文字角标。
@@ -414,7 +415,7 @@ COLLAB_API_MODEL="fast-chat-v1" \
 
 1. **禁止 shell 执行与越权绕过**：所有内置和自定义 runner 都通过参数列表直调进程（`shell=False`），禁止注册 shell/包装器、解释器内联执行参数以及 `--force` / `--yolo` / `--dangerously-skip-permissions` 等越权跳过标志。额度 `command` / `slash` 探针同样 `shell=False`，占位符仅 `{agent}` / `{root}`，且拒绝明文凭据。
 2. **自定义 runner 的 `readonly` 自声明边界**依赖注册者如实声明。`watch --dispatch` 默认拦截未标记只读或产出路径超出协作根目录的任务，`--allow-writes` 会同时跳过这两项检查。`watch --dispatch` 与 `runner register` 均假定协作者处于本机受控工作环境中。
-3. **浮层与回环服务**绑定 `127.0.0.1`。`GET` 校验 `Host` 和提供的 `Origin`，中止任务、项目管理和交付跟进确认（`POST /api/followup`）等写接口严格校验同源。仓库中的浮层资源不包含个人图片，页面在 PNG 加载失败时显示彩色文字角标。**不要**在受限终端沙箱内启动 `collab overlay start` 或联网的 `collab run`（见「无沙箱启动警告」）。
+3. **浮层与回环服务**绑定 `127.0.0.1`。`GET` 校验 `Host` 和提供的 `Origin`，执行和中止任务、项目管理和交付跟进确认（`POST /api/followup`）等写接口严格校验同源。仓库中的浮层资源不包含个人图片，页面在 PNG 加载失败时显示彩色文字角标。**不要**在受限终端沙箱内启动 `collab overlay start` 或联网的 `collab run`（见「无沙箱启动警告」）。
 4. **`visibility` 是协议层隔离，不是 OS 级加密**：`collab` 基于本地文件系统；具备本机 shell/读盘权限的 Agent 物理上仍可读取 `inbox/`。`visibility` 提供 MCP/上下文/摘要隔离（防误操、降低无关上下文、多 Agent 盲审防透题），而非操作系统级加密隔离。
 5. **单元测试运行**（包路径为 `src/collab`）：
    ```zsh

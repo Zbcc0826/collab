@@ -301,8 +301,11 @@ body:not(.collapsed) #hud.narrow-bar #project{
 .cbtn.danger{border-color:rgba(248,113,113,.35);color:#fca5a5}
 .cbtn.danger:hover{background:rgba(248,113,113,.16);border-color:rgba(248,113,113,.65);color:#fee2e2}
 .cbtn.confirm{background:rgba(239,68,68,.28);border-color:#f87171;color:#fff;font-weight:600}
-.cancel-error{color:#fca5a5;font-size:11px;overflow-wrap:anywhere;user-select:text}
-.cancel-error:empty{display:none}
+.cbtn.run-primary{border-color:rgba(56,189,248,.5);color:#7dd3fc}
+.cbtn.run-primary:hover{background:rgba(56,189,248,.14);border-color:var(--blue)}
+.cbtn.run:disabled{background:rgba(255,255,255,.05);border-color:var(--bd);color:var(--fg2);opacity:.6;cursor:wait}
+.cancel-error,.run-error{color:#fca5a5;font-size:11px;overflow-wrap:anywhere;user-select:text}
+.cancel-error:empty,.run-error:empty{display:none}
 /* Row 4: Footer (status summary + suggested poll interval on single line) */
 #footer{
   height:26px;flex-shrink:0;padding:0 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;
@@ -505,6 +508,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   }
   const cancelRequests = new Set();
   const cancelErrors = new Map();
+  const runActions = new Map();
   const PALETTE = { agy: '#6366f1', codex: '#10b981', api: '#f59e0b', user: '#38bdf8' };
   const colorOf = name => PALETTE[String(name || '').toLowerCase()] || `hsl(${[...String(name || 'x')].reduce((a, c) => a + c.charCodeAt(0) * 37, 0) % 360} 55% 48%)`;
   const arcColor = p => p == null ? 'rgba(255,255,255,.22)' : p <= 15 ? '#f87171' : p <= 35 ? '#fbbf24' : '#34d399';
@@ -1391,6 +1395,74 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     return av;
   }
 
+  function addRunAction(acts, m, st, runId) {
+    const saved = runActions.get(m.id);
+    if (saved && (saved.status !== st || saved.runId !== runId)) runActions.delete(m.id);
+    const force = st === 'done' || st === 'error';
+    if (!force && st !== 'pending' && st !== 'open') return;
+
+    const label = force ? '重跑' : '执行';
+    const css = force ? 'cbtn run' : 'cbtn run run-primary';
+    const button = el('button', css);
+    const error = el('div', 'run-error');
+    error.setAttribute('role', 'alert');
+    button.type = 'button';
+
+    function update() {
+      const action = runActions.get(m.id);
+      const armed = action?.confirmUntil > Date.now();
+      button.className = armed ? `${css} confirm` : css;
+      button.disabled = Boolean(action?.busy);
+      button.textContent = action?.busy ? '启动中…' : armed ? '确认重跑？' : label;
+      error.textContent = action?.error || '';
+    }
+    // 轮询会重建卡片，让计时器和请求更新当前显示的按钮。
+    const action = runActions.get(m.id);
+    if (action) action.update = update;
+    update();
+    button.addEventListener('click', async () => {
+      const current = runActions.get(m.id);
+      if (current?.busy) return;
+      if (force && !(current?.confirmUntil > Date.now())) {
+        const confirmation = { status: st, runId, confirmUntil: Date.now() + 3000, update };
+        runActions.set(m.id, confirmation);
+        update();
+        setTimeout(() => {
+          if (runActions.get(m.id) !== confirmation) return;
+          runActions.delete(m.id);
+          confirmation.update();
+        }, 3000);
+        return;
+      }
+      const request = { status: st, runId, busy: true, update };
+      runActions.set(m.id, request);
+      update();
+      const payload = { id: m.id };
+      if (force) {
+        payload.force = true;
+        if (runId) payload.expected_run_id = runId;
+      }
+      try {
+        const response = await fetch('/api/run', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+        });
+        const data = await response.json();
+        if (response.ok && data.ok) await fetchMessages();
+        else request.error = data.error || '启动任务失败';
+      } catch {
+        request.error = '启动任务失败';
+      } finally {
+        if (runActions.get(m.id) === request) {
+          request.busy = false;
+          if (!request.error) runActions.delete(m.id);
+          request.update();
+        }
+      }
+    });
+    acts.append(button);
+    return error;
+  }
+
   function renderMessages(list, { scrollToBottom = false } = {}) {
     state.allMessages = Array.isArray(list) ? list : [];
     const counts = { pending: 0, starting: 0, running: 0, done: 0, error: 0, cancelling: 0, cancelled: 0 };
@@ -1461,8 +1533,8 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
         lastLane = m.lane;
         feed.append(el('div', 'lane-h', laneName[m.lane] || m.lane));
       }
-      const st = String(m.state || m.status || 'done').toLowerCase();
       const kind = String(m.kind || 'call').toLowerCase();
+      const st = String(m.state || m.status || (m.kind === 'call' ? 'pending' : 'done')).toLowerCase();
       const dState = String(m.delivery_state || 'none');
       const card = el('article', `msg kind-${kind} st-${st}`);
       if (m.is_timeout) card.classList.add('st-timeout');
@@ -1541,6 +1613,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       }
 
       const acts = el('div', 'm-acts');
+      let runError;
       if (kind === 'call') {
         const bTask = el('button', 'cbtn', '任务'); bTask.type = 'button';
         bTask.addEventListener('click', () => openPreview(m.id, 'input', '任务'));
@@ -1554,17 +1627,11 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
           bDlv.addEventListener('click', () => openDeliveryDrawer(m, m.run_id || null));
           acts.append(bDlv);
         }
-        if (m.cli && m.dispatch_mode === 'manual' && st === 'pending') {
-          const bManual = el('button', 'cbtn', '复制 run');
-          bManual.type = 'button';
-          bManual.addEventListener('click', () => {
-            copyText(`collab run ${m.id}`);
-            bManual.textContent = '已复制';
-            setTimeout(() => { bManual.textContent = '复制 run'; }, 1200);
-          });
-          acts.append(bManual);
+        if (m.kind === 'call' && typeof m.cli === 'string' && m.cli.trim()) {
+          runError = addRunAction(acts, m, st, activeRunId);
         }
       }
+      let cancelError;
       if (kind === 'call' && ['pending', 'starting', 'running', 'cancelling'].includes(st)) {
         const retry = st === 'cancelling';
         const label = retry ? '重新探测' : '中止';
@@ -1611,11 +1678,13 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
           fetchMessages();
         });
         acts.append(bCan);
-        mc.append(acts, error);
+        cancelError = error;
       } else {
         cancelErrors.delete(m.id);
-        if (acts.childElementCount) mc.append(acts);
       }
+      if (acts.childElementCount) mc.append(acts);
+      if (runError) mc.append(runError);
+      if (cancelError) mc.append(cancelError);
       card.append(mc);
       feed.append(card);
     }
