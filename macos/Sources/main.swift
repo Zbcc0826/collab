@@ -184,8 +184,9 @@ final class OverlayWebView: WKWebView {
 
 final class CollabBackend {
     private var process: Process?
-    private var isEnsuring = false
-    private var isStopping = false
+    private var ensureAttempt: UUID?
+    private(set) var isTerminating = false
+    private(set) var autoRecoveryPaused = false
     private var consecutiveCrashCount = 0
     private var waiters: [() -> Void] = []
     var onRecovered: (() -> Void)?
@@ -195,32 +196,34 @@ final class CollabBackend {
         self.port = port
     }
 
-    func ensureRunning(completion: @escaping () -> Void) {
+    func ensureRunning(explicitUserAction: Bool = false, completion: @escaping () -> Void) {
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.isStopping = false
-            self.waiters.append(completion)
-            if self.isEnsuring {
+            guard let self, !self.isTerminating else { return }
+            if explicitUserAction {
+                self.autoRecoveryPaused = false
+                self.consecutiveCrashCount = 0
+            } else if self.autoRecoveryPaused {
                 return
             }
-            self.isEnsuring = true
+            self.waiters.append(completion)
+            guard self.ensureAttempt == nil else { return }
+            let attempt = UUID()
+            self.ensureAttempt = attempt
             self.checkAlive { [weak self] alive in
-                guard let self else { return }
+                guard let self, self.ensureAttempt == attempt else { return }
                 if alive {
                     self.consecutiveCrashCount = 0
                     self.finishEnsure()
                     return
                 }
                 self.startLocalServer()
-                self.waitUntilAlive(retries: 30) { [weak self] in
-                    self?.finishEnsure()
-                }
+                self.waitUntilAlive(retries: 30, attempt: attempt)
             }
         }
     }
 
     private func finishEnsure() {
-        isEnsuring = false
+        ensureAttempt = nil
         let callbacks = waiters
         waiters.removeAll()
         for cb in callbacks {
@@ -262,11 +265,10 @@ final class CollabBackend {
     }
 
     private func startLocalServer() {
+        // Let the termination handler record why the previous process exited first.
+        guard process == nil else { return }
         let binPath = (workspaceRoot as NSString).appendingPathComponent("bin/collab")
         guard FileManager.default.isExecutableFile(atPath: binPath) else { return }
-        if let current = process, current.isRunning {
-            return
-        }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binPath)
         proc.arguments = ["overlay", "serve", "--root", workspaceRoot, "--port", String(port)]
@@ -294,14 +296,17 @@ final class CollabBackend {
                 let stoppedByUserSignal = finishedProc.terminationReason == .uncaughtSignal
                     && (status == SIGTERM || status == SIGINT)
                 let cleanExit = finishedProc.terminationReason == .exit && status == 0
-                if self.isStopping || stoppedByUserSignal || cleanExit {
+                if stoppedByUserSignal || cleanExit {
+                    self.autoRecoveryPaused = true
+                    self.ensureAttempt = nil
+                    self.waiters.removeAll()
                     return
                 }
-                guard self.consecutiveCrashCount < 3 else { return }
+                guard !self.isTerminating, self.consecutiveCrashCount < 3 else { return }
                 self.consecutiveCrashCount += 1
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    guard let self, !self.isStopping else { return }
-                    self.ensureRunning { [weak self] in
+                    guard let self else { return }
+                    self.ensureRunning(explicitUserAction: false) { [weak self] in
                         self?.onRecovered?()
                     }
                 }
@@ -315,27 +320,28 @@ final class CollabBackend {
         }
     }
 
-    private func waitUntilAlive(retries: Int, completion: @escaping () -> Void) {
+    private func waitUntilAlive(retries: Int, attempt: UUID) {
+        guard ensureAttempt == attempt else { return }
         checkAlive { [weak self] alive in
-            guard let self else {
-                completion()
-                return
-            }
+            guard let self, self.ensureAttempt == attempt else { return }
             if alive {
                 self.consecutiveCrashCount = 0
-                completion()
+                self.finishEnsure()
             } else if retries <= 0 {
-                completion()
+                self.finishEnsure()
             } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    self.waitUntilAlive(retries: retries - 1, completion: completion)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                    self?.waitUntilAlive(retries: retries - 1, attempt: attempt)
                 }
             }
         }
     }
 
     func stopIfOwned() {
-        isStopping = true
+        precondition(Thread.isMainThread)
+        isTerminating = true
+        ensureAttempt = nil
+        waiters.removeAll()
         if let proc = process, proc.isRunning {
             proc.terminate()
         }
@@ -390,13 +396,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             forName: reopenNote, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            self.backend.ensureRunning { [weak self] in
+            self.backend.ensureRunning(explicitUserAction: true) { [weak self] in
                 self?.showPanel()
                 self?.loadOverlayURL()
             }
         }
 
-        backend.ensureRunning { [weak self] in
+        backend.ensureRunning(explicitUserAction: true) { [weak self] in
             self?.loadOverlayURL()
         }
     }
@@ -466,10 +472,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard !backend.isTerminating && !backend.autoRecoveryPaused else { return }
         let now = Date()
         guard now.timeIntervalSince(lastRecoveryAttempt) >= 3.0 else { return }
         lastRecoveryAttempt = now
-        backend.ensureRunning { [weak self] in
+        backend.ensureRunning(explicitUserAction: false) { [weak self] in
             self?.loadOverlayURL()
         }
     }
@@ -612,7 +619,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     @objc func reloadWeb() {
-        backend.ensureRunning { [weak self] in
+        backend.ensureRunning(explicitUserAction: true) { [weak self] in
             self?.loadOverlayURL()
         }
     }

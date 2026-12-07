@@ -812,6 +812,11 @@ resetAvatarCache('api');
 const av3 = makeChannelAvatar(ch);
 assert.equal(createdImgs, 2);
 assert.match(av3.children[0].src, /^\/assets\/api\.png\?v=\d+$/);
+
+const codex = { id: 'codex', label: 'Codex', shortName: 'Cx' };
+assert.equal(makeChannelAvatar(codex).children[0].src, '/assets/codex.png');
+resetAvatarCache();
+assert.match(makeChannelAvatar(codex).children[0].src, /^\/assets\/codex\.png\?v=\d+$/);
 """
         executed = subprocess.run(
             [node, "-"], input="\n".join(parts) + harness, capture_output=True, text=True, timeout=10,
@@ -1319,6 +1324,19 @@ assert.match(av3.children[0].src, /^\/assets\/api\.png\?v=\d+$/);
         self.assertTrue(pid_file.is_file())
 
         pid_file.unlink()
+        stderr = io.StringIO()
+        with patch.object(overlay_server.sys, "platform", "darwin"), \
+             patch.dict(os.environ, {"COLLAB_OVERLAY_NO_APP": ""}, clear=False), \
+             patch.object(overlay_server.subprocess, "run", return_value=SimpleNamespace(returncode=0)), \
+             patch.object(overlay_server, "_wait_for_overlay_pid", return_value=None) as wait_mock, \
+             patch.object(overlay_server.subprocess, "Popen") as popen_mock, \
+             contextlib.redirect_stderr(stderr):
+            rc = overlay_server.start_overlay_daemon(self.root, port=18888)
+        self.assertEqual(rc, 1)
+        wait_mock.assert_called_once_with(pid_file, self.root.resolve(), 18888, timeout_sec=8.0)
+        popen_mock.assert_not_called()
+        self.assertIn("等待浮层服务 PID 超时", stderr.getvalue())
+        self.assertIn(str(overlay_server._log_file(self.root)), stderr.getvalue())
 
         class FakeProc:
             pid = 54321
@@ -1328,21 +1346,32 @@ assert.match(av3.children[0].src, /^\/assets\/api\.png\?v=\d+$/);
                 return None
 
         def fake_popen(cmd, **_kwargs):
+            if cmd[0] == "/usr/bin/open":
+                return None
             self.assertEqual(cmd[1:4], ["-m", "collab", "overlay"])
             overlay_server._write_pid_file(self.root, port=18889, pid=54321)
             return FakeProc()
 
-        with patch.object(overlay_server.sys, "platform", "darwin"), \
-             patch.dict(os.environ, {"COLLAB_OVERLAY_NO_APP": "1"}, clear=False), \
-             patch.object(overlay_server.subprocess, "run") as run_mock, \
-             patch.object(overlay_server.subprocess, "Popen", side_effect=fake_popen) as popen_mock:
-            buf2 = io.StringIO()
-            with contextlib.redirect_stdout(buf2):
-                rc2 = overlay_server.start_overlay_daemon(self.root, port=18889)
-        self.assertEqual(rc2, 0)
-        run_mock.assert_not_called()
-        popen_mock.assert_called_once()
-        self.assertIn("pid=54321", buf2.getvalue())
+        for no_app in ("", "1"):
+            with self.subTest(no_app=no_app), \
+                 patch.object(overlay_server.sys, "platform", "darwin"), \
+                 patch.dict(os.environ, {"COLLAB_OVERLAY_NO_APP": no_app}, clear=False), \
+                 patch.object(overlay_server.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as run_mock, \
+                 patch.object(overlay_server, "_wait_for_overlay_pid") as wait_mock, \
+                 patch.object(overlay_server.subprocess, "Popen", side_effect=fake_popen) as popen_mock:
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc = overlay_server.start_overlay_daemon(self.root, port=18889)
+                self.assertEqual(rc, 0)
+                wait_mock.assert_not_called()
+                if no_app:
+                    run_mock.assert_not_called()
+                    popen_mock.assert_called_once()
+                else:
+                    run_mock.assert_called_once()
+                self.assertEqual(popen_mock.call_args_list[0].args[0][1:4], ["-m", "collab", "overlay"])
+                self.assertIn("pid=54321", stdout.getvalue())
+                pid_file.unlink()
 
 
 if __name__ == "__main__":

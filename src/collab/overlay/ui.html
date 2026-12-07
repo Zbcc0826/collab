@@ -517,15 +517,22 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   const SHORT_NAMES = { agy: 'Ag', codex: 'Cx', gemini: 'Ge', cursor: 'Cu', 'cursor-cli': 'Cu', api: 'Ap' };
   const avatarFile = id => String(id || '').toLowerCase() === 'cursor-cli' ? 'cursor' : String(id || '').toLowerCase();
   const missingAvatars = new Set();
-  let avatarBust = 0;
+  const avatarBustMap = new Map();
+  let avatarBustAll = 0;
   function avatarSrc(key) {
     const base = `/assets/${encodeURIComponent(key)}.png`;
-    return avatarBust ? `${base}?v=${avatarBust}` : base;
+    const bust = avatarBustMap.get(key) || avatarBustAll;
+    return bust ? `${base}?v=${bust}` : base;
   }
   function resetAvatarCache(key = null) {
-    if (key) missingAvatars.delete(key);
-    else missingAvatars.clear();
-    avatarBust = Date.now();
+    if (key) {
+      missingAvatars.delete(key);
+      avatarBustMap.set(key, Date.now());
+    } else {
+      missingAvatars.clear();
+      avatarBustMap.clear();
+      avatarBustAll = Date.now();
+    }
   }
   const clampPct = v => v == null || isNaN(Number(v)) ? null : Math.max(0, Math.min(100, Math.round(Number(v))));
 

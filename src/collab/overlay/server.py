@@ -790,6 +790,12 @@ def start_overlay_daemon(root: Path, port: int | None = None) -> int:
                     f"managed_by={app_path})"
                 )
                 return 0
+            print(
+                f"已唤起 {app_path} 但等待浮层服务 PID 超时，已取消直接拉起以避免端口竞争；"
+                f"详情：{_log_file(resolved_root)}",
+                file=sys.stderr,
+            )
+            return 1
 
     log_path = _log_file(resolved_root)
     env = os.environ.copy()
