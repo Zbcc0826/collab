@@ -1092,6 +1092,7 @@ class CollabMCPServer:
             "and confirm delivery ONLY via explicit collab_pickup(id, run_id, snapshot_id, ack=true) in a locked initiator session. "
             "Specify dispatch_mode='manual' on collab_post_call when human pre-approval is required before execution "
             "(background watch --dispatch skips 'manual' calls). "
+            "Omit cli to deliver an inbox-only task for the recipient to handle. "
             f"{CANCEL_WAIT_NOTE}"
         )
 
@@ -1188,7 +1189,7 @@ class CollabMCPServer:
                     "type": "object",
                     "properties": {
                         "to": {"type": "string"},
-                        "cli": {"type": "string", "description": "Runnable CLI/channel (e.g. codex, cursor-cli, agy, api, or custom runner)."},
+                        "cli": {"type": "string", "description": "Runnable channel. Omit cli or pass 'none' for inbox-only delivery."},
                         "subject": {"type": "string"},
                         "prompt": {"type": "string", "description": "Primary task instructions written to managed input.md."},
                         "body": {"type": "string", "description": "Optional supplementary notes."},
@@ -1203,14 +1204,14 @@ class CollabMCPServer:
                         "dispatch_mode": {
                             "type": "string",
                             "enum": ["auto", "manual", "sync", "async"],
-                            "description": "Execution dispatch policy: 'auto' (default) or 'manual' (skip watch --dispatch auto-pickup; legacy 'sync'/'async' mapped).",
+                            "description": "Defaults to 'auto' with a runner. Inbox-only calls use 'manual' for recipient handling.",
                         },
                         "relates_to": {"type": "string"},
                         "tags": {"type": "array", "items": {"type": "string"}},
                         "overwrite": {"type": "boolean", "default": False},
                         "force": {"type": "boolean", "default": False},
                     },
-                    "required": ["to", "cli", "subject"],
+                    "required": ["to", "subject"],
                     "additionalProperties": False,
                 },
                 "annotations": _write_hint(),
@@ -1721,14 +1722,11 @@ class CollabMCPServer:
     def _tool_post_call(self, args: dict[str, Any]) -> dict[str, Any]:
         sender, is_locked = self._resolve_caller(args, "sender")
         to = _require_str(args, "to")
-        cli = _require_str(args, "cli")
+        cli = _optional_str(args, "cli")
         subject = _require_str(args, "subject")
         project = _optional_str(args, "project")
         if not is_locked and project is not None and project != projects.DEFAULT_ID:
             raise PermissionError("共享 MCP 会话未锁定身份，仅允许在默认共享项目 default 投递")
-        valid_clis = adapters.all_runnable_clis(self.root)
-        if cli not in valid_clis:
-            raise ValueError(f"不支持的 cli：{cli}；可用：{', '.join(valid_clis)}")
 
         prompt = args.get("prompt")
         if prompt is not None and not isinstance(prompt, str):
@@ -1745,8 +1743,8 @@ class CollabMCPServer:
             call_block["prompt"] = prompt
         for opt_key in ("cwd", "sandbox", "mode", "model", "dispatch_mode"):
             val = _optional_str(args, opt_key)
-            if val is not None:
-                call_block[opt_key] = val
+            if args.get(opt_key) is not None:
+                call_block[opt_key] = val or ""
 
         raw: dict[str, Any] = {
             "v": 1,
@@ -1782,7 +1780,8 @@ class CollabMCPServer:
             "visibility": message.get("visibility"),
             "call": message.get("call"),
         }
-        return _tool_ok(f"posted call {message['id']} ({sender} -> {to}, cli={cli})\n{msg_path}", result)
+        cli_label = message["call"]["cli"] or "none"
+        return _tool_ok(f"posted call {message['id']} ({sender} -> {to}, cli={cli_label})\n{msg_path}", result)
 
     def _post_review_or_reply(self, args: dict[str, Any], *, kind: str) -> dict[str, Any]:
         sender, is_locked = self._resolve_caller(args, "sender")

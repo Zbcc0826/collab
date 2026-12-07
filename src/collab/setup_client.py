@@ -98,17 +98,19 @@ _MCP_FORMATS = ("json", "toml")
 
 def detect_installed_clients(home_dir: Path) -> list[str]:
     """按常见全局目录自动识别本机已安装的 Agent 客户端；未命中时回退 generic。"""
-    files = _SetupFiles(home_dir.resolve())
+    files = _SetupFiles(_resolve_setup_path(home_dir))
     detected: list[str] = []
     for client, directory in (
         ("antigravity", ".gemini/config"), ("codex", ".codex"), ("cursor", ".cursor"), ("claude", ".claude"),
     ):
         try:
-            with files.directory(files.home / directory):
+            with files.directory(_resolve_setup_path(files.home / directory)):
                 detected.append(client)
         except FileNotFoundError:
             continue
-    if "claude" not in detected and files.read(files.home / ".claude.json", contents=False).info is not None:
+    if "claude" not in detected and files.read(
+        _resolve_setup_path(files.home / ".claude.json"), contents=False,
+    ).info is not None:
         detected.append("claude")
     return detected or ["generic"]
 
@@ -188,11 +190,25 @@ def resolve_mcp_command(root: Path, *, cli_path: str | None = None) -> tuple[str
     return sys.executable, ["-m", "collab"], shlex.join([sys.executable, "-m", "collab"])
 
 
-def _resolve_setup_path(path: Path) -> Path:
+def _resolve_setup_path(path: Path, *, label: str = "配置路径") -> Path:
+    expanded = path.expanduser()
+    if ".." in expanded.parts:
+        raise ValueError(f"路径不能包含 ..：{path}")
+    if any(ch in str(expanded) for ch in "\x00\r\n"):
+        raise ValueError(f"路径不能包含换行或空字节：{path!r}")
     try:
-        resolved = path.expanduser().resolve()
+        try:
+            resolved = expanded.resolve(strict=True)
+        except FileNotFoundError:
+            resolved = expanded.resolve()
     except RuntimeError as exc:
-        raise ValueError(f"无法解析路径：{path}") from exc
+        raise ValueError(f"无法解析循环符号链接：{path}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"无法解析循环符号链接：{path}") from exc
+        if exc.errno == errno.ENOTDIR:
+            raise ValueError(f"{label}的父路径必须是目录：{path}") from exc
+        raise
     if any(ch in str(resolved) for ch in "\x00\r\n"):
         raise ValueError(f"路径不能包含换行或空字节：{path!r}")
     return resolved
@@ -736,6 +752,7 @@ class _Snapshot:
 
 @dataclass
 class _Change:
+    source: Path
     path: Path
     original: _Snapshot
     content: bytes | None
@@ -831,6 +848,8 @@ class _SetupFiles:
             return _Snapshot()
 
     def _verify(self, parent: int, change: _Change) -> None:
+        if _resolve_setup_path(change.source) != change.path:
+            raise ValueError(f"配置路径或符号链接在配置期间发生变化：{change.source}")
         if _file_version(self._file_info(parent, change.path)) != _file_version(change.original.info):
             raise ValueError(f"目标文件在配置期间发生变化：{change.path}")
 
@@ -1041,7 +1060,7 @@ def run_setup(
     remove: bool = False,
 ) -> dict[str, Any]:
     """规划或应用各客户端的全局 Skill 与本地 stdio MCP 接入配置。默认仅预览（apply=False）。"""
-    resolved_root = _resolve_setup_path(Path(root))
+    resolved_root = _resolve_setup_path(Path(root), label="协作目录")
     try:
         info = resolved_root.stat()
     except FileNotFoundError:
@@ -1082,9 +1101,16 @@ def run_setup(
             raise ValueError("--client custom 在 --mode mcp 下必须提供 --mcp-config")
 
     files = _SetupFiles(home_dir)
+
+    def resolve_target(source: Path, *, custom: bool) -> Path:
+        target = _resolve_setup_path(source)
+        if custom and (target == home_dir or not target.is_relative_to(home_dir)):
+            raise ValueError(f"自定义配置的符号链接目标必须在主目录 {home_dir} 下：{source}")
+        return target
+
     for target, active in ((custom_skill_target, want_skill), (custom_mcp_target, want_mcp)):
         if target is not None and not active:
-            files.read(target, contents=False)
+            files.read(resolve_target(target, custom=True), contents=False)
 
     changes: list[_Change] = []
     removed_skills: list[Path] = []
@@ -1096,8 +1122,8 @@ def run_setup(
         planned.add(path)
         return files.read(path)
 
-    def plan(path: Path, original: _Snapshot, content: str | None) -> None:
-        changes.append(_Change(path, original, content.encode("utf-8") if content is not None else None))
+    def plan(source: Path, path: Path, original: _Snapshot, content: str | None) -> None:
+        changes.append(_Change(source, path, original, content.encode("utf-8") if content is not None else None))
 
     target_reports: list[dict[str, Any]] = []
     for client_id in targets_list:
@@ -1142,6 +1168,8 @@ def run_setup(
         actions: list[dict[str, Any]] = []
 
         if want_skill and skill_target_path is not None:
+            source = skill_target_path
+            skill_target_path = resolve_target(source, custom=client_id == "custom")
             original = inspect(skill_target_path)
             if remove:
                 if original.text is None:
@@ -1149,8 +1177,9 @@ def run_setup(
                 else:
                     if _SKILL_MARKER not in original.text.splitlines():
                         raise ValueError(f"Skill 缺少受管归属标记，拒绝删除：{skill_target_path}")
-                    plan(skill_target_path, original, None)
-                    removed_skills.append(skill_target_path)
+                    plan(source, skill_target_path, original, None)
+                    if source == skill_target_path:
+                        removed_skills.append(skill_target_path)
                     status = "removed" if apply else "would_remove"
             else:
                 new_skill = render_skill_md(
@@ -1164,7 +1193,7 @@ def run_setup(
                 if original.text == new_skill:
                     status = "unchanged"
                 else:
-                    plan(skill_target_path, original, new_skill)
+                    plan(source, skill_target_path, original, new_skill)
                     status = "written" if apply else "would_write"
             actions.append({"kind": "skill", "path": str(skill_target_path), "status": status})
 
@@ -1179,6 +1208,8 @@ def run_setup(
                     }
                 )
             else:
+                source = mcp_target_path
+                mcp_target_path = resolve_target(source, custom=client_id == "custom")
                 original = inspect(mcp_target_path)
                 fmt = spec["mcp_format"]
                 if remove:
@@ -1188,7 +1219,7 @@ def run_setup(
                         status = "not_found"
                     else:
                         assert new_cfg is not None
-                        plan(mcp_target_path, original, new_cfg)
+                        plan(source, mcp_target_path, original, new_cfg)
                         status = "removed" if apply else "would_remove"
                 else:
                     editor = upsert_toml_mcp_server if fmt == "toml" else upsert_json_mcp_server
@@ -1196,7 +1227,7 @@ def run_setup(
                     if not changed:
                         status = "unchanged"
                     else:
-                        plan(mcp_target_path, original, new_cfg)
+                        plan(source, mcp_target_path, original, new_cfg)
                         status = "written" if apply else "would_write"
                 actions.append({"kind": "mcp", "path": str(mcp_target_path), "status": status, "format": fmt})
 

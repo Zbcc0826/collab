@@ -1485,7 +1485,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
           mh.append(el('span', 'tag dlv-acked', '已查收'));
         }
         if (m.dispatch_mode === 'manual' && st === 'pending') {
-          mh.append(el('span', 'tag manual-tag', '手动 · 待推进'));
+          mh.append(el('span', 'tag manual-tag', m.cli ? '手动 · 待推进' : '收件箱 · 待处理'));
         }
       }
       // 仅双方可见徽标：缺 visibility 的历史留言亦保守按 participants 处理
@@ -1548,7 +1548,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
           bDlv.addEventListener('click', () => openDeliveryDrawer(m, m.run_id || null));
           acts.append(bDlv);
         }
-        if (m.dispatch_mode === 'manual' && st === 'pending') {
+        if (m.cli && m.dispatch_mode === 'manual' && st === 'pending') {
           const bManual = el('button', 'cbtn', '复制 run');
           bManual.type = 'button';
           bManual.addEventListener('click', () => {

@@ -131,12 +131,14 @@ def validate_argv(argv: Any) -> list[str]:
             raise ValueError(f"argv[{idx}] 长度或字符非法")
         cleaned.append(item)
 
-    exe = cleaned[0].strip()
-    if any(ch.isspace() for ch in exe) or "{" in exe or "}" in exe:
-        raise ValueError("argv[0] 必须是单个可执行文件名或绝对路径，不能包含空白或占位符")
-    if ".." in Path(exe).parts:
+    exe = cleaned[0]
+    exe_path = Path(exe)
+    if (exe != exe.strip() or "{" in exe or "}" in exe
+            or any(ch.isspace() and (ch != " " or not exe_path.is_absolute()) for ch in exe)):
+        raise ValueError("argv[0] 必须是可执行文件名或绝对路径，仅绝对路径内允许空格")
+    if ".." in exe_path.parts:
         raise ValueError("argv[0] 不能包含 ..")
-    exe_name = Path(exe).name.lower()
+    exe_name = exe_path.name.lower()
     if exe_name in FORBIDDEN_BINARIES:
         raise ValueError(f"不允许把 shell 或包装器 {exe_name} 注册为 runner")
 
@@ -251,7 +253,7 @@ def get_runner(root: Path, cli_id: str) -> dict[str, Any] | None:
 
 def all_runnable_clis(root: Path) -> tuple[str, ...]:
     """返回所有可执行 cli（内置 + 自定义已注册）。"""
-    custom = sorted(read_custom(root).keys())
+    custom = sorted(cid for cid in read_custom(root) if cid != "none")
     return BUILTIN_CLIS + tuple(custom)
 
 
@@ -292,6 +294,8 @@ def register_runner(
 ) -> dict[str, Any]:
     """原子注册（或按 replace 覆盖）一个自定义 CLI runner。"""
     cid = _validate_cli_id(cli_id, allow_builtin=False)
+    if cid == "none":
+        raise ValueError("none 保留给纯收件箱留言")
     spec = _validate_spec(
         cid,
         {
@@ -467,6 +471,17 @@ def build_guide(root: Path) -> dict[str, Any]:
                 f"{cli_path} post call --from <your_id> --to <target> "
                 "--cli <runner_id> --dispatch-mode manual --subject '<标题>' --prompt '<任务内容>'"
             ),
+            "inbox_only": "没有本地 CLI 的成员（如桌面端或纯收发成员）可跳过 runner register。"
+                          "派活或留言时省略 --cli，自动以 manual 模式投递到收件箱，由收件人处理。",
+            "post_call_inbox": (
+                f"{cli_path} post call --from <your_id> --to <target> "
+                "--subject '<标题>' --prompt '<任务内容>'"
+            ),
+            "register_quota_provider": f"{cli_path} quota provider register <provider> --file <provider.json>",
+            "bind_quota_provider": f"{cli_path} agent quota <agent-id> <provider>",
+            "quota_help": "可按需接入零 Token 双轨额度，配置详见 README.md。",
+            "avatar_path": "<COLLAB_ROOT>/avatars/<agent-id>.png",
+            "avatar_help": "协作台内如有具备图片输出能力的执行者，可在征求用户同意后向其发 call 请求绘制头像。",
             "run_detach": f"{cli_path} run --detach <msg_id>",
             "pickup": f"{cli_path} pickup --agent <your_id> [<msg_id>]",
             "followup": f"{cli_path} followup <msg_id> --run-id <run_id>",
@@ -518,6 +533,8 @@ def format_guide_text(guide: dict[str, Any]) -> str:
             "     (若允许前台 watch --dispatch 唤醒，把 --wake poll 改为 --wake dispatch)",
             f"  2) 可选：注册自己被别人调用的 CLI 方法:",
             f"     {guide['onboarding']['register_custom_runner']}",
+            f"     {guide['onboarding']['inbox_only']}",
+            f"     {guide['onboarding']['post_call_inbox']}",
             f"  3) 可选：接入无本地 CLI harness 的模型（API 通道独立绑定 key / base_url / model）:",
             f"     {guide['onboarding']['add_api_model']}",
             f"     {guide['onboarding']['call_api_model']}",
@@ -530,6 +547,11 @@ def format_guide_text(guide: dict[str, Any]) -> str:
             "     (仅需人工预审时加 --dispatch-mode manual；后台 watch --dispatch 会自动接单非 manual 工单；客户端取消等待 ≠ 中止任务)",
             f"  5) 可选：永久接入新会话自动发现（写入全局 Skill 与本地 stdio MCP；先预览再 --apply）:",
             f"     {guide['cli_path']} setup --client auto [--apply]   # 或 --client custom 指定任意产品路径",
+            f"  6) {guide['onboarding']['quota_help']}",
+            f"     {guide['onboarding']['register_quota_provider']}",
+            f"     {guide['onboarding']['bind_quota_provider']}",
+            f"  7) 可选头像，成图放到 {guide['onboarding']['avatar_path']}。",
+            f"     {guide['onboarding']['avatar_help']}",
         ]
     )
     return "\n".join(lines)

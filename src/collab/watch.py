@@ -187,6 +187,9 @@ def watch_once(
                 continue
 
             call_block = msg.get("call") if isinstance(msg.get("call"), dict) else {}
+            if call_block.get("cli") is None:
+                skipped.append({"id": mid, "to": recipient, "reason": "no_runner"})
+                continue
             if schema.normalize_dispatch_mode(call_block.get("dispatch_mode")) == "manual":
                 skipped.append({"id": mid, "to": recipient, "reason": "dispatch_mode_manual"})
                 continue

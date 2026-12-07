@@ -15,6 +15,7 @@ import ssl
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
@@ -136,14 +137,15 @@ def load_codex_live_quota(sessions_dir: Path | None = None) -> dict[str, Any]:
             sessions_dir = DEFAULT_CODEX_SESSIONS_DIR
         else:
             dynamic_default = Path.home() / ".codex" / "sessions"
-            if dynamic_default.is_dir() or FALLBACK_CODEX_SESSIONS_DIR == _IMPORT_CODEX_SESSIONS_DIR:
-                sessions_dir = dynamic_default
-            else:
-                sessions_dir = FALLBACK_CODEX_SESSIONS_DIR
-    if not sessions_dir.is_dir():
-        return {"available": False}
+            try:
+                use_default = dynamic_default.is_dir() or FALLBACK_CODEX_SESSIONS_DIR == _IMPORT_CODEX_SESSIONS_DIR
+            except OSError:
+                return {"available": False}
+            sessions_dir = dynamic_default if use_default else FALLBACK_CODEX_SESSIONS_DIR
 
     try:
+        if not sessions_dir.is_dir():
+            return {"available": False}
         files = sorted(
             (p for p in sessions_dir.rglob("*.jsonl") if p.is_file()),
             key=lambda p: p.stat().st_mtime,
@@ -519,6 +521,13 @@ def _lock_path(root: Path) -> Path:
     return registry.safe_path(root, LOCK_FILENAME)
 
 
+@contextmanager
+def _state_lock(root: Path):
+    with _lock_path(root).open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def _load_state_unlocked(root: Path) -> dict[str, Any]:
     path = _state_path(root)
     if not path.exists():
@@ -625,16 +634,12 @@ def record_cooldown(
     if snap is not None:
         entry["live_snapshot"] = snap
 
-    root.mkdir(parents=True, exist_ok=True)
-    with open(_lock_path(root), "a+", encoding="utf-8") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        try:
-            state = _load_state_unlocked(root)
-            cooldowns = dict(state.get("cooldowns") or {})
-            cooldowns[agent] = entry
-            _write_state_locked(root, {"v": 1, "cooldowns": cooldowns})
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    with registry.transaction(root) as current_agents, _state_lock(root):
+        if agent not in current_agents:
+            raise ValueError(f"未知 Agent：{agent}")
+        state = _load_state_unlocked(root)
+        state["cooldowns"][agent] = entry
+        _write_state_locked(root, state)
     return entry
 
 
@@ -671,18 +676,13 @@ def clear_cooldown(root: Path, agent: str) -> bool:
     """清理指定 Agent 的冷却记录。"""
     if not _state_path(root).exists():
         return False
-    with open(_lock_path(root), "a+", encoding="utf-8") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        try:
-            state = _load_state_unlocked(root)
-            cooldowns = dict(state.get("cooldowns") or {})
-            if agent not in cooldowns:
-                return False
-            cooldowns.pop(agent, None)
-            _write_state_locked(root, {"v": 1, "cooldowns": cooldowns})
-            return True
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    with _state_lock(root):
+        state = _load_state_unlocked(root)
+        if agent not in state["cooldowns"]:
+            return False
+        del state["cooldowns"][agent]
+        _write_state_locked(root, state)
+        return True
 
 
 def _is_valid_number(val: Any) -> bool:
@@ -843,21 +843,17 @@ def _custom_quota_tracks(root, agent, provider, now, live_quotas, *, background_
 def _cleanup_cooldowns(root: Path, to_clear: dict[str, str]) -> None:
     if not to_clear or not _state_path(root).exists():
         return
-    with open(_lock_path(root), "a+", encoding="utf-8") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        try:
-            state = _load_state_unlocked(root)
-            cooldowns = dict(state.get("cooldowns") or {})
-            changed = False
-            for agent, expected_rec in to_clear.items():
-                cur = cooldowns.get(agent)
-                if isinstance(cur, dict) and cur.get("recorded_at", "") == expected_rec:
-                    cooldowns.pop(agent, None)
-                    changed = True
-            if changed:
-                _write_state_locked(root, {"v": 1, "cooldowns": cooldowns})
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    with _state_lock(root):
+        state = _load_state_unlocked(root)
+        cooldowns = state["cooldowns"]
+        changed = False
+        for agent, expected_rec in to_clear.items():
+            cur = cooldowns.get(agent)
+            if isinstance(cur, dict) and cur.get("recorded_at", "") == expected_rec:
+                del cooldowns[agent]
+                changed = True
+        if changed:
+            _write_state_locked(root, state)
 
 
 def check_all(

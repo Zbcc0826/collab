@@ -307,7 +307,7 @@ def add_collaborators(root, project_id: str, collaborators: list[str]) -> dict[s
 
 
 def remove_collaborators(root, project_id: str, collaborators: list[str]) -> dict[str, Any]:
-    """从已有项目移除协作者，至少保留一名。"""
+    """从已有项目移除协作者，报告已移除和原本不在项目中的成员。"""
     if not isinstance(collaborators, list) or not collaborators:
         raise ValueError("至少选择一个要移除的协作者")
     if not isinstance(project_id, str) or not _ID_RE.fullmatch(project_id):
@@ -325,12 +325,16 @@ def remove_collaborators(root, project_id: str, collaborators: list[str]) -> dic
             raise ValueError(f"找不到项目 {project_id}")
         current = [x for x in target.get("collaborators") or [] if isinstance(x, str)]
         remaining = [x for x in current if x not in to_remove]
-        if not remaining:
+        removed = list(dict.fromkeys(x for x in current if x in to_remove))
+        if removed and not remaining:
             raise ValueError("至少保留一个协作者")
-        target["collaborators"] = remaining
-        _save(root, data)
-        result = _project_dict(target)
-    _mark_summary_dirty_if_exists(root, project_id)
+        if removed:
+            target["collaborators"] = remaining
+            _save(root, data)
+        missing = [x for x in dict.fromkeys(collaborators) if x not in current]
+        result = dict(_project_dict(target), removed=removed, missing=missing)
+    if removed:
+        _mark_summary_dirty_if_exists(root, project_id)
     return result
 
 
@@ -600,7 +604,8 @@ def render_project_summary_md(
             return f"{base}·部分完成" if schema.project_completion_state(st_val, latest_verdict) == "partial" else base
 
         if st in (None, "", "open", "pending") and dmode == "manual":
-            manual_lines.append(f"- `[{privacy_label}手动·待推进]` `{cid}` ({frm} -> {to}) {subj} | 运行：`collab run {cid}`")
+            action = f"运行：`collab run {cid}`" if call_blk.get("cli") else "由收件人处理"
+            manual_lines.append(f"- `[{privacy_label}手动·待推进]` `{cid}` ({frm} -> {to}) {subj} | {action}")
 
         if managed_runs:
             for run in managed_runs:

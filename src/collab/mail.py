@@ -333,7 +333,8 @@ def _loaded_row(
         row["is_timeout"] = schema.is_timeout_error(row["status"], message.get("exit_code"))
         row["completion_state"] = schema.project_completion_state(row["status"], latest_verdict)
         row["latest_verdict"] = latest_verdict
-        row["cli"] = call.get("cli")
+        if call.get("cli") is not None:
+            row["cli"] = call["cli"]
         row["work"] = [
             item
             for item in (

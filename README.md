@@ -33,15 +33,30 @@
 ./bin/collab agent register demo-bot --short Db --wake dispatch --join default
 
 # 2. 注册一个只读自定义脚本/CLI runner（不使用 shell，严格按 argv 模板执行）
+#    注意：runner register 仅适用于可非交互拉起的本地 CLI；桌面端 GUI / 纯聊天会话成员没有 CLI 二进制时直接跳过
 ./bin/collab runner register echo-cli \
   --argv-json '["/usr/bin/python3", "/abs/path/to/worker.py", "{prompt}"]' \
   --readonly --desc '示例自定义 CLI 执行器'
 
-# 3. 投递一条托管任务并执行（agy 为默认内置成员）
+# 3a. 投递一条托管任务并执行（agy 为默认内置成员）
 ./bin/collab post call --from agy --to demo-bot --cli echo-cli \
   --subject '首次连通测试' --prompt '请回复：协作台连通成功。'
 ./bin/collab run <上一条输出的 message_id>
+
+# 3b. 给没有 runner 的成员纯收件箱留言：省略 --cli（或 --cli none）→ 自动 dispatch_mode=manual
+#     watch --dispatch 会跳过；不需要 collab run，收件人轮询/人工查看即可
+./bin/collab post call --from coordinator --to worker \
+  --subject '桌面端成员留言' --prompt '请在会话内查阅并回复。'
 ```
+
+**新 Agent 自助接入要点**（详见 `Agent_Description/collab.md`）：
+
+- **无 runner 成员**：跳过 `runner register`；派活时省略 `--cli` / 传 `--cli none`，落为纯收件箱 `manual` 留言。
+- **可选额度**：`collab quota provider register` + `collab agent quota <id> <provider>`，见下方「双轨零 Token 额度」。
+- **头像**：成图放 `<COLLAB_ROOT>/avatars/<agent-id>.png`（也支持 `.webp`，缺失回退文字角标）；若有具备图片输出能力的执行者，可先征求用户同意后再发 `call` 请其绘制。
+- **身份迁移 / 注销**：
+  - `collab agent rename <old_id> <new_id> [--short <1-2字符>] [--name <display_name>] [--json]`：在单次加锁事务里迁移 `agents.json`、所有项目协作者、收件箱目录、历史留言收发人、默认说明文档、头像、额度快照与冷却记录，并落盘备份清单（`.collab_migrations/`）。
+  - `collab agent remove <id> [--json]`：仅允许注销没有任何历史留言的身份；存在历史留言时拒绝删除，提示改用 `agent disable` 或 `agent rename`。
 
 也可通过可编辑方式安装：
 
@@ -78,6 +93,7 @@ collab guide
 - `setup --client antigravity` 的配置路径通常由多个兼容客户端共用，默认不写入 `--agent`。安装时默认把 `--default-wait-sec 45 --max-wait-sec 50` 写入 MCP 启动参数，避开常见的 60 秒硬超时。确认独占使用时可显式加 `--agent agy`。
 - `setup --client generic` 同样默认不写入 `--agent`。MCP 启动时可通过 `--agent` 或环境变量 `COLLAB_AGENT` 锁定身份，两者均未设定时进入共享受限模式。
 - `collab mcp` / `collab setup` 均支持 `--default-wait-sec` / `--max-wait-sec`。MCP 启动参数优先于 `COLLAB_MCP_DEFAULT_WAIT_SEC` / `COLLAB_MCP_MAX_WAIT_SEC`，环境变量优先于服务内置默认值。
+- `setup --client auto` 遇到配置目录或文件软链（例如 `~/.gemini/config` 指向实际配置目录）时，会自动解析真实路径并写入，仍保留原子写入与失败回滚。
 
 ### 方式二：接入任意其他 Agent 产品（CLI / Harness / 桌面办公 Agent 等）
 
@@ -163,14 +179,14 @@ collab guide
 | `mcp [--root <dir>] [--agent <id>] [--default-wait-sec N] [--max-wait-sec N]` | 启动纯标准库本地 stdio MCP 服务（暴露上述 12 个工具） |
 | `setup --client <auto\|antigravity\|codex\|cursor\|claude\|generic\|custom\|all> [--apply] [--remove] [--default-wait-sec N] [--max-wait-sec N]` | 安全预览（默认 Dry-Run）或写入/卸载全局 `SKILL.md` 与本地 stdio MCP 配置。`--client all` 仅覆盖 antigravity/codex/cursor |
 | `agent register <id> --short <1–2 个字符> [--wake poll\|dispatch] [--join <project>] [--quota <provider>]` | 注册 Agent 收发主体（可选唤醒模式、额度提供方与一键加入项目） |
-| `agent list\|enable\|disable\|wake\|quota` | 查看 Agent 状态/额度、启停、切换唤醒模式，或绑定 `quota_provider` |
+| `agent list\|enable\|disable\|wake\|quota\|rename\|remove` | 查看 Agent 状态/额度、启停、切换唤醒模式、绑定 `quota_provider`；`rename` 单次加锁迁移身份与附属资源（备份落 `.collab_migrations/`）；`remove` 仅允许注销无历史留言的身份 |
 | `quota provider\|report\|refresh\|show` | 管理双轨「不消耗模型 token」额度提供方与本地快照（含 `provider arcs`；详见下方「双轨额度」） |
 | `runner list\|register\|remove` | 管理自定义非交互 CLI 执行器（写入 `runners.json`） |
 | `project list\|create\|members\|cwd\|rename\|archive\|unarchive\|summary` | 管理多项目、协作者名单、默认工作目录、归档与规则摘要 |
 | `project members <id> --agent <id> [--remove]` | 新增（默认）或移除（`--remove`）项目协作者 |
 | `project summary [<id>] [--refresh] [--json]` | 读取自动脱敏的 `projects/<id>/summary.md`（上限 16,384 字节）。常规读取无锁，`--refresh` 或自动重建持有独立的 `.summary.lock` |
-| `post call\|review\|reply\|file` | 投递任务调用、评价、回应评价或 JSON 留言；`post call --prompt` 自动托管 `projects/<id>/artifacts/<msg_id>/`；`call`/`review`/`reply` 可选 `--visibility project\|participants`（默认 `project`） |
-| `post call --dispatch-mode auto\|manual` | `auto`（默认）允许 `watch --dispatch` 自动执行。`manual` 跳过自动派发，待人工或显式 `run`。兼容旧值 `sync` → `auto`、`async` → `manual` |
+| `post call\|review\|reply\|file` | 投递任务调用、评价、回应评价或 JSON 留言；`post call --prompt` 自动托管 `projects/<id>/artifacts/<msg_id>/`；`call`/`review`/`reply` 可选 `--visibility project\|participants`（默认 `project`）。给无 runner 的成员可省略 `--cli`（或 `--cli none`），自动按 `dispatch_mode=manual` 投递纯收件箱留言 |
+| `post call --dispatch-mode auto\|manual` | `auto`（默认）允许 `watch --dispatch` 自动执行。`manual` 跳过自动派发，待人工或显式 `run`。兼容旧值 `sync` → `auto`、`async` → `manual`。省略/`none` 的 `--cli` 亦落为 `manual` |
 | `context --project <id> --agent <id>` | 输出按收发分栏与线程折叠的压缩上下文；支持 `--thread`、`--kind`、`--since`、`--search`、`--load` |
 | `list` / `show` / `check` | 查询留言、查看完整 JSON 信封或仅校验格式 |
 | `run <id> [--detach] [--force] [--expected-run-id <run_id>] [--idempotency-key <key>] [--no-feedback]` | 单并发安全执行 `call`。`--detach` 预占位并拉起后台 Worker 后立即返回 JSON。`--force` 可重跑并覆盖产出，`--no-feedback` 关闭自动脱敏 `report` 回执。`--worker` / `--run-id` 为内部入口，勿手动调用 |
@@ -268,9 +284,21 @@ EOF
 ./bin/collab quota refresh cursor-cli --json
 ```
 
-### 无沙箱启动警告
+### 无沙箱启动警告与沙箱受限客户端接力模式
 
-**不要**在受限/离线终端沙箱内启动长驻的 `collab overlay start`，也不要在沙箱内直接跑会联网的 `collab run`（`codex` / `cursor-cli`）。子进程会继承 OS 沙箱对回环/网络的阻断，导致本机 Hub 额度（如 `agy` 实时额度）读空或外部 CLI 调用失败。请始终在**未沙箱**的宿主机 shell 启动 `collab overlay start`；外部 CLI Agent 通过宿主机 collab MCP（`collab_run`）或未沙箱的 runner 派发。
+**不要**在受限/离线终端沙箱内启动长驻的 `collab overlay start`，也不要在沙箱内直接跑会联网或需要读取主目录凭据的 `collab run`（`codex` / `cursor-cli`）。子进程会继承 OS 沙箱对回环/网络或主目录（如 `~/.codex`、`~/.cursor`、`~/.local/bin`）的阻断，导致本机 Hub 额度读空、触发 `PermissionError` 或目标 CLI 误报「未登录」。
+
+当发起方 Agent 运行在受限桌面端沙箱（仅授权部分工作区目录，且 MCP 客户端单次 RPC 时限较短，如 15–20 秒）时，采用**「沙箱内投递 → 宿主机终端异步拉起 → 沙箱内审阅验收」**模式：
+
+1. **沙箱内投递工单**：发起方正常调用 `collab_post_call`（或 `collab post call`）把任务写入目标收件箱（可并行派发互不冲突的工单）。
+2. **向用户提供宿主机终端命令**：明确列出每条工单 ID、目标执行者与任务简述，并给出可直接复制执行的命令块（若此前曾试跑失败则加 `--force`）：
+   ```zsh
+   <COLLAB_ROOT>/bin/collab run --detach [--force] <call_id_1>   # <target_1>: <任务简述>
+   <COLLAB_ROOT>/bin/collab run --detach [--force] <call_id_2>   # <target_2>: <任务简述>
+   ```
+3. **沙箱内短等待跟进与验收**：用户在未沙箱的宿主机终端拉起后，发起方使用 `collab_wait(id, run_id, wait_sec=0..10)` 轮询进度（避免超过桌面端 MCP 超时），完工后用 `collab_pickup` 查收并审阅 `git diff`、投递 `collab_post_review`。
+
+日常启动 `collab overlay start` 也请始终在**未沙箱**的宿主机 shell 执行。
 
 ---
 
@@ -344,11 +372,12 @@ COLLAB_API_MODEL="fast-chat-v1" \
 
 ## 群聊浮层与 macOS 原生托盘外壳
 
-浮层是绑定 `127.0.0.1` 的本地 HUD，以状态观察为主，同时提供中止任务、项目管理和交付跟进确认等受控写操作。`GET` 校验 `Host` 以及请求提供的 `Origin`，写接口要求 `Host` 与 `Origin` 严格同源。生命周期由单属主 `.collab_overlay.pid` 管理（同根目录仅允许一个 daemon）。
+浮层是绑定 `127.0.0.1` 的本地 HUD，以状态观察为主，同时提供中止任务、项目管理和交付跟进确认等受控写操作。`GET` 校验 `Host` 以及请求提供的 `Origin`，写接口要求 `Host` 与 `Origin` 严格同源。生命周期由单属主 `.collab_overlay.pid` 管理（同根目录仅允许一个 daemon）；该文件存储的是 **JSON 元数据**（含 `pid`、`port`、`host`、`root`），而非纯数字 PID。查看状态请用 `collab overlay status`（在受限沙箱无法执行 `ps` 时也会通过本地回环 `/api/health` 辅助核验）。
 
 - **启动本地 Web 浮层**（须在未沙箱宿主机 shell；见上方「无沙箱启动警告」）：
   ```zsh
   ./bin/collab overlay start --port 18790
+  ./bin/collab overlay status
   ```
 - **HUD 概览**：两行顶栏（窄窗仍保留可见的 `COLLAB` 品牌）+ Split-Prism 图标跟随**当前项目最新一条 `call`** 的状态（idle / busy / err），并与单色 macOS 菜单栏图标同步；通道条支持双轨额度悬停卡与详情弹窗（`cycles` / `budget`、过期/探针异常提示、进度条）。
 - **主要能力简述**：
@@ -358,7 +387,7 @@ COLLAB_API_MODEL="fast-chat-v1" \
   - 多轮次交付抽屉（切换 `run_id`、脱敏预览、复制查收提示、标记已跟进）
   - 项目规则摘要弹窗（`GET /api/summary`）
   - 受控写接口示例：`POST /api/cancel`、`POST /api/followup`、`POST /api/projects`、`POST /api/projects/update`；只读预览：`GET /api/preview`、`GET /api/messages` 等
-- 服务端直接支持请求 `.png` 和 `.webp`，优先读取 `<COLLAB_ROOT>/avatars/`（工作区私有头像），其次读取包内 `src/collab/overlay/assets/`。请勿将私有头像放到外层仓库的 `overlay/assets/`。
+- **头像放置**：成图放在 `<COLLAB_ROOT>/avatars/<agent-id>.png`（也支持 `.webp`）；服务端优先读取该工作区私有目录，其次读取包内 `src/collab/overlay/assets/`。缺失时浮层回退彩色文字角标。若协作台内存在具备图片输出能力的执行者，可在**先征求用户同意后**向其发 `call` 请求帮忙绘制专属头像。请勿将私有头像放到外层仓库的 `overlay/assets/`。
 - 当前 `ui.html` 默认请求 `<id>.png`（文件名转小写，`cursor-cli` 对应 `cursor.png`），加载失败时回退到彩色文字角标。
 - **打包 macOS 原生置顶透明浮层（需要 Xcode CLI Tools）**：
   ```zsh

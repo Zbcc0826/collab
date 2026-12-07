@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-import threading
 import unittest
 import unittest.mock
 import urllib.request
@@ -13,6 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from collab import availability, cli, mail, projects, pulse, registry, runners, schema, watch
+from collab._test_http import loopback_http
 from collab.overlay import server as overlay_server
 
 
@@ -288,11 +288,7 @@ class Stage3Case(unittest.TestCase):
         self.assertEqual(projects.get_project(self.root, alpha["id"])["name"], "新名字")
 
         # HTTP: GET /api/projects, GET /api/inbox-pulse?project=..., POST /api/projects/update
-        srv = overlay_server.OverlayServer(self.root, port=0, quiet=True)
-        port = srv.server_address[1]
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
-        try:
+        with loopback_http(overlay_server.make_handler_class(self.root, quiet=True)) as port:
             base = f"http://127.0.0.1:{port}"
             req = urllib.request.Request(
                 f"{base}/api/projects/update",
@@ -318,9 +314,6 @@ class Stage3Case(unittest.TestCase):
             with urllib.request.urlopen(f"{base}/api/inbox-pulse?project=default", timeout=5) as resp:
                 pulse_payload = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(pulse_payload["project"], "default")
-        finally:
-            srv.shutdown()
-            srv.server_close()
 
         # 已归档项目禁止新投递，但仍可读历史上下文，也可取消归档
         with self.assertRaises(ValueError):

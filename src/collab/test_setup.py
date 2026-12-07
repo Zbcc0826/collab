@@ -185,15 +185,16 @@ class SetupClientTests(unittest.TestCase):
             setup_client.run_setup(self.root, clients=["claude"], home=self.home, apply=True)
         self.assertEqual(broken_json_path.read_text(encoding="utf-8"), "{broken json")
 
-        # Reject symlink target files
-        outside = self.base / "outside.md"
-        outside.write_text("do not touch", encoding="utf-8")
+        # Reject a symlink whose target is not a regular file.
+        outside = self.base / "outside.fifo"
+        os.mkfifo(outside)
         sym_skill = self.home / ".agents/skills/collab/SKILL.md"
         sym_skill.parent.mkdir(parents=True, exist_ok=True)
         sym_skill.symlink_to(outside)
         with self.assertRaises(ValueError):
             setup_client.run_setup(self.root, clients=["generic"], home=self.home, apply=True)
-        self.assertEqual(outside.read_text(encoding="utf-8"), "do not touch")
+        self.assertTrue(outside.is_fifo())
+        self.assertTrue(sym_skill.is_symlink())
 
     def test_cli_subprocess_setup_json_and_generic_client(self) -> None:
         env = dict(os.environ)
@@ -243,6 +244,40 @@ class SetupClientTests(unittest.TestCase):
         self.assertEqual([t["agent"] for t in r_det["targets"]], [None, "codex"])
         self.assertFalse((self.home / ".cursor").exists())
         self.assertFalse((self.home / ".claude").exists())
+
+    def test_auto_resolves_config_directory_and_file_symlinks(self) -> None:
+        config_dir = self.base / "shared config"
+        config_dir.mkdir()
+        real_file = self.base / "actual settings.json"
+        real_file.write_text('{"mcpServers":{"other":{"command":"echo"}}}', encoding="utf-8")
+        config_link = self.home / ".gemini/config"
+        config_link.parent.mkdir()
+        config_link.symlink_to(config_dir, target_is_directory=True)
+        file_link = config_dir / "mcp_config.json"
+        file_link.symlink_to(real_file)
+
+        for remove in (False, True):
+            result = setup_client.run_setup(self.root, clients=["auto"], home=self.home, apply=True, remove=remove)
+            target, = result["targets"]
+            self.assertEqual(target["client"], "antigravity")
+            actions = {action["kind"]: action for action in target["actions"]}
+            self.assertEqual(actions["mcp"]["path"], str(real_file.resolve()))
+            config = json.loads(real_file.read_text(encoding="utf-8"))["mcpServers"]
+            self.assertIn("other", config)
+            self.assertEqual("collab" in config, not remove)
+            self.assertEqual((config_dir / "skills/collab/SKILL.md").exists(), not remove)
+            self.assertTrue(config_link.is_symlink())
+            self.assertTrue(file_link.is_symlink())
+
+    def test_auto_rejects_circular_config_symlinks(self) -> None:
+        config = self.home / ".gemini/config"
+        config.parent.mkdir()
+        other = config.with_name("other")
+        config.symlink_to(other)
+        other.symlink_to(config)
+        with self.assertRaisesRegex(ValueError, "循环符号链接"):
+            setup_client.run_setup(self.root, clients=["auto"], home=self.home, apply=True)
+        self.assertEqual(set(config.parent.iterdir()), {config, other})
 
     def test_custom_client_json_and_toml_install_and_remove(self) -> None:
         custom_skill = self.home / ".my-agent/skills/collab/SKILL.md"
@@ -407,7 +442,7 @@ class SetupClientTests(unittest.TestCase):
                 self.assertEqual(set(self.home.rglob("*")), {broken.parent, broken})
                 self.assertEqual(broken.read_text(encoding="utf-8"), config)
 
-    def test_custom_targets_stay_under_home_and_reject_any_symlink(self) -> None:
+    def test_custom_targets_stay_under_home_after_resolving_symlinks(self) -> None:
         outside = self.base / "other"
         outside.mkdir()
         inside = self.home / "inside"
@@ -417,7 +452,7 @@ class SetupClientTests(unittest.TestCase):
         (inside / "file-link").symlink_to(outside / "not-yet-created")
         cases = (
             outside / "mcp.json", Path("../other/mcp.json"), Path("out-link/sub/mcp.json"),
-            Path("inside/in-link/mcp.json"), Path("inside/file-link"), self.home,
+            Path("inside/file-link"), self.home,
         )
         for target in cases:
             with self.subTest(target=target), self.assertRaises(ValueError):
@@ -429,6 +464,11 @@ class SetupClientTests(unittest.TestCase):
             )
         self.assertEqual(list(outside.iterdir()), [])
         self.assertFalse((inside / "SKILL.md").exists())
+        setup_client.run_setup(
+            self.root, clients=["custom"], mode="mcp", home=self.home, apply=True,
+            mcp_config=Path("inside/in-link/mcp.json"),
+        )
+        self.assertIn("collab", json.loads((inside / "mcp.json").read_text())["mcpServers"])
 
     def test_parent_swapped_after_preflight_cannot_redirect_write(self) -> None:
         cursor = self.home / ".cursor"

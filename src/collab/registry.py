@@ -6,10 +6,13 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import stat
+import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from datetime import datetime, timezone
 from pathlib import Path
 
 _active = ContextVar("registry_transaction", default=None)
@@ -19,6 +22,7 @@ CURSOR_CLI_ID = "cursor-cli"
 DEFAULTS = {CURSOR_CLI_ID: "Cu", "codex": "Cx", "agy": "Ag", "gemini": "Ge"}
 WAKE_MODES = ("poll", "dispatch")
 DEFAULT_WAKE_MODE = "poll"
+_AGENT_ID_RE = re.compile(r"[a-z][a-z0-9_-]{1,31}")
 _BASE_KEYS = {"id", "short_name", "display_name", "cli_doc", "quota_provider", "enabled"}
 _ALL_KEYS = _BASE_KEYS | {"wake_mode"}
 
@@ -120,12 +124,12 @@ def record(agent, short, name=None, doc=None, quota="none", wake_mode=DEFAULT_WA
                 enabled=True, wake_mode=wake_mode)
 
 
-def validate(root, row):
+def validate(root, row, *, existing=False):
     from collab import quota
 
     if (not isinstance(row, dict) or set(row) not in (_BASE_KEYS, _ALL_KEYS)
             or not all(isinstance(row[k], str) for k in row if k != "enabled")
-            or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", row["id"])
+            or not _AGENT_ID_RE.fullmatch(row["id"])
             or not 1 <= len(row["short_name"].strip()) <= 2
             or len(row["short_name"]) > 2 or not row["short_name"].isprintable()
             or not row["display_name"].strip() or not row["display_name"].isprintable()
@@ -133,9 +137,14 @@ def validate(root, row):
             or row.get("wake_mode", DEFAULT_WAKE_MODE) not in WAKE_MODES
             or type(row["enabled"]) is not bool):
         raise ValueError("Agent 注册字段无效")
-    doc = safe_path(root, row["cli_doc"])
-    if doc.suffix.lower() != ".md" or (doc.exists() and not doc.is_file()):
-        raise ValueError("说明文档必须是 Markdown 文件")
+    default_doc = f"Agent_Description/{row['id']}.md"
+    if existing and row["cli_doc"] == default_doc:
+        # 已注册的默认说明路径只是元数据。迁移时单独检查实际文件。
+        safe_path(root, "Agent_Description")
+    else:
+        doc = safe_path(root, row["cli_doc"])
+        if doc.suffix.lower() != ".md" or (doc.exists() and not doc.is_file()):
+            raise ValueError("说明文档必须是 Markdown 文件")
     safe_path(root, f"inbox/{row['id']}")
 
 
@@ -284,7 +293,7 @@ def transaction(root):
             write_json(path, rows)
         agents = {}
         for row in rows:
-            validate(root, row)
+            validate(root, row, existing=True)
             if row["id"] in agents:
                 raise ValueError("Agent ID 重复")
             row.setdefault("wake_mode", DEFAULT_WAKE_MODE)
@@ -323,6 +332,275 @@ def set_enabled(root, agent, enabled):
             raise ValueError("未知 Agent")
         agents[agent]["enabled"] = enabled
         write_json(root / "agents.json", list(agents.values()))
+
+
+def _agent_assets(root, agent_id, *, include_doc):
+    from collab import quota
+
+    doc = f"Agent_Description/{agent_id}.md"
+    names = [
+        f"avatars/{agent_id}.png",
+        f"avatars/{agent_id}.webp",
+        f"{quota.SNAPSHOT_DIRNAME}/{agent_id}.json",
+    ]
+    if include_doc:
+        names.insert(0, doc)
+    for name in names:
+        relative = Path(name)
+        yield safe_path(root, relative.parent) / relative.name
+
+
+def _path_mode(path):
+    try:
+        return path.lstat().st_mode
+    except FileNotFoundError:
+        return 0
+
+
+def _inbox_json_files(root):
+    inbox = safe_path(root, "inbox")
+    if not inbox.exists():
+        return
+    for folder in sorted(inbox.iterdir()):
+        if stat.S_ISDIR(_path_mode(folder)):
+            yield from sorted(folder.glob("*.json"))
+
+
+def _cooldown_update(root, agent_id, new_id=None):
+    from collab import availability
+
+    path = availability._state_path(root)
+    try:
+        with public_file(path, encoding="utf-8") as stream:
+            state = json.load(stream)
+    except FileNotFoundError:
+        return {}
+    cooldowns = state.get("cooldowns") if isinstance(state, dict) else None
+    if not isinstance(cooldowns, dict):
+        raise ValueError("Agent 冷却记录格式无效")
+    if agent_id not in cooldowns:
+        return {}
+    entry = cooldowns.pop(agent_id)
+    if new_id is not None:
+        cooldowns[new_id] = entry
+    return {path: state}
+
+
+def _apply_agent_changes(root, updates, *, moves=(), removals=(), replace_targets=()):
+    """发布已校验的变更，发生写入或移动错误时按相反顺序恢复。"""
+    with tempfile.TemporaryDirectory(prefix=".collab-agent-", dir=root) as tmp, ExitStack() as rollback:
+        scratch = Path(tmp)
+        for index, (path, content) in enumerate(updates.items()):
+            if path.exists():
+                original = scratch / str(index)
+                shutil.copy2(path, original)
+                write_json(path, content)
+                rollback.callback(os.replace, original, path)
+            else:
+                write_json(path, content)
+                rollback.callback(path.unlink)
+        for index, (source, target) in enumerate(moves):
+            target_mode = _path_mode(target)
+            if target_mode:
+                if target not in replace_targets or not stat.S_ISREG(target_mode):
+                    raise ValueError(f"迁移目标已存在：{target}")
+                original = scratch / f"target-{index}"
+                shutil.copy2(target, original)
+                source.replace(target)
+                rollback.callback(os.replace, original, target)
+            else:
+                source.rename(target)
+            rollback.callback(target.rename, source)
+        for index, path in enumerate(removals):
+            stashed = scratch / f"removed-{index}"
+            path.rename(stashed)
+            rollback.callback(stashed.rename, path)
+        rollback.pop_all()
+
+
+def _rename_message(message, old_id, new_id):
+    changed = False
+    for key in ("from", "to", "acked_by", "followup_acked_by"):
+        if message.get(key) == old_id:
+            message[key] = new_id
+            changed = True
+    runs = message.get("runs")
+    if isinstance(runs, list):
+        for run in runs:
+            if isinstance(run, dict) and run.get("acked_by") == old_id:
+                run["acked_by"] = new_id
+                changed = True
+    return changed
+
+
+def rename_agent(root, old_id, new_id, *, short_name=None, display_name=None):
+    from collab import availability, projects, quota, runners, schema
+
+    with transaction(root) as agents, ExitStack() as locks:
+        if old_id not in agents:
+            raise ValueError(f"未知 Agent：{old_id}")
+        if not isinstance(new_id, str) or not _AGENT_ID_RE.fullmatch(new_id):
+            raise ValueError(f"Agent ID 无效：{new_id}")
+        if new_id == old_id:
+            raise ValueError("新 Agent ID 必须与原 ID 不同")
+        if new_id == LEGACY_CURSOR_ID:
+            raise ValueError(f"Agent ID {new_id} 保留用于旧版 {CURSOR_CLI_ID} 身份迁移")
+        if new_id in agents:
+            raise ValueError(f"Agent 已注册：{new_id}")
+        inbox = safe_path(root, "inbox")
+        source_inbox, target_inbox = inbox / old_id, inbox / new_id
+        if _path_mode(target_inbox):
+            raise ValueError(f"inbox/{new_id} 已存在，无法迁入")
+        inbox_mode = _path_mode(source_inbox)
+        if inbox_mode and not stat.S_ISDIR(inbox_mode):
+            raise ValueError(f"inbox/{old_id} 必须是普通目录")
+
+        row = agents[old_id]
+        updated = dict(row, id=new_id)
+        if short_name is not None:
+            updated["short_name"] = short_name
+        if display_name is not None:
+            updated["display_name"] = display_name
+        default_doc = row["cli_doc"] == f"Agent_Description/{old_id}.md"
+        if default_doc:
+            updated["cli_doc"] = f"Agent_Description/{new_id}.md"
+        validate(root, updated, existing=True)
+
+        moves = [(source_inbox, target_inbox)] if inbox_mode else []
+        quota_target = root / quota.SNAPSHOT_DIRNAME / f"{new_id}.json"
+        for source, target in zip(
+            _agent_assets(root, old_id, include_doc=default_doc),
+            _agent_assets(root, new_id, include_doc=default_doc),
+        ):
+            if stat.S_ISREG(_path_mode(source)) and (target == quota_target or not _path_mode(target)):
+                moves.append((source, target))
+
+        migrated_messages = []
+        message_updates = {}
+        affected = set()
+        for path in _inbox_json_files(root):
+            message = schema.load_message(path)
+            changed = _rename_message(message, old_id, new_id)
+            if message.get("kind") == "call" and (changed or path.parent == source_inbox):
+                message = locks.enter_context(runners._locked_message(path, root=root))
+                token = message.get("run_token")
+                if token:
+                    in_progress = message.get("status") in ("starting", "running", "cancelling")
+                    if in_progress or runners._owner_status(path, token, root=root) is runners._OwnerStatus.ACTIVE:
+                        raise ValueError(f"留言 {path.stem} 正在执行，请在运行结束后改名")
+                changed = _rename_message(message, old_id, new_id)
+            if changed:
+                message_updates[path] = message
+                migrated_messages.append(message.get("id") or path.stem)
+            if changed or path.parent == source_inbox:
+                affected.add(projects.project_of(message))
+
+        data = projects._load(root)
+        original_projects = {}
+        for project in data["projects"]:
+            if not isinstance(project, dict) or old_id not in (project.get("collaborators") or []):
+                continue
+            pid = project["id"]
+            original_projects[pid] = dict(project)
+            project["collaborators"] = list(dict.fromkeys(
+                new_id if member == old_id else member for member in project["collaborators"]
+            ))
+            affected.add(pid)
+        affected_projects = [
+            original_projects.get(project["id"], project) for project in data["projects"]
+            if isinstance(project, dict) and project.get("id") in affected
+        ]
+
+        agents_path = safe_path(root, "agents.json")
+        with public_file(agents_path, encoding="utf-8") as stream:
+            original_agent = next(item for item in json.load(stream) if item["id"] == old_id)
+        migrations = safe_path(root, ".collab_migrations")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        manifest = migrations / f"{stamp}-rename-{old_id}-to-{new_id}.json"
+        moved_files = {str(source.relative_to(root)): str(target.relative_to(root)) for source, target in moves}
+        result = {
+            "old_id": old_id,
+            "new_id": new_id,
+            "migrated_messages": migrated_messages,
+            "updated_projects": list(original_projects),
+            "moved_files": moved_files,
+            "backup_manifest": str(manifest),
+        }
+        with availability._state_lock(root):
+            cooldown = _cooldown_update(root, old_id, new_id)
+            with directory_fd(migrations, create=True):
+                pass
+            updates = {
+                manifest: dict(result, agent_before=original_agent, affected_projects=affected_projects),
+                agents_path: [updated if aid == old_id else agent for aid, agent in agents.items()],
+            }
+            if original_projects:
+                updates[safe_path(root, projects.FILENAME)] = data
+            _apply_agent_changes(
+                root, {**updates, **message_updates, **cooldown},
+                moves=moves, replace_targets=(quota_target,),
+            )
+        agents.clear()
+        agents.update((agent["id"], agent) for agent in updates[agents_path])
+    for pid in sorted(affected):
+        schema.mark_summary_dirty(root, pid)
+    return result
+
+
+def remove_agent(root, agent_id):
+    from collab import availability, projects, schema
+
+    with transaction(root) as agents:
+        if agent_id not in agents:
+            raise ValueError(f"未知 Agent：{agent_id}")
+        folder = safe_path(root, f"inbox/{agent_id}")
+        folder_mode = _path_mode(folder)
+        if folder_mode and not stat.S_ISDIR(folder_mode):
+            raise ValueError(f"inbox/{agent_id} 必须是普通目录")
+        for path in _inbox_json_files(root):
+            if path.parent != folder:
+                message = schema.load_message(path)
+                if agent_id not in (message.get("from"), message.get("to")):
+                    continue
+            raise ValueError(
+                f"Agent {agent_id} 存在历史留言，禁止删除。请改用 collab agent disable {agent_id} "
+                f"或 collab agent rename {agent_id} <new_id>"
+            )
+
+        data = projects._load(root)
+        updated_projects = []
+        for project in data["projects"]:
+            if not isinstance(project, dict) or agent_id not in (project.get("collaborators") or []):
+                continue
+            pid = project["id"]
+            remaining = [member for member in project["collaborators"] if member != agent_id]
+            if not remaining:
+                raise ValueError(f"删除 Agent {agent_id} 会使项目 {pid} 没有协作者，请先添加其他成员")
+            project["collaborators"] = remaining
+            updated_projects.append(pid)
+
+        default_doc = agents[agent_id]["cli_doc"] == f"Agent_Description/{agent_id}.md"
+        removed_files = [
+            path for path in _agent_assets(root, agent_id, include_doc=default_doc)
+            if stat.S_IFMT(_path_mode(path)) in (stat.S_IFREG, stat.S_IFLNK)
+        ]
+        if folder.is_dir() and not any(folder.iterdir()):
+            removed_files.insert(0, folder)
+        updates = {safe_path(root, "agents.json"): [row for aid, row in agents.items() if aid != agent_id]}
+        if updated_projects:
+            updates[safe_path(root, projects.FILENAME)] = data
+        with availability._state_lock(root):
+            cooldown = _cooldown_update(root, agent_id)
+            _apply_agent_changes(root, {**updates, **cooldown}, removals=removed_files)
+        del agents[agent_id]
+    for pid in updated_projects:
+        schema.mark_summary_dirty(root, pid)
+    return {
+        "id": agent_id,
+        "updated_projects": updated_projects,
+        "removed_files": [str(path.relative_to(root)) for path in removed_files],
+        "removed_cooldown": bool(cooldown),
+    }
 
 
 def set_quota_provider(root, agent, provider_id):

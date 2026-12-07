@@ -64,7 +64,7 @@ def cmd_post_file(path: Path) -> int:
 
 
 def cmd_post_call(args: argparse.Namespace) -> int:
-    """投递一条调用 CLI 的留言。"""
+    """投递一条可绑定 runner 的留言。"""
     call: dict[str, Any] = {
         "cli": args.cli,
         "overwrite": args.overwrite,
@@ -79,11 +79,11 @@ def cmd_post_call(args: argparse.Namespace) -> int:
         call["prompt"] = args.prompt
     if args.cwd:
         call["cwd"] = args.cwd
-    if args.sandbox:
+    if args.sandbox is not None:
         call["sandbox"] = args.sandbox
-    if args.mode:
+    if args.mode is not None:
         call["mode"] = args.mode
-    if args.model:
+    if args.model is not None:
         call["model"] = args.model
     if getattr(args, "dispatch_mode", None):
         call["dispatch_mode"] = args.dispatch_mode
@@ -423,9 +423,13 @@ def cmd_project(args: argparse.Namespace) -> int:
     if args.project_command == "members":
         if args.remove:
             updated = projects.remove_collaborators(root, args.id, args.agent)
+            removed = ",".join(updated["removed"]) or "none"
+            missing = ",".join(updated["missing"]) or "none"
+            remaining = ",".join(updated["collaborators"])
+            print(f"{args.id} removed={removed} missing={missing} remaining={remaining}")
         else:
             updated = projects.add_collaborators(root, args.id, args.agent)
-        print(",".join(updated["collaborators"]))
+            print(",".join(updated["collaborators"]))
         return 0
     if args.project_command == "cwd":
         updated = projects.set_cwd(root, args.id, None if args.clear else args.cwd)
@@ -911,6 +915,15 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     agent.add_parser("list").add_argument("--json", action="store_true")
     for action in ("enable", "disable"):
         agent.add_parser(action).add_argument("id")
+    rename = agent.add_parser("rename", help="迁移 Agent 身份及其历史留言")
+    rename.add_argument("old_id")
+    rename.add_argument("new_id")
+    rename.add_argument("--short")
+    rename.add_argument("--name")
+    rename.add_argument("--json", action="store_true")
+    remove = agent.add_parser("remove", help="删除没有历史留言的 Agent")
+    remove.add_argument("id")
+    remove.add_argument("--json", action="store_true")
     wake_parser = agent.add_parser("wake", help="设置 Agent 唤醒模式（poll 或 dispatch）")
     wake_parser.add_argument("id")
     wake_parser.add_argument("mode", choices=registry.WAKE_MODES)
@@ -925,10 +938,11 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     post_file = post_sub.add_parser("file", help="投递一份 JSON 留言")
     post_file.add_argument("path", type=Path)
 
-    call = post_sub.add_parser("call", help="声明调用某个 CLI")
+    call = post_sub.add_parser("call", help="投递任务或纯收件箱留言")
     _add_common(call)
     available_clis = adapters.all_runnable_clis(_root()) if load_custom_clis else adapters.BUILTIN_CLIS
-    call.add_argument("--cli", required=True, choices=available_clis)
+    call.add_argument("--cli", required=False, choices=(*available_clis, "none"),
+                      help="执行通道；省略或传 none 则仅投递收件箱")
     call.add_argument("--input", help="任务文件绝对路径（省略时使用 --prompt 或 --body 托管写入）")
     call.add_argument("--output", help="标准输出写入的绝对路径（省略时自动分配到项目托管目录）")
     call.add_argument("--prompt", help="内联任务内容（省略 --input 时写入项目托管附件）")
@@ -944,7 +958,7 @@ def build_parser(*, load_custom_clis: bool = True) -> argparse.ArgumentParser:
     call.add_argument(
         "--dispatch-mode",
         choices=("auto", "manual", "sync", "async"),
-        help="派发策略：auto（默认，允许 watch --dispatch 自动执行）或 manual（跳过自动执行，待人工/显式 run 推进）",
+        help="派发策略：有 runner 时默认 auto；纯收件箱仅支持 manual，由收件人处理",
     )
     call.add_argument("--overwrite", action="store_true", help="允许 run 覆盖已有产出")
     call.add_argument("--force", action="store_true", help="目标 Agent 暂不可用时仍强制投递")
@@ -1171,6 +1185,22 @@ def main(argv: list[str] | None = None) -> int:
                     registry.register(root, row)
                     for pid in join_projects:
                         projects.add_collaborators(root, pid, [args.id])
+                joined = f" joined={','.join(join_projects)}" if join_projects else ""
+                print(f"{args.id} registered{joined}")
+            elif args.action == "rename":
+                result = registry.rename_agent(root, args.old_id, args.new_id, short_name=args.short, display_name=args.name)
+                if args.json:
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
+                else:
+                    print(f"{args.old_id} renamed to {args.new_id} messages={len(result['migrated_messages'])} "
+                          f"projects={len(result['updated_projects'])} backup={result['backup_manifest']}")
+            elif args.action == "remove":
+                result = registry.remove_agent(root, args.id)
+                if args.json:
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
+                else:
+                    print(f"{args.id} removed projects={len(result['updated_projects'])} "
+                          f"files={len(result['removed_files'])}")
             elif args.action == "wake":
                 updated = registry.set_wake_mode(root, args.id, args.mode)
                 print(f"{updated['id']} wake_mode={updated['wake_mode']}")
@@ -1211,7 +1241,9 @@ def main(argv: list[str] | None = None) -> int:
                             row["cli_doc"],
                         )
             else:
-                registry.set_enabled(root, args.id, args.action == "enable")
+                enabled = args.action == "enable"
+                registry.set_enabled(root, args.id, enabled)
+                print(f"{args.id} {'enabled' if enabled else 'disabled'}")
             return 0
         if args.command == "quota":
             return cmd_quota(args)

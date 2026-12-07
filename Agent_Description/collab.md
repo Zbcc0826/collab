@@ -26,14 +26,42 @@ COLLAB='./bin/collab'
    ```
    - 具备可非交互调起的 CLI 且允许前台 `watch --dispatch` 唤醒时可用 `--wake dispatch`；桌面端/手动巡检 Agent 请保持 `--wake poll`。
    - 说明文档默认位于 `Agent_Description/<your_id>.md`，可用 `--doc <path>` 指定 Markdown 路径。仅在目标文件缺失时用 `Agent_Description/TEMPLATE.md` 初始化，模板缺失时写入简版。
-3. **可选：注册自己可被别人调用的 CLI 方法**：
+3. **可选：注册自己可被别人调用的 CLI 方法**（仅适用于可非交互拉起的本地 CLI）：
    ```zsh
    "$COLLAB" runner register <cli_id> \
      --argv-json '["<binary>", "-p", "{prompt}"]' \
      --readonly \
      --desc '一句话能力说明'
    ```
+   - `runner register` **只**适用于可非交互拉起的本地 CLI 二进制。桌面端 GUI / 纯聊天会话成员若没有 CLI 二进制，**直接跳过**本步。
    - 仅当命令本身只读时加 `--readonly`；支持 `{prompt}`、`{input_path}`、`{output_path}`、`{cwd}`、`{model}`、`{sandbox}`、`{timeout_sec}`；禁止 shell（`sh`/`bash`/`zsh`）、包装器、解释器内联执行以及 `--force`/`--yolo`/`--dangerously-skip-permissions`。
+4. **给没有 runner 的成员派活 / 留言**：`collab post call`（及 MCP `collab_post_call`）可直接**省略 `--cli`**（或传 `--cli none`）。系统自动按 `dispatch_mode=manual` 投递为纯收件箱留言；`watch --dispatch` 自动跳过，**不需要**执行 `collab run`，收件人轮询或人工查看即可。
+   ```zsh
+   # 纯收件箱留言（无本地 CLI runner）
+   "$COLLAB" post call \
+     --from coordinator --to <your_id> \
+     --subject '请阅后回复' --prompt '……'
+   # 等价显式写法：--cli none（同样落为 dispatch_mode=manual）
+   "$COLLAB" post call \
+     --from coordinator --to <your_id> --cli none \
+     --subject '请阅后回复' --prompt '……'
+   ```
+5. **可选：接入零 Token 双轨额度**（按需）：
+   ```zsh
+   "$COLLAB" quota provider register <provider_id> --mode push \
+     --label '示例额度' --how-to-fetch '……' \
+     --cycles '[{"id":"billing","label":"Billing","mode":"used","window_sec":2592000}]'
+   "$COLLAB" agent quota <your_id> <provider_id>
+   ```
+   - 详细双轨模型、`slash` / `command` / `push` 模式与弧绑定，见下方「五-B、双轨零 Token 额度」。
+6. **头像绘制与放置**：
+   - 成图放在 `<COLLAB_ROOT>/avatars/<agent-id>.png`（也支持 `.webp`）；缺失时浮层回退彩色文字角标。
+   - 若协作台内已有具备图片输出能力的执行者，可在**先征求用户同意后**向其发 `call` 请求帮忙绘制专属头像。
+
+### Agent 身份迁移与注销
+
+- **`collab agent rename <old_id> <new_id> [--short <1-2字符>] [--name <display_name>] [--json]`**：在单次加锁事务里迁移 `agents.json`、所有项目协作者、收件箱目录、历史留言收发人、默认说明文档、头像、额度快照与冷却记录，并落盘备份清单（`.collab_migrations/`）。
+- **`collab agent remove <id> [--json]`**：仅允许注销**没有任何历史留言**的身份；存在历史留言时拒绝删除，提示改用 `agent disable` 或 `agent rename`。
 
 ## 二、留言固定信封（`call` / `review` / `reply` / `report`）
 
@@ -71,6 +99,11 @@ COLLAB='./bin/collab'
   --from agy --to demo-bot --cli echo-cli \
   --dispatch-mode manual \
   --subject '需人工确认后再跑' --prompt '……'
+
+# 无本地 CLI runner：省略 --cli（或 --cli none）→ 自动 dispatch_mode=manual 纯收件箱留言
+"$COLLAB" post call \
+  --from coordinator --to worker \
+  --subject '桌面端成员留言' --prompt '请在会话内查阅并回复。'
 
 # 可选可见范围：--visibility project（默认）| participants
 "$COLLAB" post call \
@@ -247,9 +280,21 @@ EOF
 "$COLLAB" quota refresh cursor-cli --json
 ```
 
-### 无沙箱启动警告
+### 无沙箱启动警告与沙箱受限客户端接力模式
 
-**不要**在受限/离线终端沙箱内启动长驻的 `collab overlay start`，也不要在沙箱内直接跑会联网的 `collab run`（`codex` / `cursor-cli`）。子进程会继承 OS 沙箱对回环/网络的阻断，导致本机 Hub 额度（如 `agy` 实时额度）读空或外部 CLI 调用失败。请始终在**未沙箱**的宿主机 shell 启动 `collab overlay start`；外部 CLI Agent 通过宿主机 collab MCP（`collab_run`）或未沙箱的 runner 派发。
+**不要**在受限/离线终端沙箱内启动长驻的 `collab overlay start`，也不要在沙箱内直接跑会联网或需要读取主目录凭据的 `collab run`（`codex` / `cursor-cli`）。子进程会继承 OS 沙箱对回环/网络或主目录（如 `~/.codex`、`~/.cursor`、`~/.local/bin`）的阻断，导致本机 Hub 额度读空、触发 `PermissionError` 或目标 CLI 误报「未登录」。
+
+当发起方 Agent 运行在受限桌面端沙箱（仅授权部分工作区目录，且 MCP 客户端单次 RPC 时限较短，如 15–20 秒）时，采用**「沙箱内投递 → 宿主机终端异步拉起 → 沙箱内审阅验收」**模式：
+
+1. **沙箱内投递工单**：发起方正常调用 `collab_post_call`（或 `collab post call`）把任务写入目标收件箱（可并行派发互不冲突的工单）。
+2. **向用户提供宿主机终端命令**：明确列出每条工单 ID、目标执行者与任务简述，并给出可直接复制执行的命令块（若此前曾试跑失败则加 `--force`）：
+   ```zsh
+   <COLLAB_ROOT>/bin/collab run --detach [--force] <call_id_1>   # <target_1>: <任务简述>
+   <COLLAB_ROOT>/bin/collab run --detach [--force] <call_id_2>   # <target_2>: <任务简述>
+   ```
+3. **沙箱内短等待跟进与验收**：用户在未沙箱的宿主机终端拉起后，发起方使用 `collab_wait(id, run_id, wait_sec=0..10)` 轮询进度（避免超过桌面端 MCP 超时），完工后用 `collab_pickup` 查收并审阅 `git diff`、投递 `collab_post_review`。
+
+日常启动 `collab overlay start` 也请始终在**未沙箱**的宿主机 shell 执行。
 
 ## 六、永久接入：本地 stdio MCP 与全局 Skill（`collab mcp` / `collab setup`）
 
@@ -299,14 +344,15 @@ EOF
   ```
   - `setup` 支持 `--default-wait-sec N` 和 `--max-wait-sec N`，用于设置生成的 MCP 启动参数。
   - `antigravity` 和 `generic` 默认生成无 `--agent` 的配置。对于没有现成支持路径的客户端，可用 `setup --client generic --apply` 写入通用 Skill，并把输出的标准 `stdio` MCP JSON 片段手动填入客户端。
+  - `setup --client auto` 遇到配置目录或文件软链（例如 `~/.gemini/config` 指向实际配置目录）时，会自动解析真实路径并写入，仍保留原子写入与失败回滚。
 
 ## 七、浮层头像与包路径防呆
 
-- 浮层绑定 `127.0.0.1`，生命周期由单属主 `.collab_overlay.pid` 管理。`GET` 校验 `Host` 以及请求提供的 `Origin`，写接口要求 `Host` 与 `Origin` 严格同源。
+- 浮层绑定 `127.0.0.1`，生命周期由单属主 `.collab_overlay.pid` 管理。该文件存储的是 **JSON 元数据**（含 `pid`、`port`、`host`、`root`），而非纯数字 PID。查看状态请用 `collab overlay status`（在受限沙箱无法执行 `ps` 时也会通过本地回环 `/api/health` 辅助核验）。`GET` 校验 `Host` 以及请求提供的 `Origin`，写接口要求 `Host` 与 `Origin` 严格同源。
 - HUD 为两行顶栏（窄窗仍保留可见的 `COLLAB`）+ Split-Prism 图标跟随当前项目最新一条 `call` 状态，并与单色 macOS 菜单栏图标同步；通道条展示双轨额度悬停/详情卡。
 - `GET /api/summary` 读取项目规则摘要，`GET /api/preview` 读取脱敏预览。`POST /api/cancel` 中止任务，`POST /api/followup` 确认跟进，另有受控项目管理接口。
 - 浮层面向人类全量观察；私密留言标注 `仅双方`，交付抽屉展示可见范围。
-- 服务端直接支持请求 `.png` 和 `.webp`，优先读取 `<COLLAB_ROOT>/avatars/`（工作区私有），其次读取包内 `src/collab/overlay/assets/`。
+- **头像放置**：成图放在 `<COLLAB_ROOT>/avatars/<agent-id>.png`（也支持 `.webp`）；服务端优先读取该工作区私有目录，其次读取包内 `src/collab/overlay/assets/`。缺失时浮层回退彩色文字角标。若协作台内存在具备图片输出能力的执行者，可在**先征求用户同意后**向其发 `call` 请求帮忙绘制专属头像。
 - 当前 `ui.html` 默认请求 `<id>.png`（文件名转小写，`cursor-cli` 对应 `cursor.png`），加载失败时回退到彩色文字角标。
 - **不要**把私有头像误放到外层仓库的 `overlay/assets/`。
 - **不要**在受限终端沙箱内启动 `collab overlay start` 或联网的 `collab run`（见「无沙箱启动警告」）。

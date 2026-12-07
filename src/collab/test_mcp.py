@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 from collab import adapters, cli, helper_models, mail, mcp_server, projects, registry, runners, schema
+from collab._test_http import loopback_http
 
 
 def _encode_content_length(payload: dict[str, Any]) -> bytes:
@@ -834,11 +835,7 @@ class McpServerTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 return
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
+        with loopback_http(Handler) as port:
             with tempfile.TemporaryDirectory() as priv_tmp:
                 priv_resolved = Path(priv_tmp).resolve()
                 os.chmod(priv_resolved, 0o700)
@@ -857,11 +854,6 @@ class McpServerTests(unittest.TestCase):
                 self.assertFalse(res["isError"], msg=res)
                 self.assertIn("pong secret=***", res["structuredContent"]["text"])
                 self.assertNotIn(secret_key, res["structuredContent"]["text"])
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
-
     def test_locked_mode_allows_project_reads_and_restricts_controls(self) -> None:
         projects.ensure_default(self.root)
         private_proj = projects.create_project(self.root, "私密项目", ["codex", "cursor-cli"])["id"]

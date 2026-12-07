@@ -111,8 +111,11 @@ def _find_standard_bin(name: str, fallback: str) -> str:
         Path("/opt/homebrew/bin") / name,
         Path("/usr/local/bin") / name,
     ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
     return fallback
 
 
@@ -1070,6 +1073,9 @@ def cursor_result_text(stdout: str) -> tuple[str, bool]:
     return text, is_error
 
 
+_NO_RUNNER_ERROR = "该工单未绑定可执行 CLI（纯收件箱/manual 留言），请由收件人人工或轮询处理，无需执行 collab run"
+
+
 def execute_call(
     call: dict[str, Any],
     *,
@@ -1082,7 +1088,9 @@ def execute_call(
     sleeper: Sleeper = time.sleep,
 ) -> tuple[int, str, str]:
     """执行 call，返回退出码、标准输出和标准错误。"""
-    cli = call["cli"]
+    cli = call.get("cli")
+    if cli is None:
+        raise ValueError(_NO_RUNNER_ERROR)
     timeout = int(call["timeout_sec"])
     if cli == "codex":
         prompt = prompt_from_input(Path(call["input_path"]))
@@ -1576,6 +1584,8 @@ def preclaim_run(
     path, observed = schema.find_message(root, message_id)
     if observed.get("kind") == "call" and isinstance(observed.get("call"), dict):
         obs_call = observed["call"]
+        if obs_call.get("cli") is None:
+            raise ValueError(_NO_RUNNER_ERROR)
         schema.require_under_home(Path(obs_call["input_path"]))
         schema.require_under_home(Path(obs_call["output_path"]))
         schema.require_under_home(Path(obs_call["cwd"]))
@@ -1593,6 +1603,9 @@ def preclaim_run(
         proj_id = projects.project_of(msg)
         if msg.get("kind") != "call":
             raise ValueError("只有 kind=call 的留言可以执行")
+        call = msg["call"]
+        if call.get("cli") is None:
+            raise ValueError(_NO_RUNNER_ERROR)
 
         if idempotency_key is not None:
             idem_map = msg.get("idempotency_keys")
@@ -1606,7 +1619,6 @@ def preclaim_run(
                     "message": dict(msg),
                 }
 
-        call = msg["call"]
         if reject_manual and schema.normalize_dispatch_mode(call.get("dispatch_mode")) == "manual":
             raise ManualDispatchError()
 

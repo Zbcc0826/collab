@@ -204,9 +204,22 @@ def validate_call(
     if not isinstance(raw, dict):
         raise ValueError("call 必须是对象")
     cli = raw.get("cli")
-    if cli not in RUNNABLE_CLIS and (root is None or not isinstance(cli, str) or adapters.get_runner(root, cli) is None):
-        allowed_clis = adapters.all_runnable_clis(root) if root is not None else RUNNABLE_CLIS
-        raise ValueError(f"cli 只能是 {'、'.join(allowed_clis)}")
+    dispatch = raw.get("dispatch_mode")
+    if cli in (None, "", "none"):
+        cli = None
+        if dispatch is None or (isinstance(dispatch, str) and not dispatch.strip()):
+            dispatch = "manual"
+        dispatch_mode = normalize_dispatch_mode(dispatch, strict=True)
+        if dispatch_mode != "manual":
+            raise ValueError("未绑定 runner 的 call 仅支持 manual 派发模式")
+        if any(raw.get(key) is not None for key in ("sandbox", "mode", "model")):
+            raise ValueError("未绑定 runner 的 call 不能指定执行器参数 sandbox、mode 或 model")
+    else:
+        if cli not in RUNNABLE_CLIS:
+            allowed_clis = adapters.all_runnable_clis(root) if root is not None else RUNNABLE_CLIS
+            if cli not in allowed_clis:
+                raise ValueError(f"cli 只能是 {'、'.join(allowed_clis)}")
+        dispatch_mode = normalize_dispatch_mode(dispatch, strict=True)
     input_path = _optional_path(raw.get("input_path"), "input_path", must_exist=not allow_missing_input, kind="file")
     if not input_path:
         raise ValueError("call 必须给出 input_path")
@@ -231,8 +244,8 @@ def validate_call(
         else:
             cwd = str(Path(input_path).parent)
         cwd = str(require_under_home(Path(cwd)))
-    sandbox = raw.get("sandbox") or "read-only"
-    if sandbox not in SANDBOXES:
+    sandbox = (raw.get("sandbox") or "read-only") if cli is not None else None
+    if cli is not None and sandbox not in SANDBOXES:
         raise ValueError(f"sandbox 只能是 {' 或 '.join(SANDBOXES)}")
     mode = raw.get("mode")
     if mode == "":
@@ -264,7 +277,6 @@ def validate_call(
     overwrite = raw.get("overwrite")
     if overwrite not in (None, False, True):
         raise ValueError("overwrite 必须是布尔值")
-    dispatch_mode = normalize_dispatch_mode(raw.get("dispatch_mode"), strict=True)
     return {
         "cli": cli,
         "input_path": input_path,

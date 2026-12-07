@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from contextlib import suppress
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -580,7 +581,23 @@ def _pid_alive(pid: int) -> bool:
         return exc.errno == errno.EPERM
 
 
-def _inspect_overlay_pid(pid: int, root: Path | None = None) -> str:
+def _overlay_health_matches(root: Path, port: int) -> bool:
+    try:
+        connection = HTTPConnection(DEFAULT_HOST, resolve_port(port), timeout=0.5)
+        try:
+            connection.request("GET", "/api/health")
+            response = connection.getresponse()
+            if response.status != 200:
+                return False
+            data = json.loads(response.read(4097))
+        finally:
+            connection.close()
+        return isinstance(data, dict) and data.get("ok") is True and data.get("workspace") == str(root.resolve())
+    except (OSError, HTTPException, ValueError):
+        return False
+
+
+def _inspect_overlay_pid(pid: int, root: Path | None = None, port: int | None = None) -> str:
     """区分浮层进程、无关进程、已退出进程与无法检查的进程。"""
     if pid <= 0 or not _pid_alive(pid):
         return "dead"
@@ -593,10 +610,15 @@ def _inspect_overlay_pid(pid: int, root: Path | None = None) -> str:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
+        cmd = ""
+    else:
+        cmd = proc.stdout.strip() if proc.returncode == 0 else ""
+    if not cmd:
+        if not _pid_alive(pid):
+            return "dead"
+        if root is not None and port is not None and _overlay_health_matches(root, port):
+            return "match"
         return "unknown"
-    cmd = proc.stdout.strip()
-    if proc.returncode != 0 or not cmd:
-        return "unknown" if _pid_alive(pid) else "dead"
     if not ("collab" in cmd and "overlay" in cmd and "serve" in cmd):
         return "mismatch"
     if root is not None:
@@ -761,7 +783,7 @@ def status_overlay_daemon(root: Path) -> int:
     except (OSError, ValueError):
         print("PID 文件损坏。")
         return 1
-    status = _inspect_overlay_pid(pid, resolved_root) if pid > 0 else "dead"
+    status = _inspect_overlay_pid(pid, resolved_root, port=port) if pid > 0 else "dead"
     if status == "match":
         print(f"collab-overlay running (pid={pid}, url=http://{DEFAULT_HOST}:{port})")
     elif status == "unknown":
