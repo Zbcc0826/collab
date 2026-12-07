@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from collab import mail, mcp_server, projects, registry, schema
+from collab import mail, mcp_server, projects, pulse, registry, schema
 from collab.overlay import data as overlay_data
 
 
@@ -133,6 +133,41 @@ class PickupTests(unittest.TestCase):
         self.assertEqual(self.mcp_pickup(id=stored["id"], include_output=False)["delivery_state"], "awaiting_pickup")
         self.review(stored)
         self.assert_pickup_cards()
+
+    def test_cancelled_calls_excluded_from_pickup(self) -> None:
+        single = self.make_call("Cancelled single", "cancelled")
+        rerun = self.make_call("Cancelled rerun", "error", "cancelled")
+        for call in (single, rerun):
+            self.assertEqual(schema.project_delivery_state(call), "none")
+        payload = overlay_data.build_messages_payload(self.root)
+        self.assert_pickup_cards(payload=payload)
+        self.assertEqual(payload["pickup_counts_by_from"], {})
+        self.assertEqual(payload["delivery_counts"]["awaiting_pickup"], 0)
+        by_id = {row["id"]: row for row in payload["messages"] if row["kind"] == "call"}
+        for call in (single, rerun):
+            self.assertEqual(by_id[call["id"]]["delivery_state"], "none")
+        pickup_all = self.mcp_pickup()
+        self.assertEqual(pickup_all["pending_pickups"], [])
+        mcp_context = self.mcp.call_tool("collab_context", {"kind": "call"})
+        self.assertFalse(mcp_context["isError"], mcp_context)
+        self.assertGreaterEqual(len(mcp_context["structuredContent"]["recent_deliveries"]), 3)
+        for call in (single, rerun):
+            detail = self.mcp_pickup(id=call["id"], include_output=False)
+            self.assertEqual(detail["delivery_state"], "none")
+            self.assertFalse(detail["can_ack"])
+        context = mail.build_context(self.root, "default", "agy", kind="call")
+        for row in context["timeline"]:
+            self.assertNotIn("待查收", row["status_label"])
+            self.assertEqual(row["delivery_state"], "none")
+        summary = projects.read_project_summary(self.root, "default", refresh=True)["text"]
+        actions, recent = summary.split("## Recent Deliveries", 1)
+        self.assertIn("- 当前无待查收、运行中或待处理线程。", actions)
+        self.assertNotIn("待 agy 查收", actions)
+        self.assertNotIn("待查收", recent)
+        self.assertIn(f"[历史 · cancelled]` `{single['id']}`", recent)
+        self.assertIn(f"[历史 · cancelled]` `{rerun['id']}`", recent)
+        events = pulse.check_pulse(self.root, agent="agy")["changes"]
+        self.assertFalse(any(ev.get("event") == "entered_awaiting_pickup" for ev in events))
 
     def test_historical_accept_projects_without_mutating_the_call(self) -> None:
         accepted = self.make_call("Old accepted", "done")

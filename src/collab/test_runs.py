@@ -131,7 +131,7 @@ class TicketBRunsTests(unittest.TestCase):
         cancelled = runners.cancel_call(self.root, msg["id"], "取消占位", run_id=run1)
         self.assertEqual(cancelled["status"], "cancelled")
         self.assertEqual(schema.get_run_record(cancelled, run1)["status"], "cancelled")
-        self.assertEqual(schema.project_delivery_state(cancelled), "awaiting_pickup")
+        self.assertEqual(schema.project_delivery_state(cancelled), "none")
 
         # 另一条工单：验证过期占位回收与撤销后迟到 worker 拒绝执行
         msg2 = self._post_call()

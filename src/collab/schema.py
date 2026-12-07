@@ -461,6 +461,8 @@ def project_delivery_state(
     run_status = target.get("status")
     if run_status in ("starting", "running", "cancelling"):
         return "running_async"
+    if run_status == "cancelled":
+        return "none"
     if run_status in TERMINAL_STATUSES:
         acked = target.get("acked_at")
         if not acked and runs and target.get("run_id") == runs[-1].get("run_id"):

@@ -396,7 +396,7 @@ class WorktreeTests(unittest.TestCase):
                 self.assertNotIn("changed=", line)
                 self.assertNotIn("ahead=", line)
 
-        marker = "<!-- collab summary format v4 -->"
+        marker = projects._SUMMARY_FORMAT_MARKER
         self.assertIn(marker, summary["text"])
         Path(summary["path"]).write_text(
             summary["text"].replace(marker, "<!-- collab summary format v3 -->"), encoding="utf-8",

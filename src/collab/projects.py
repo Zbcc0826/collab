@@ -30,7 +30,7 @@ _ID_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
 SUMMARY_FILENAME = "summary.md"
 _SUMMARY_VISIBILITY_MARKER = "<!-- collab summary visibility v1 -->"
-_SUMMARY_FORMAT_MARKER = "<!-- collab summary format v4 -->"
+_SUMMARY_FORMAT_MARKER = "<!-- collab summary format v5 -->"
 SUMMARY_DIRTY_FILENAME = ".summary.dirty"
 SUMMARY_LOCK_FILENAME = ".summary.lock"
 SUMMARY_MAX_BYTES = 16_384
@@ -685,7 +685,11 @@ def render_project_summary_md(
                         f"- `[{privacy_label}后台异步运行中 · {rst}]` `{cid}` (run=`{rid}`) {frm} -> {to}: {subj}{wt_tag}"
                     )
                 if rst in schema.TERMINAL_STATUSES:
-                    tag = "已查收" if dstate == "picked_up" else ("待查收" if is_latest else "历史")
+                    tag = (
+                        "已查收"
+                        if dstate == "picked_up"
+                        else ("待查收" if (is_latest and dstate == "awaiting_pickup") else "历史")
+                    )
                     line = (
                         f"- `[{privacy_label}{tag} · {status_tag}]` `{cid}` (run=`{rid}`, snap=`{snap}`) {frm} -> {to}: {subj}{wt_tag}"
                         + activity

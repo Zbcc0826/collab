@@ -650,6 +650,13 @@ def collect_delivery_views(
                         str(run.get("run_id") or ""),
                     )
                     active_rows.append((key, brief))
+                elif run.get("status") in schema.TERMINAL_STATUSES:
+                    key = (
+                        str(run.get("finished_at") or msg.get("finished_at") or msg.get("created_at") or ""),
+                        msg_id,
+                        str(run.get("run_id") or ""),
+                    )
+                    recent_rows.append((key, brief))
         elif msg.get("status") in schema.TERMINAL_STATUSES:
             brief = format_run_brief(msg, None, viewer=caller, is_locked=is_locked)
             key = (
@@ -1924,7 +1931,9 @@ class CollabMCPServer:
         delivery_state = schema.project_delivery_state(message, run_rec)
         exec_timeout = int((message.get("call") or {}).get("timeout_sec") or schema.DEFAULT_TIMEOUT)
         log_path = (run_rec or {}).get("runner_log_path") or runner_log_path
-        next_action = "pickup" if actual_status in schema.TERMINAL_STATUSES else "wait"
+        next_action = "pickup" if delivery_state == "awaiting_pickup" else (
+            "none" if actual_status in schema.TERMINAL_STATUSES else "wait"
+        )
         hint = (
             f"任务仍在后台执行（status={actual_status}，wait_sec={wait_sec:g}s 到期已安全转异步）；"
             f"请调用 collab_wait(id={message['id']!r}"
