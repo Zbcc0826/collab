@@ -75,6 +75,111 @@ _BACKGROUND_TOOLS = _WAIT_TOOLS + _API_TOOLS
 CANCEL_WAIT_NOTE = (
     "客户端取消等待 ≠ 中止任务；如需强制中止后台执行请调用 collab_cancel(id, run_id) 或点击浮层「中止」按钮。"
 )
+# 含 collab_memory_record / collab_memory_resolve 后的固定工具数
+MCP_TOOL_COUNT = 14
+# MCP context 文本通道中项目记忆摘要的字数上限（structuredContent 仍保留完整 query 结果）
+_MEMORY_CONTEXT_TEXT_MAX_CHARS = 4_000
+
+
+def resolve_call_project_for_memory(
+    root: Path,
+    *,
+    project: str | None,
+    relates_to: str | None,
+) -> str:
+    """解析内联派单实际工单项目，与 schema._resolve_project(call, 无 target) 对齐。
+
+    省略 project 时从 relates_to 继承；显式 project 与关联留言冲突时提前拒绝，
+    避免用 default 误 brief 后把其他项目记忆写入继承工单。
+    """
+    related = schema._find_related_message(root, relates_to) if relates_to else None
+    if project in (None, ""):
+        if related is not None:
+            return projects.project_of(related)
+        return projects.DEFAULT_ID
+    if not isinstance(project, str):
+        raise ValueError("project 必须是字符串")
+    if related is not None and projects.project_of(related) != project:
+        raise ValueError("relates_to 必须指向同一个项目里的留言")
+    return project
+
+
+def compose_call_prompt_with_memory(
+    root: Path,
+    *,
+    project: str,
+    agent: str,
+    prompt: str | None,
+    body: str,
+    memory_refs: Sequence[str] | None,
+    has_external_input: bool,
+) -> str | None:
+    """把已确认决定快照内联进派单 prompt；与外部 input 文件互斥。
+
+    调用方须先传入 resolve_call_project_for_memory 得到的实际项目。
+    无 memory_refs 时原样返回 prompt（可为 None）。有 refs 时直接 memory.brief
+   （不经 query 再解析），在派单当下固化文本到托管 input.md。
+    """
+    refs = [item.strip() for item in (memory_refs or ()) if isinstance(item, str) and item.strip()]
+    if not refs:
+        return prompt
+    if has_external_input:
+        raise ValueError(
+            "memory refs 需要随内联正文自动附加决定快照，不能与外部 input 文件同时使用；"
+            "请改用内联 prompt / body（CLI: --prompt 或 --body）"
+        )
+    from collab import memory
+
+    base = prompt if (isinstance(prompt, str) and prompt.strip()) else (body or "")
+    if not str(base).strip():
+        raise ValueError("携带 memory refs 派单时必须提供内联 prompt 或 body")
+    brief = memory.brief(root, project, agent, refs)
+    if not isinstance(brief, str) or not brief.strip():
+        raise ValueError("memory.brief 未返回可用的决定快照文本")
+    composed = str(base).rstrip() + "\n\n" + brief.strip()
+    return composed if composed.endswith("\n") else composed + "\n"
+
+
+def format_memory_context_text(memory_payload: Any, *, max_chars: int = _MEMORY_CONTEXT_TEXT_MAX_CHARS) -> str:
+    """把 memory.query 结果收成有界可读文本，供只消费 content[].text 的客户端。"""
+    if not isinstance(memory_payload, dict):
+        return ""
+    max_chars = max(256, int(max_chars))
+
+    def _one_line(item: dict[str, Any]) -> str:
+        kind = str(item.get("kind") or ("message" if item.get("is_message") else "record"))
+        status = str(item.get("status") or "").strip()
+        ident = str(item.get("id") or "")
+        body = str(item.get("text") or "").replace("\n", " ").strip()
+        head = f"- {kind}"
+        if status:
+            head += f" {status}"
+        if ident:
+            head += f" {ident}"
+        if body:
+            head += f": {body}"
+        return head
+
+    lines: list[str] = []
+    if "items" in memory_payload:
+        items = memory_payload.get("items") or []
+        if not isinstance(items, list):
+            items = []
+        total = memory_payload.get("total", len(items))
+        project = memory_payload.get("project") or ""
+        header = f"[项目记忆] project={project} total={total} showing={len(items)}"
+        lines.append(header)
+        for item in items:
+            if isinstance(item, dict):
+                lines.append(_one_line(item))
+    else:
+        # ref 展开：单条记录
+        lines.append("[项目记忆] " + _one_line(memory_payload).lstrip("- ").strip())
+
+    text = "\n".join(lines).strip()
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 1].rstrip() + "…"
 
 
 class RpcFrameError(Exception):
@@ -1074,6 +1179,8 @@ class CollabMCPServer:
             "collab_pickup": self._tool_pickup,
             "collab_cancel": self._tool_cancel,
             "collab_api_chat": self._tool_api_chat,
+            "collab_memory_record": self._tool_memory_record,
+            "collab_memory_resolve": self._tool_memory_resolve,
         }
 
     def _instructions(self) -> str:
@@ -1093,13 +1200,16 @@ class CollabMCPServer:
             f"Collab local multi-agent mailbox MCP server for workspace '{self.root}' "
             f"(wait_budget default={self.default_wait_sec:g}s, max={self.max_wait_sec:g}s). "
             f"{identity}"
-            "12-tool unified workflow: dispatch via collab_post_call -> start and bounded-wait via collab_run; "
+            f"{MCP_TOOL_COUNT}-tool unified workflow: dispatch via collab_post_call -> start and bounded-wait via collab_run; "
             "if it returns delivery_mode='async_escalated' with run_id, follow up with read-only collab_wait; "
             "retrieve deliverables across sessions with collab_pickup (read-only by default, paginate with run_id+snapshot_id+offset_chars), "
             "and confirm delivery ONLY via explicit collab_pickup(id, run_id, snapshot_id, ack=true) in a locked initiator session. "
             "Specify dispatch_mode='manual' on collab_post_call when human pre-approval is required before execution "
             "(background watch --dispatch skips 'manual' calls). "
             "Omit cli to deliver an inbox-only task for the recipient to handle. "
+            "Project memory: query via collab_context include_memory/memory_search/memory_ref; "
+            "locked-only writes via collab_memory_record / collab_memory_resolve; "
+            "pass memory_refs on collab_post_call to snapshot decisions into managed input. "
             f"{CANCEL_WAIT_NOTE}"
         )
 
@@ -1134,7 +1244,8 @@ class CollabMCPServer:
                 "description": (
                     "Read a compressed, thread-folded project timeline and bounded pending_pickups/recent_deliveries from an agent's perspective "
                     "(locked to --agent when bound; shared mode requires explicit agent and allows project 'default' only); "
-                    "pass load=[message_ids] for readable messages to expand full bodies and safe workspace excerpts."
+                    "pass load=[message_ids] for readable messages to expand full bodies and safe workspace excerpts. "
+                    "Optional memory_* / include_memory params query project memory without changing the legacy timeline when omitted."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -1147,6 +1258,24 @@ class CollabMCPServer:
                         "kind": {"type": "string", "enum": list(schema.KINDS)},
                         "since": {"type": "string", "description": "YYYY-MM-DD or ISO8601 timestamp."},
                         "search": {"type": "string", "description": "Keyword filter across subject/body/tags/inputs."},
+                        "include_memory": {
+                            "type": "boolean",
+                            "description": "When true, attach memory.query overview (active decisions/candidates) under structuredContent.memory.",
+                        },
+                        "memory_search": {
+                            "type": "string",
+                            "description": "Optional project-memory keyword search (Chinese bigrams supported by memory module).",
+                        },
+                        "memory_ref": {
+                            "type": "string",
+                            "description": "Optional memory record id to expand via memory.query(ref=...).",
+                        },
+                        "memory_limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 80,
+                            "description": "Optional limit for memory.query (default 12).",
+                        },
                     },
                     "additionalProperties": False,
                 },
@@ -1219,6 +1348,14 @@ class CollabMCPServer:
                         "tags": {"type": "array", "items": {"type": "string"}},
                         "overwrite": {"type": "boolean", "default": False},
                         "force": {"type": "boolean", "default": False},
+                        "memory_refs": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Optional confirmed decision ids; snapshots via memory.brief into managed input at post time. "
+                                "Incompatible with external input files — use inline prompt/body."
+                            ),
+                        },
                     },
                     "required": ["to", "subject"],
                     "additionalProperties": False,
@@ -1394,6 +1531,58 @@ class CollabMCPServer:
                     "idempotentHint": False,
                     "openWorldHint": True,
                 },
+            },
+            {
+                "name": "collab_memory_record",
+                "description": (
+                    "Write a project memory source or candidate record (locked --agent sessions only). "
+                    "Uses the same collab.memory.record implementation as CLI `collab memory record`."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project": {"type": "string", "default": projects.DEFAULT_ID},
+                        "kind": {"type": "string", "enum": ["source", "candidate"]},
+                        "text": {"type": "string", "description": "Source quote or candidate decision text."},
+                        "source": {
+                            "type": "string",
+                            "description": "Required for candidate: same-project source record id or public message id.",
+                        },
+                        "supersedes": {
+                            "type": "string",
+                            "description": "Optional current active decision id this candidate intends to replace.",
+                        },
+                        "agent": {
+                            "type": "string",
+                            "description": "Must match locked --agent when provided; shared mode cannot write memory.",
+                        },
+                    },
+                    "required": ["kind", "text"],
+                    "additionalProperties": False,
+                },
+                "annotations": _write_hint(),
+            },
+            {
+                "name": "collab_memory_resolve",
+                "description": (
+                    "Confirm or reject a candidate memory record (locked --agent sessions only; typically the candidate author). "
+                    "Uses collab.memory.resolve."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project": {"type": "string", "default": projects.DEFAULT_ID},
+                        "ref": {"type": "string", "description": "Candidate memory record id."},
+                        "verdict": {"type": "string", "enum": ["confirm", "reject"]},
+                        "agent": {
+                            "type": "string",
+                            "description": "Must match locked --agent when provided; shared mode cannot write memory.",
+                        },
+                    },
+                    "required": ["ref", "verdict"],
+                    "additionalProperties": False,
+                },
+                "annotations": _write_hint(),
             },
         ]
 
@@ -1614,6 +1803,16 @@ class CollabMCPServer:
                 lines.append(f"  - {row['alias']} -> {row['model_id']} ({row['base_url']}, key={row['key_ref']})")
         return _tool_ok("\n".join(lines), guide)
 
+    def _want_memory_query(self, args: dict[str, Any]) -> bool:
+        """未带任何 memory 参数时保持旧 context 行为。"""
+        if _optional_str(args, "memory_search") or _optional_str(args, "memory_ref"):
+            return True
+        if "memory_limit" in args:
+            return True
+        if "include_memory" in args:
+            return _optional_bool(args, "include_memory", default=False)
+        return False
+
     def _tool_context(self, args: dict[str, Any]) -> dict[str, Any]:
         project = _optional_str(args, "project") or projects.DEFAULT_ID
         agent, is_locked = self._resolve_caller(args, "agent")
@@ -1661,6 +1860,22 @@ class CollabMCPServer:
         payload["recent_deliveries_total"] = len(recent)
         payload["recent_deliveries_has_more"] = len(recent) > _MAX_GUIDE_RECENT_DELIVERIES
         payload["cancel_wait_note"] = CANCEL_WAIT_NOTE
+        memory_text = ""
+        if self._want_memory_query(args):
+            from collab import memory
+
+            mem_limit = args.get("memory_limit", 12)
+            if mem_limit is not None and (not isinstance(mem_limit, int) or isinstance(mem_limit, bool)):
+                raise ValueError("memory_limit 必须是整数")
+            payload["memory"] = memory.query(
+                self.root,
+                project,
+                agent,
+                search=_optional_str(args, "memory_search"),
+                ref=_optional_str(args, "memory_ref"),
+                limit=int(mem_limit) if mem_limit is not None else 12,
+            )
+            memory_text = format_memory_context_text(payload["memory"])
         if pending:
             top = [
                 f"[待查收 {len(pending)} 条] 请调用 collab_pickup 读取成果："
@@ -1668,7 +1883,11 @@ class CollabMCPServer:
                 "",
             ]
             payload["digest"] = "\n".join(top) + payload["digest"]
-        return _tool_ok(payload["digest"], payload)
+        text_out = payload["digest"]
+        if memory_text:
+            # digest 保持时间线原样；text 通道追加有界记忆，供无 structuredContent 的客户端
+            text_out = f"{text_out.rstrip()}\n\n{memory_text}\n"
+        return _tool_ok(text_out, payload)
 
     def _tool_list_messages(self, args: dict[str, Any]) -> dict[str, Any]:
         caller, is_locked = self._resolve_caller(args, "agent")
@@ -1728,6 +1947,58 @@ class CollabMCPServer:
                 data["output_preview"] = _read_safe_output(self.root, out_path, limit=max_chars)
         return _tool_ok(json.dumps(_redact_obj(data), ensure_ascii=False, allow_nan=False, indent=2), data)
 
+    def _require_locked_memory_writer(self, args: dict[str, Any]) -> str:
+        """记忆写入仅允许锁定身份会话，禁止共享模式代写。"""
+        if not self.default_agent:
+            raise PermissionError(
+                "共享 MCP 会话禁止写入项目记忆；请使用绑定 --agent 的独占会话调用 "
+                "collab_memory_record / collab_memory_resolve，或改用本机 CLI `collab memory`"
+            )
+        agent, is_locked = self._resolve_caller(args, "agent")
+        if not is_locked:
+            raise PermissionError("仅锁定身份 MCP 会话可写入项目记忆")
+        return agent
+
+    def _tool_memory_record(self, args: dict[str, Any]) -> dict[str, Any]:
+        from collab import memory
+
+        agent = self._require_locked_memory_writer(args)
+        project = _optional_str(args, "project") or projects.DEFAULT_ID
+        self._require_project_scope(project, agent, True)
+        kind = _require_str(args, "kind")
+        text = args.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text 必须是非空字符串")
+        result = memory.record(
+            self.root,
+            project,
+            agent,
+            kind=kind,
+            text=text,
+            source=_optional_str(args, "source"),
+            supersedes=_optional_str(args, "supersedes"),
+        )
+        rec_id = result.get("id") if isinstance(result, dict) else None
+        return _tool_ok(f"memory recorded {rec_id or ''}".strip(), result if isinstance(result, dict) else {"result": result})
+
+    def _tool_memory_resolve(self, args: dict[str, Any]) -> dict[str, Any]:
+        from collab import memory
+
+        agent = self._require_locked_memory_writer(args)
+        project = _optional_str(args, "project") or projects.DEFAULT_ID
+        self._require_project_scope(project, agent, True)
+        result = memory.resolve(
+            self.root,
+            project,
+            agent,
+            ref=_require_str(args, "ref"),
+            verdict=_require_str(args, "verdict"),
+        )
+        return _tool_ok(
+            f"memory resolve {args.get('ref')} -> {args.get('verdict')}",
+            result if isinstance(result, dict) else {"result": result},
+        )
+
     def _tool_post_call(self, args: dict[str, Any]) -> dict[str, Any]:
         sender, is_locked = self._resolve_caller(args, "sender")
         to = _require_str(args, "to")
@@ -1741,6 +2012,26 @@ class CollabMCPServer:
         if prompt is not None and not isinstance(prompt, str):
             raise ValueError("prompt 必须是字符串")
         body = _optional_str(args, "body") or ""
+        memory_refs = _optional_str_list(args, "memory_refs")
+        relates_to = _optional_str(args, "relates_to")
+        related = schema._find_related_message(self.root, relates_to) if relates_to is not None else None
+        if related is not None:
+            self._require_message_access(related, sender, is_locked, allow_project_read=True, action="关联")
+        # 与 schema 继承规则对齐后再 brief，禁止误用 default 把其他项目记忆带入
+        resolved_project = resolve_call_project_for_memory(
+            self.root,
+            project=project,
+            relates_to=relates_to,
+        )
+        prompt = compose_call_prompt_with_memory(
+            self.root,
+            project=resolved_project,
+            agent=sender,
+            prompt=prompt,
+            body=body,
+            memory_refs=memory_refs,
+            has_external_input=False,
+        )
         force = _optional_bool(args, "force", default=False)
         timeout_sec = args.get("timeout_sec", schema.DEFAULT_TIMEOUT)
         call_block: dict[str, Any] = {
@@ -1768,11 +2059,7 @@ class CollabMCPServer:
             "body": body,
             "call": call_block,
         }
-        relates_to = _optional_str(args, "relates_to")
         if relates_to is not None:
-            related = schema._find_related_message(self.root, relates_to)
-            if related is not None:
-                self._require_message_access(related, sender, is_locked, allow_project_read=True, action="关联")
             raw["relates_to"] = relates_to
         if "visibility" in args:
             raw["visibility"] = args["visibility"]

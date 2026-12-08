@@ -313,11 +313,15 @@ class WorktreeTests(unittest.TestCase):
         self.assertIn("路径不能经过符号链接", self.command("worktree", "cleanup", call_id, "--force", expected_code=2))
         self.assertTrue(real_path.is_dir())
 
-    def test_mcp_posts_worktree_with_exactly_twelve_tools(self) -> None:
+    def test_mcp_posts_worktree_with_exactly_fourteen_tools(self) -> None:
         repo = self.init_repo()
         server = mcp_server.CollabMCPServer(self.root, default_agent="test-sender")
         definitions = server.tool_definitions()
-        self.assertEqual(len(definitions), 12)
+        # 工具数目与 MCP_TOOL_COUNT 对齐，并覆盖新增 memory 工具可见性
+        self.assertEqual(len(definitions), mcp_server.MCP_TOOL_COUNT)
+        names = [tool["name"] for tool in definitions]
+        self.assertIn("collab_memory_record", names)
+        self.assertIn("collab_memory_resolve", names)
         post_tool = next(tool for tool in definitions if tool["name"] == "collab_post_call")
         props = post_tool["inputSchema"]["properties"]
         self.assertEqual(props["worktree"]["type"], "boolean")

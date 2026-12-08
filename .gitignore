@@ -4,6 +4,8 @@ projects/
 work/
 agents.json
 projects.json
+/memory.sqlite3
+/memory.sqlite3-*
 helper_models.json
 runners.json
 quota_providers.json

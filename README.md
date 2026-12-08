@@ -214,21 +214,22 @@ collab guide
 
 ---
 
-## 本地 MCP（12 个工具）与有界等待
+## 本地 MCP（14 个工具）与有界等待
 
-`collab mcp [--root <dir>] [--agent <id>] [--default-wait-sec N] [--max-wait-sec N]` 暴露 **12** 个工具：
+`collab mcp [--root <dir>] [--agent <id>] [--default-wait-sec N] [--max-wait-sec N]` 暴露 **14** 个工具：
 
 | 工具 | 作用 |
 |---|---|
 | `collab_guide` | 协作台全貌、等待预算、待查收摘要与可用模型别名 |
-| `collab_context` | 按 Agent 视角压缩项目时间线（含有界待查收视图） |
+| `collab_context` | 按 Agent 视角压缩项目时间线（含有界待查收视图；可选 `include_memory` / `memory_search` / `memory_ref`） |
 | `collab_list_messages` / `collab_show_message` | 列表与单条留言详情 |
-| `collab_post_call` / `collab_post_review` / `collab_post_reply` | 投递 call / review / reply（可选 `visibility`；返回结构含 `visibility`） |
+| `collab_post_call` / `collab_post_review` / `collab_post_reply` | 投递 call / review / reply（可选 `visibility`；返回结构含 `visibility`；`post_call` 可选 `memory_refs`） |
 | `collab_run` | 执行 call；支持有界等待与超时后的异步升级 |
 | `collab_wait` | 只读有界等待 / 状态快照（绝不派活、绝不 ack） |
 | `collab_pickup` | 列出/分页读取交付快照；显式 `ack=true` 确认查收 |
 | `collab_cancel` | 由锁定会话中的任务参与者中止 `pending`、`starting` 或 `running` 的任务 |
 | `collab_api_chat` | 只读外部 helper 模型对话（超时受 `max_wait_sec` 约束） |
+| `collab_memory_record` / `collab_memory_resolve` | 锁定身份写入项目记忆（原文/候选与确认/驳回） |
 
 ### 留言可见范围（`visibility`）
 
@@ -263,7 +264,8 @@ collab guide
 |---|---|
 | `guide [--json]` | 打印协作目录、活跃项目、已注册 Agent、可用 Runner 与新 Agent 自助接入命令 |
 | `path` | 打印当前 `COLLAB_ROOT` |
-| `mcp [--root <dir>] [--agent <id>] [--default-wait-sec N] [--max-wait-sec N]` | 启动纯标准库本地 stdio MCP 服务（暴露上述 12 个工具） |
+| `mcp [--root <dir>] [--agent <id>] [--default-wait-sec N] [--max-wait-sec N]` | 启动纯标准库本地 stdio MCP 服务（暴露上述 14 个工具） |
+| `memory query\|record\|resolve` | 查询/录入/确认项目记忆；`post call --memory-ref` 可在派单时固化决定快照 |
 | `setup --client <auto\|antigravity\|codex\|cursor\|claude\|generic\|custom\|all> [--apply] [--remove] [--default-wait-sec N] [--max-wait-sec N]` | 安全预览（默认 Dry-Run）或写入/卸载全局 `SKILL.md` 与本地 stdio MCP 配置。`--client all` 仅覆盖 antigravity/codex/cursor |
 | `agent register <id> --short <1–2 个字符> [--name <显示名>] [--doc <md路径>] [--quota <provider>] [--wake poll\|dispatch] [--join <project>] [--json]` | 注册 Agent 收发主体；默认生成 `Agent_Description/<id>.md` 并提示补写；`--json` 输出结构化结果 |
 | `agent list [--json]` | 列出已注册 Agent；文本模式带对齐表头，`--json` 输出结构化列表 |
@@ -302,7 +304,7 @@ collab worktree cleanup '<msg_id>'
 
 `diff` 和 `cleanup` 可加 `--run-id <run_id>` 指定轮次。已清理或缺失的 worktree 仍保留状态记录，这些轮次无法预览。`cleanup` 仅通过 CLI 执行。如确认要丢弃未提交改动，可加 `--force`，执行中的轮次须先结束。清理后可用 `collab project summary --refresh` 更新缓存的摘要。
 
-MCP 的 `collab_post_call` 接受可选布尔参数 `worktree`。启用后可用可选字符串 `worktree_base` 指定基准。MCP 仍提供 12 个工具。
+MCP 的 `collab_post_call` 接受可选布尔参数 `worktree`。启用后可用可选字符串 `worktree_base` 指定基准。MCP 提供 14 个工具（含记忆写入）。
 
 ### `watch` 安全说明
 
@@ -317,7 +319,7 @@ MCP 的 `collab_post_call` 接受可选布尔参数 `worktree`。启用后可用
 - **双轨模型**：`cycles`（周期用量窗口）+ `budget`（花费/余额/积分/Token）。任一轨设为 `none` 即隐藏该轨；每轨可收集 `3..12` 项指标，均写入快照并在浮层「详细用量」展示。
 - **模式**：`builtin`（agy/codex 实时接口）、`push`（外部上报快照）、`command`（本机 argv 探针，`shell=False`，占位符仅 `{agent}` / `{root}`；若用 `python3` 等解释器须固定指向静态脚本文件，禁止 `-c`/`-e` 内联执行；脚本 `stdout` 直接输出一份 snapshot JSON，例如 `{"budget":[{"id":"funds","remaining":31.21}],"updated_at":"2026-01-01T12:00:00+08:00"}`）、`slash`（本地 POSIX PTY 斜杠探针，面向无 `--json` 的交互式用量 TUI）。配置与快照禁止明文凭据/Cookie；快照里的 `updated_at` 表示**数据采样时间**（探针未提供时才取本次刷新时刻）。
 - **`mode: "slash"` 用途与安全边界**：部分交互式 Agent CLI 仅提供本机账单/用量斜杠命令（如 Cursor CLI `/usage`，或同类交互式状态命令），没有 `--json` 出口。`slash.command` **只**允许单个小写本地斜杠命令（`^/[a-z][a-z0-9_:-]{0,31}$`：零空白、零换行、零参数、零自由文本 prompt）；`submit_keys` / `exit_keys` **只**允许符号控制键（另加 `/exit`、`/quit`、`/close`）。探针**永不**发送自由文本 prompt，也**永不**触发模型生成。
-- **CLI-only、不消耗模型 token**：仅通过 `collab agent quota <id> <provider>` 与 `collab quota provider|report|refresh|show`（含 `provider arcs`）管理；MCP 固定 **12** 个工具，**不**提供额度工具。「零 token / 不消耗模型 token」指**不开启模型生成、不扣除套餐内对话 token**；读取额度本身仍需本机已登录 CLI、向厂商账单/用量只读接口发起查询，并在**非离线终端沙箱**的宿主机上运行（例如 Cursor CLI `/usage` 读取 `getCurrentPeriodUsage` / `getHardLimit` / `getPlanInfo`、Codex 调用 `account/rateLimits/read`）。
+- **CLI-only、不消耗模型 token**：仅通过 `collab agent quota <id> <provider>` 与 `collab quota provider|report|refresh|show`（含 `provider arcs`）管理。「零 token / 不消耗模型 token」指**不开启模型生成、不扣除套餐内对话 token**；读取额度本身仍需本机已登录 CLI、向厂商账单/用量只读接口发起查询，并在**非离线终端沙箱**的宿主机上运行（例如 Cursor CLI `/usage` 读取 `getCurrentPeriodUsage` / `getHardLimit` / `getPlanInfo`、Codex 调用 `account/rateLimits/read`）。
 - **`slash` 工作方式**：以 `shell=False` 启动配置的 `argv`（占位符仅 `{agent}` / `{root}`）到本地 POSIX PTY；应答终端光标查询（`\x1b[6n` → `\x1b[1;1R`）；发送单个斜杠命令 + `submit_keys`；剥离 ANSI 转义；退出或超时（`MAX_PROBE_TIMEOUT_SEC = 30`）时清理子进程组。读数通过声明式正则 `extract` **或** 校验过的 stdin→JSON `parser_argv` 提取（二者互斥）。自动继承全部 `quota_provider` 能力：`cycles` + `budget` 双轨、`high_water` 预充值水位、`arcs`（`0/1/2` 半环槽位，未绑定项仍进详情）、TTL 缓存、60s 错误退避、浮层 `GET /api/quota` 非阻塞后台刷新。
 - **注册标志**：`collab quota provider register` 支持 `--mode slash`、`--slash`（slash 探针 JSON 对象）、`--slash-command`（单个本地斜杠命令，如 `/usage`）、`--argv`、`--timeout`、`--file`（完整 provider JSON）。
 - **头像 0 / 1 / 2 弧绑定（`arcs`）**：注册时可用 `--arcs <auto|none|json>`；之后用 `collab quota provider arcs <id> [--top <track:id[:display]|none>] [--bottom <track:id[:display]|none>] [--none|--auto] [--json]` 调整。`display` 为 `remaining`（按剩余比例）或 `used`（按已用比例）。**0 槽**（`--none` / 无绑定）隐藏头像环，仍保留调用次数徽标；**1 槽**只画**上半环**；**2 槽**分别映射上/下半环到独立的 `cycles`/`budget` 指标。未绑定到弧位的其余收集项仍持久化，并在详情弹窗标注 `上弧` / `下弧`。

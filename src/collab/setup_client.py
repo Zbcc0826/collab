@@ -243,9 +243,10 @@ def render_skill_md(
         else ""
     )
     mcp_note = (
-        f"- **Preferred Interface (MCP `{server_name}`, 12 tools)**: call `collab_guide`, `collab_context`, "
+        f"- **Preferred Interface (MCP `{server_name}`, 14 tools)**: call `collab_guide`, `collab_context`, "
         "`collab_post_call`, `collab_run`, `collab_wait`, `collab_pickup`, `collab_post_review`, "
-        "`collab_post_reply`, `collab_cancel`, and `collab_api_chat` directly when mounted.\n"
+        "`collab_post_reply`, `collab_cancel`, `collab_api_chat`, `collab_memory_record`, and "
+        "`collab_memory_resolve` directly when mounted.\n"
         if include_mcp
         else ""
     )
@@ -271,7 +272,7 @@ def render_skill_md(
         f"{budget_note}"
         f"- **CLI Entrypoint**: {_inline_code(display_cli)}\n"
         f"{mcp_note}\n"
-        "## Quick Workflow (12-Tool Unified Sync/Async)\n\n"
+        "## Quick Workflow (14-Tool Unified Sync/Async)\n\n"
         f"1. **Inspect peers, context & pending pickups**: run {_inline_code(workspace_cli + ' guide')} or "
         f"{_inline_code(workspace_cli + ' context --project default --agent ' + agent_flag)} "
         "(or call `collab_guide` / `collab_context` via MCP to see `pending_pickups` and `recent_deliveries`).\n"

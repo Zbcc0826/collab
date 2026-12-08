@@ -164,9 +164,11 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(lines[0]["id"], 1)
         self.assertEqual(lines[1]["id"], 2)
         tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
-        self.assertEqual(len(tool_names), 12)
+        self.assertEqual(len(tool_names), mcp_server.MCP_TOOL_COUNT)
         self.assertIn("collab_wait", tool_names)
         self.assertIn("collab_pickup", tool_names)
+        self.assertIn("collab_memory_record", tool_names)
+        self.assertIn("collab_memory_resolve", tool_names)
 
         # 2) Content-Length framing
         cl_req = (

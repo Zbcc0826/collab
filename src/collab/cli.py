@@ -77,8 +77,26 @@ def cmd_post_call(args: argparse.Namespace) -> int:
         call["input_path"] = args.input
     if args.output:
         call["output_path"] = args.output
-    if getattr(args, "prompt", None) is not None:
-        call["prompt"] = args.prompt
+    body_text = _body(args)
+    root = _root()
+    # 先按 schema 规则解析实际工单项目，再 brief；避免省略 project 时误用 default
+    resolved_project = mcp_server.resolve_call_project_for_memory(
+        root,
+        project=args.project,
+        relates_to=args.relates_to,
+    )
+    # 内联 memory refs：派单时生成决定快照写入托管 input；与外部 --input 互斥
+    prompt = mcp_server.compose_call_prompt_with_memory(
+        root,
+        project=resolved_project,
+        agent=args.sender,
+        prompt=getattr(args, "prompt", None),
+        body=body_text,
+        memory_refs=getattr(args, "memory_ref", None),
+        has_external_input=bool(args.input),
+    )
+    if prompt is not None:
+        call["prompt"] = prompt
     if args.cwd:
         call["cwd"] = args.cwd
     if args.worktree:
@@ -99,7 +117,7 @@ def cmd_post_call(args: argparse.Namespace) -> int:
         "from": args.sender,
         "to": args.to,
         "subject": args.subject,
-        "body": _body(args),
+        "body": body_text,
         "call": call,
     }
     if args.relates_to:
@@ -111,7 +129,6 @@ def cmd_post_call(args: argparse.Namespace) -> int:
     if getattr(args, "visibility", None) is not None:
         raw["visibility"] = args.visibility
     if not getattr(args, "force", False):
-        root = _root()
         statuses = availability.check_all(root)
         avail = statuses.get(args.to)
         if avail is not None and not avail["available"]:
@@ -607,6 +624,45 @@ def cmd_context(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_memory(args: argparse.Namespace) -> int:
+    """项目记忆 query / record / resolve；结果以 JSON 打印。"""
+    from collab import memory
+
+    root = _root()
+    project = args.project or projects.DEFAULT_ID
+    if args.memory_command == "query":
+        result: Any = memory.query(
+            root,
+            project,
+            args.agent,
+            search=args.search,
+            ref=args.ref,
+            limit=args.limit,
+        )
+    elif args.memory_command == "record":
+        result = memory.record(
+            root,
+            project,
+            args.agent,
+            kind=args.kind,
+            text=args.text,
+            source=args.source,
+            supersedes=args.supersedes,
+        )
+    elif args.memory_command == "resolve":
+        result = memory.resolve(
+            root,
+            project,
+            args.agent,
+            ref=args.ref,
+            verdict=args.verdict,
+        )
+    else:
+        raise ValueError(f"未知 memory 子命令：{args.memory_command}")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_pulse(args: argparse.Namespace) -> int:
     """检测收件箱变化并给出 5 分钟 → 4 小时自适应检查建议。"""
     result = pulse.check_pulse(_root(), agent=args.agent, project=args.project, commit=not args.no_commit)
@@ -1098,6 +1154,32 @@ def build_parser() -> argparse.ArgumentParser:
     call.add_argument("--overwrite", action="store_true", help="允许 run 覆盖已有产出")
     call.add_argument("--force", action="store_true", help="目标 Agent 暂不可用时仍强制投递")
     call.add_argument("--relates-to", help="可选的相关留言 id")
+    call.add_argument(
+        "--memory-ref",
+        action="append",
+        help="随单附带已确认决定 id（可重复）；派单时写入托管 input 快照，不能与 --input 同用",
+    )
+
+    memory_parser = sub.add_parser("memory", help="查询/录入/确认项目记忆（决定与候选）")
+    memory_sub = memory_parser.add_subparsers(dest="memory_command", required=True)
+    memory_query = memory_sub.add_parser("query", help="概览有效决定/候选，或按 ref/search 展开")
+    memory_query.add_argument("--project", default=projects.DEFAULT_ID)
+    memory_query.add_argument("--agent", required=True)
+    memory_query.add_argument("--search", help="在公开工单与项目记忆中搜索（支持中文两字词）")
+    memory_query.add_argument("--ref", help="展开指定记忆记录 id")
+    memory_query.add_argument("--limit", type=int, default=12)
+    memory_record = memory_sub.add_parser("record", help="录入原文 source 或候选 candidate")
+    memory_record.add_argument("--project", default=projects.DEFAULT_ID)
+    memory_record.add_argument("--agent", required=True)
+    memory_record.add_argument("--kind", required=True, choices=("source", "candidate"))
+    memory_record.add_argument("--text", required=True, help="原文或候选决定正文")
+    memory_record.add_argument("--source", help="candidate 必须指向同项目原文或公开消息 id")
+    memory_record.add_argument("--supersedes", help="可选：指向当前有效决定 id")
+    memory_resolve = memory_sub.add_parser("resolve", help="确认或驳回候选决定")
+    memory_resolve.add_argument("--project", default=projects.DEFAULT_ID)
+    memory_resolve.add_argument("--agent", required=True)
+    memory_resolve.add_argument("--ref", required=True, help="候选记录 id")
+    memory_resolve.add_argument("--verdict", required=True, choices=("confirm", "reject"))
 
     worktree = sub.add_parser("worktree", help="查看、比对与清理工单关联的 Git worktree")
     worktree_sub = worktree.add_subparsers(dest="action", required=True)
@@ -1421,6 +1503,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_worktree(args)
         if args.command == "context":
             return cmd_context(args)
+        if args.command == "memory":
+            return cmd_memory(args)
         if args.command == "list":
             return cmd_list(args)
         if args.command == "show":
@@ -1473,6 +1557,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    except PermissionError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except (OSError, RuntimeError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
