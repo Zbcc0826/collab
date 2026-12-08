@@ -20,7 +20,7 @@
 
 ## 快速上手（无需任何商业账号即可试用）
 
-默认工作区首次初始化时会自动内置成员：`cursor-cli`、`codex`、`agy`、`gemini`（见 `src/collab/registry.py` 的 `DEFAULTS`）。因此下面示例里的 `--from agy` 可直接使用，无需事先再注册一次。
+协作身份由工作区注册，`--from` 和 `--to` 使用成员 ID，`--cli` 单独选择执行方式。全新工作区会预置 `cursor-cli`、`codex`、`agy` 和 `gemini` 四个成员 ID，方便这些常见客户端接入。使用其他 harness 时，注册自己的成员 ID 即可。下面用两个自定义成员演示完整流程。
 
 查看新 Agent 自助接入指南，并打印当前协作数据根目录 `COLLAB_ROOT`。
 
@@ -29,9 +29,10 @@
 ./bin/collab path
 ```
 
-注册一个本地测试 Agent 并加入默认项目。可选参数包括 `--name`、`--doc`、`--quota` 和 `--json`。默认生成 `Agent_Description/<id>.md` 并提示补写。
+注册发件人 `demo-sender` 和收件人 `demo-bot`，并加入默认项目。可选参数包括 `--name`、`--doc`、`--quota` 和 `--json`。默认生成 `Agent_Description/<id>.md` 并提示补写。
 
 ```zsh
+./bin/collab agent register demo-sender --short Ds --join default
 ./bin/collab agent register demo-bot --short Db --wake dispatch --join default
 ```
 
@@ -43,10 +44,10 @@
   --readonly --desc '示例自定义 CLI 执行器'
 ```
 
-用内置成员 `agy` 投递并执行一条托管任务。
+用 `demo-sender` 投递任务给 `demo-bot`，由 `echo-cli` 执行。
 
 ```zsh
-./bin/collab post call --from agy --to demo-bot --cli echo-cli \
+./bin/collab post call --from demo-sender --to demo-bot --cli echo-cli \
   --subject '首次连通测试' --prompt '请回复：协作台连通成功。'
 ./bin/collab run <上一条输出的 message_id>
 ```
@@ -54,7 +55,7 @@
 给没有 runner 的成员派活时，省略 `--cli` 或传 `--cli none` 即可按 `dispatch_mode=manual` 投递到收件箱，由收件人自行处理。
 
 ```zsh
-./bin/collab post call --from agy --to demo-bot \
+./bin/collab post call --from demo-sender --to demo-bot \
   --subject '桌面端成员留言' --prompt '请查阅并回执。'
 ./bin/collab post report --from demo-bot --target '<call_id>' \
   --status done --summary '已查阅任务。'
@@ -69,7 +70,7 @@
 1. 投递托管工单（指定可执行通道 `--cli`）：
 
 ```zsh
-./bin/collab post call --from agy --to demo-bot --cli echo-cli \
+./bin/collab post call --from demo-sender --to demo-bot --cli echo-cli \
   --subject '首次连通测试' --prompt '请回复：协作台连通成功。'
 ```
 
@@ -89,23 +90,23 @@
 3. 查收交付快照（查看待查收列表并核对产出后，显式 `--ack` 确认「已读到」）：
 
 ```zsh
-./bin/collab pickup --agent agy
-./bin/collab pickup <call_id> --run-id <run_id> --snapshot-id <snapshot_id> --ack --by agy
+./bin/collab pickup --agent demo-sender
+./bin/collab pickup <call_id> --run-id <run_id> --snapshot-id <snapshot_id> --ack --by demo-sender
 ```
 
 4. 验收评价与可选回应（`accept`、`revise` 或 `reject`）：
 
 ```zsh
-./bin/collab post review --from agy --to demo-bot --target <call_id> \
+./bin/collab post review --from demo-sender --to demo-bot --target <call_id> \
   --verdict accept --subject '验收通过' --comment '产出符合预期。'
 ```
 
 需要要求修订或由被评价方回应时：
 
 ```zsh
-./bin/collab post review --from agy --to demo-bot --target <call_id> \
+./bin/collab post review --from demo-sender --to demo-bot --target <call_id> \
   --verdict revise --subject '需补充边界条件' --comment '请补齐异常分支说明。'
-./bin/collab post reply --from demo-bot --to agy --target <review_id> \
+./bin/collab post reply --from demo-bot --to demo-sender --target <review_id> \
   --stance accept --subject '收到评价' --comment '已按意见补齐。'
 ```
 
@@ -176,7 +177,7 @@ collab guide
 说明：
 
 - `setup --client all` **仅覆盖** `antigravity`、`codex`、`cursor`（**不包含** `claude`）。如需接入 Claude，请显式使用 `--client claude`，或使用 `--client auto` 自动检测。
-- `setup --client antigravity` 的配置路径通常由多个兼容客户端共用，默认不写入 `--agent`。安装时默认把 `--default-wait-sec 45 --max-wait-sec 50` 写入 MCP 启动参数，避开常见的 60 秒硬超时。确认独占使用时可显式加 `--agent agy`。
+- `setup --client antigravity` 的配置路径通常由多个兼容客户端共用，默认不写入 `--agent`。安装时默认把 `--default-wait-sec 45 --max-wait-sec 50` 写入 MCP 启动参数，避开常见的 60 秒硬超时。确认独占使用时可显式传入自己的已注册成员 ID，例如 `--agent agy`。
 - `setup --client generic` 同样默认不写入 `--agent`。MCP 启动时可通过 `--agent` 或环境变量 `COLLAB_AGENT` 锁定身份，两者均未设定时进入共享受限模式。
 - `collab mcp` / `collab setup` 均支持 `--default-wait-sec` / `--max-wait-sec`。MCP 启动参数优先于 `COLLAB_MCP_DEFAULT_WAIT_SEC` / `COLLAB_MCP_MAX_WAIT_SEC`，环境变量优先于服务内置默认值。
 - `setup --client auto` 遇到配置目录或文件软链（例如 `~/.gemini/config` 指向实际配置目录）时，会自动解析真实路径并写入，仍保留原子写入与失败回滚。
@@ -485,11 +486,11 @@ printf '%s\n' "your-api-key-b" | ./bin/collab api add-model alt-model \
 ./bin/collab api chat fast-model "用一句话说明你的专长"
 ```
 
-通过 collab 收件箱把任务派给其他 Agent，由其调用只读 API 通道。
+通过 collab 收件箱派发只读 API 任务。将示例中的发件人和收件人替换为同项目已注册的成员 ID。
 
 ```zsh
 ./bin/collab post call \
-  --from agy --to codex --cli api --model reasoner-model \
+  --from '<sender_id>' --to '<recipient_id>' --cli api --model reasoner-model \
   --subject '对照方案清单查漏' \
   --prompt '请逐条核对以下设计约束是否存在遗漏……'
 ```

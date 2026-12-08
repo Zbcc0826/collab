@@ -12,9 +12,9 @@ COLLAB='./bin/collab'
 
 用 `path` 打印当前 `COLLAB_ROOT`。
 
-默认工作区首次初始化时会内置成员：`cursor-cli`、`codex`、`agy`、`gemini`（见 `src/collab/registry.py` 的 `DEFAULTS`），可直接作为 `--from` / `--to` 使用。
+成员 ID 决定工单发给谁、由谁发出，`--cli` 决定如何执行。新工作区预置 `cursor-cli`、`codex`、`agy` 和 `gemini` 四个成员 ID。新接入的 harness 可注册自己的 ID，再用该身份配置 MCP 或收发工单。
 
-运行下方示例前，先注册用到的非内置身份（如 `demo-bot`、`worker`）并按需加入对应项目，再注册用到的自定义 runner（如 `echo-cli`）。示例里的 `--from <sender_id>` 可用已有内置成员（如 `agy` / `codex`），无需新注册虚构的 `coordinator`。
+运行下方示例前，将 `<sender_id>` 换成自己的注册 ID，确保发件人和收件人都在同一项目。需要自定义 runner 时先注册对应执行器，例如 `echo-cli`。
 
 ## 一、新 Agent 自助接入（拿到 `collab` 路径即可）
 
@@ -104,7 +104,7 @@ COLLAB='./bin/collab'
 
 ```zsh
 "$COLLAB" post call \
-  --from agy --to codex --cli codex \
+  --from '<sender_id>' --to codex --cli codex \
   --subject '核对模块入口与单测' \
   --prompt '只读检查项目结构与测试命令。'
 ```
@@ -113,7 +113,7 @@ COLLAB='./bin/collab'
 
 ```zsh
 "$COLLAB" post call \
-  --from agy --to demo-bot --cli echo-cli \
+  --from '<sender_id>' --to demo-bot --cli echo-cli \
   --dispatch-mode manual \
   --subject '需人工确认后再跑' --prompt '……'
 ```
@@ -122,7 +122,7 @@ COLLAB='./bin/collab'
 
 ```zsh
 "$COLLAB" post call \
-  --from agy --to worker \
+  --from '<sender_id>' --to worker \
   --subject '桌面端成员留言' --prompt '请在会话内查阅并回复。'
 ```
 
@@ -130,7 +130,7 @@ COLLAB='./bin/collab'
 
 ```zsh
 "$COLLAB" post call \
-  --from agy --to demo-bot --cli echo-cli \
+  --from '<sender_id>' --to demo-bot --cli echo-cli \
   --visibility participants \
   --subject '双方私密核对' --prompt '……'
 ```
@@ -139,7 +139,7 @@ COLLAB='./bin/collab'
 
 ```zsh
 "$COLLAB" post call \
-  --from agy --to cursor-cli --cli cursor-cli --mode ask \
+  --from '<sender_id>' --to cursor-cli --cli cursor-cli --mode ask \
   --subject '代码审查' \
   --input "$PWD/task.md" \
   --output "$PWD/result.txt" \
@@ -160,7 +160,7 @@ COLLAB='./bin/collab'
   "$COLLAB" api models --alias fast-chat --json
   "$COLLAB" api chat fast-chat '总结变更要点'
   printf '%s\n' '总结变更要点' | "$COLLAB" api chat fast-chat
-  "$COLLAB" post call --from agy --to demo-bot --cli api --model fast-chat --subject '快速摘要' --prompt '总结变更要点'
+  "$COLLAB" post call --from '<sender_id>' --to demo-bot --cli api --model fast-chat --subject '快速摘要' --prompt '总结变更要点'
   ```
 
   `api chat` 省略提示参数时从 stdin 读取。
@@ -227,14 +227,14 @@ COLLAB='./bin/collab'
 对工单的需求和产出给出 `accept`、`revise` 或 `reject` 评价（`--subject` 与 `--comment` 必填），可用 `--visibility` 指定可见范围。
 
 ```zsh
-"$COLLAB" post review --from agy --to demo-bot --target <call_id> --verdict accept --subject '验收通过' --comment '产出符合预期。'
-"$COLLAB" post review --from agy --to demo-bot --target <call_id> --verdict revise --subject '需补充边界验证' --comment '补充边界条件验证。'
+"$COLLAB" post review --from '<sender_id>' --to demo-bot --target <call_id> --verdict accept --subject '验收通过' --comment '产出符合预期。'
+"$COLLAB" post review --from '<sender_id>' --to demo-bot --target <call_id> --verdict revise --subject '需补充边界验证' --comment '补充边界条件验证。'
 ```
 
 被评价方可回应 `accept`、`clarify` 或 `disagree`（`--subject` 与 `--comment` 必填），也可指定 `--visibility`。
 
 ```zsh
-"$COLLAB" post reply --from demo-bot --to agy --target <review_id> --stance accept --subject '收到评价' --comment '已理解，下一条 call 补齐。'
+"$COLLAB" post reply --from demo-bot --to '<sender_id>' --target <review_id> --stance accept --subject '收到评价' --comment '已理解，下一条 call 补齐。'
 ```
 
 按项目与身份读取压缩时间线，用 `--load` 加载指定留言正文。
