@@ -348,7 +348,9 @@ def _print_skill_check(report: dict[str, Any]) -> None:
             print(f"  {row['error']}")
         if row["preview_command"]:
             print(f"  预览：{row['preview_command']}")
-    if any(row["status"] in ("outdated", "missing", "unstamped") for row in report["copies"]):
+    if report["copies"]:
+        print("未盖戳但正文一致时，用 --mode skill 预览并询问用户征求同意后再 --apply。")
+    if any(row["status"] in ("outdated", "missing") for row in report["copies"]):
         print("如需更新，先预览并核对目标路径，确认后在预览命令末尾加 --apply。")
 
 

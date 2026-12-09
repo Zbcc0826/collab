@@ -318,6 +318,7 @@ def render_skill_md(
         "- Keep `--sandbox read-only` / `--mode plan` unless workspace writes are explicitly requested.\n"
         "- In shell invocations, pass multi-line or backtick prompts via `--body-file` instead of inline `--body`.\n"
         "- When providing copy-pasteable terminal commands to the user (e.g. host-terminal `collab run --detach`), put descriptions outside the code block and never include `#` comments inside the command block (macOS interactive `zsh` disables `INTERACTIVE_COMMENTS` by default).\n"
+        "- 未盖戳但正文一致时，用 --mode skill 预览并询问用户征求同意后再 --apply。\n"
     )
     version = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
     return body.replace(
