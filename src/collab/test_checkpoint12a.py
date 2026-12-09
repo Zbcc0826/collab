@@ -135,7 +135,10 @@ class Checkpoint12ACase(unittest.TestCase):
                 self.assertEqual(offset(header, column), offset(codex, codex_cell))
         output, _ = self.run_cli("agent", "list", "--json")
         listed = next(row for row in json.loads(output) if row["id"] == "long-agent-name")
-        self.assertEqual({key: listed[key] for key in registry._ALL_KEYS}, registry.read(self.root)["long-agent-name"])
+        self.assertEqual(
+            {key: value for key, value in listed.items() if key in registry._ALL_KEYS},
+            registry.read(self.root)["long-agent-name"],
+        )
         self.assertEqual(set(listed) - registry._ALL_KEYS, {"inbox", "available", "unavailable_reason", "available_at"})
         self.assertFalse(listed["available"])
 

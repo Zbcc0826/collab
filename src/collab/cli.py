@@ -293,25 +293,63 @@ def cmd_show(message_id: str) -> int:
     return 0
 
 
-def cmd_check(path: Path | None = None, *, workspace: bool = False, as_json: bool = False) -> int:
-    """体检工作区，或沿用单条留言的校验方式。"""
-    if path is None or workspace:
-        report = registry.check_workspace(_root())
+def cmd_check(
+    path: Path | None = None, *, workspace: bool = False, skills: bool = False, as_json: bool = False,
+) -> int:
+    """检查工作区、已登记的 Skill 副本或单条留言。"""
+    if skills and path is not None and not workspace:
+        raise ValueError("--skills 用于检查已登记的 Skill 副本，无需提供留言路径")
+    if workspace or path is None:
+        root = _root()
+        workspace_report = registry.check_workspace(root) if workspace or not skills else None
+        skills_report = setup_client.check_skills(root) if skills else None
         if as_json:
-            print(json.dumps(report, ensure_ascii=False, indent=2))
-        else:
+            output = dict(workspace_report) if workspace_report is not None else {}
+            if skills_report is not None:
+                output["skills"] = skills_report
+            print(json.dumps(output, ensure_ascii=False, indent=2))
+        elif workspace_report is not None:
+            report = workspace_report
             status = "通过" if report["ok"] else "失败"
             print(f"工作区体检{status}  Agent={report['agents_count']}  项目={report['projects_count']}")
             for error in report["errors"]:
                 print(f"错误：{error}")
             for warning in report["warnings"]:
                 print(f"警告：{warning}")
-        return 0 if report["ok"] else 2
+        if not as_json and skills_report is not None:
+            _print_skill_check(skills_report)
+        exit_report = workspace_report if workspace_report is not None else skills_report
+        return 0 if exit_report["ok"] else 2
 
     raw = json.loads(path.read_text(encoding="utf-8"))
     message = schema.assemble_message(raw, _root(), new=True)
     print(f"格式正确 {message['kind']} {message['from']} -> {message['to']}")
     return 0
+
+
+def _print_skill_check(report: dict[str, Any]) -> None:
+    labels = {
+        "current": "内容一致",
+        "unstamped": "内容一致但未盖戳",
+        "outdated": "落后，需预览核对",
+        "missing": "文件缺失",
+        "symlink": "目标文件为符号链接",
+        "unreadable": "无法读取",
+    }
+    print(f"Skill 副本检查  副本={len(report['copies'])}")
+    for error in report["errors"]:
+        print(f"错误：{error}")
+    for row in report["copies"]:
+        agents = ", ".join(row["agents"])
+        installed = row["installed_version"] or "—"
+        print(f"[{labels[row['status']]}] {row['path']}  ({agents})")
+        print(f"  已装版本 {installed}  期望版本 {row['expected_version']}")
+        if row.get("error"):
+            print(f"  {row['error']}")
+        if row["preview_command"]:
+            print(f"  预览：{row['preview_command']}")
+    if any(row["status"] in ("outdated", "missing", "unstamped") for row in report["copies"]):
+        print("如需更新，先预览并核对目标路径，确认后在预览命令末尾加 --apply。")
 
 
 def _print_agent_table(rows: list[dict[str, Any]]) -> None:
@@ -1102,10 +1140,16 @@ def build_parser() -> argparse.ArgumentParser:
     register.add_argument("--short", required=True)
     register.add_argument("--name")
     register.add_argument("--doc")
+    register.add_argument("--skill-copy", metavar="PATH", help="登记本客户端 Skill 副本的绝对路径")
     register.add_argument("--quota", default="none")
     register.add_argument("--wake", default=registry.DEFAULT_WAKE_MODE, help="唤醒模式：poll（巡检）或 dispatch（允许分发唤醒）")
     register.add_argument("--join", action="append", help="注册后顺便加入指定项目（可重复，如 --join default）")
     register.add_argument("--json", action="store_true")
+    skill_copy = agent.add_parser("skill-copy", help="补登记或清除已注册 Agent 的 Skill 副本路径")
+    skill_copy.add_argument("id")
+    skill_change = skill_copy.add_mutually_exclusive_group(required=True)
+    skill_change.add_argument("--path", metavar="PATH", help="Skill 副本的绝对路径")
+    skill_change.add_argument("--clear", action="store_true", help="清除登记路径")
     agent.add_parser("list").add_argument("--json", action="store_true")
     for action in ("enable", "disable"):
         agent.add_parser(action).add_argument("id")
@@ -1293,10 +1337,15 @@ def build_parser() -> argparse.ArgumentParser:
     show = sub.add_parser("show", help="查看一条留言")
     show.add_argument("id")
 
-    check = sub.add_parser("check", help="体检工作区或校验留言 JSON")
+    check = sub.add_parser("check", help="体检工作区、检查已登记的 Skill 副本或校验留言 JSON")
     check.add_argument("path", type=Path, nargs="?", help="要校验的留言 JSON 文件")
     check.add_argument("--workspace", action="store_true", help="执行工作区一致性体检")
-    check.add_argument("--json", action="store_true", help="以 JSON 输出工作区体检结果")
+    check.add_argument(
+        "--skills", action="store_true",
+        help="按客户端 setup 默认参数只读检查已登记的副本。单用时缺失、落后或无法检查返回 2。"
+             "与 --workspace 同用时退出码由工作区体检决定",
+    )
+    check.add_argument("--json", action="store_true", help="以 JSON 输出检查结果")
 
     run = sub.add_parser("run", help="执行一条 call")
     run.add_argument("id")
@@ -1407,7 +1456,8 @@ def build_parser() -> argparse.ArgumentParser:
     setup_parser.add_argument("--root", type=Path, help="协作目录路径（默认 COLLAB_ROOT 或工作区根目录）")
     setup_parser.add_argument("--cli-path", help="显式指定 MCP 启动用的 collab 可执行路径")
     setup_parser.add_argument("--home", type=Path, help="覆盖主目录根路径（用于测试或隔离环境）")
-    setup_parser.add_argument("--skill-path", type=Path, help="仅配合 --client custom：自定义 SKILL.md 写入路径")
+    setup_parser.add_argument("--skill-path", type=Path,
+                              help="覆盖 Skill 路径，配合 --client custom 或单个客户端的 --mode skill")
     setup_parser.add_argument("--mcp-config", type=Path, help="仅配合 --client custom：自定义 MCP 配置文件路径")
     setup_parser.add_argument("--mcp-format", choices=("json", "toml"), default="json", help="仅配合 --client custom：MCP 配置格式")
     setup_parser.add_argument("--default-wait-sec", help="覆盖客户端 MCP 默认等待秒数（需与 --max-wait-sec 合法配合）")
@@ -1431,7 +1481,10 @@ def main(argv: list[str] | None = None) -> int:
             root = _root()
             if args.action == "register":
                 join_projects = list(dict.fromkeys(args.join or []))
-                row = registry.record(args.id, args.short, args.name, args.doc, args.quota, wake_mode=args.wake)
+                row = registry.record(
+                    args.id, args.short, args.name, args.doc, args.quota,
+                    wake_mode=args.wake, skill_copy=args.skill_copy,
+                )
                 with registry.transaction(root):
                     if join_projects:
                         registry.validate(root, row)
@@ -1449,7 +1502,11 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     joined = f" joined={','.join(join_projects)}" if join_projects else ""
                     hint = " (已生成默认模板，请按实际能力补写)" if doc_created else ""
-                    print(f"{args.id} registered{joined} doc={row['cli_doc']}{hint}")
+                    skill = f" skill_copy={args.skill_copy}" if args.skill_copy is not None else ""
+                    print(f"{args.id} registered{joined} doc={row['cli_doc']}{hint}{skill}")
+            elif args.action == "skill-copy":
+                registry.set_skill_copy(root, args.id, args.path)
+                print(f"{args.id} skill_copy={args.path}" if args.path is not None else f"{args.id} skill_copy cleared")
             elif args.action == "rename":
                 result = registry.rename_agent(root, args.old_id, args.new_id, short_name=args.short, display_name=args.name)
                 if args.json:
@@ -1514,7 +1571,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "show":
             return cmd_show(args.id)
         if args.command == "check":
-            return cmd_check(args.path, workspace=args.workspace, as_json=args.json)
+            return cmd_check(args.path, workspace=args.workspace, skills=args.skills, as_json=args.json)
         if args.command == "cancel":
             message = runners.cancel_call(_root(), args.id, args.reason, run_id=args.run_id)
             print(f"{message['status']} {message['id']}")

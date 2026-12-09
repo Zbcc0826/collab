@@ -25,7 +25,7 @@ WAKE_MODES = ("poll", "dispatch")
 DEFAULT_WAKE_MODE = "poll"
 _AGENT_ID_RE = re.compile(r"[a-z][a-z0-9_-]{1,31}")
 _BASE_KEYS = {"id", "short_name", "display_name", "cli_doc", "quota_provider", "enabled"}
-_ALL_KEYS = _BASE_KEYS | {"wake_mode"}
+_ALL_KEYS = _BASE_KEYS | {"wake_mode", "skill_copy"}
 _TEMPLATE_FIELD_RE = re.compile(r"<(AGENT_ID|DISPLAY_NAME|WAKE_MODE|QUOTA_PROVIDER)>")
 
 
@@ -118,17 +118,25 @@ def write_json(path, value):
             raise
 
 
-def record(agent, short, name=None, doc=None, quota="none", wake_mode=DEFAULT_WAKE_MODE):
+def record(agent, short, name=None, doc=None, quota="none", wake_mode=DEFAULT_WAKE_MODE, *, skill_copy=None):
     if doc is None and agent == CURSOR_CLI_ID:
         doc = "Agent_Description/Cursor_CLI.md"
-    return dict(id=agent, short_name=short, display_name=agent if name is None else name,
-                cli_doc=f"Agent_Description/{agent}.md" if doc is None else doc, quota_provider=quota,
-                enabled=True, wake_mode=wake_mode)
+    row = dict(id=agent, short_name=short, display_name=agent if name is None else name,
+               cli_doc=f"Agent_Description/{agent}.md" if doc is None else doc, quota_provider=quota,
+               enabled=True, wake_mode=wake_mode)
+    if skill_copy is not None:
+        row["skill_copy"] = skill_copy
+    return row
 
 
 def _visible_text(value):
     return (isinstance(value, str) and value.isprintable()
             and any(not char.isspace() and not unicodedata.category(char).startswith("M") for char in value))
+
+
+def _validate_skill_copy(value):
+    if not isinstance(value, str) or any(char in value for char in "\x00\r\n") or not Path(value).is_absolute():
+        raise ValueError("skill_copy 必须是绝对文件路径且不能包含换行或空字节")
 
 
 def validate(root, row, *, existing=False):
@@ -157,6 +165,8 @@ def validate(root, row, *, existing=False):
         raise ValueError("wake_mode 只能是 poll 或 dispatch")
     if type(row["enabled"]) is not bool:
         raise ValueError("enabled 必须为布尔值")
+    if "skill_copy" in row:
+        _validate_skill_copy(row["skill_copy"])
     if not isinstance(row["cli_doc"], str) or not row["cli_doc"].strip() or "\x00" in row["cli_doc"]:
         raise ValueError("cli_doc 必须是非空的 Markdown 文档路径")
     default_doc = f"Agent_Description/{row['id']}.md"
@@ -348,6 +358,25 @@ def read(root):
         return agents
 
 
+def read_skill_copies(root):
+    """读取已登记的副本路径，保留注册表原样。"""
+    with public_file(safe_path(root, "agents.json"), encoding="utf-8") as stream:
+        rows = json.load(stream)
+    if not isinstance(rows, list):
+        raise ValueError("agents.json 必须是数组")
+    copies = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("Agent 注册记录必须是对象")
+        if "skill_copy" in row:
+            aid = row.get("id")
+            if not isinstance(aid, str) or not _AGENT_ID_RE.fullmatch(aid) or aid in copies:
+                raise ValueError(f"副本登记的 Agent ID 无效或重复：{aid!r}")
+            _validate_skill_copy(row["skill_copy"])
+            copies[aid] = Path(row["skill_copy"])
+    return copies
+
+
 def check_workspace(root):
     """检查磁盘上的注册表与目录，保留现场以便定位问题。"""
     from collab import projects
@@ -434,6 +463,22 @@ def set_enabled(root, agent, enabled):
         if agent not in agents:
             raise ValueError("未知 Agent")
         agents[agent]["enabled"] = enabled
+        write_json(root / "agents.json", list(agents.values()))
+
+
+def set_skill_copy(root, agent, path):
+    if path is not None:
+        _validate_skill_copy(path)
+    with transaction(root) as agents:
+        if agent not in agents:
+            raise ValueError(f"未知 Agent：{agent}")
+        row = agents[agent]
+        if row.get("skill_copy") == path:
+            return
+        if path is None:
+            del row["skill_copy"]
+        else:
+            row["skill_copy"] = path
         write_json(root / "agents.json", list(agents.values()))
 
 

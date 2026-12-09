@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import math
 import os
@@ -12,16 +13,24 @@ import shutil
 import stat
 import sys
 import uuid
+from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, time
 from pathlib import Path
 from typing import Any
 
+from collab import registry
+
 SERVER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 MODES = ("both", "skill", "mcp")
 _SKILL_MARKER = "<!-- collab setup: managed skill -->"
+_SKILL_VERSION = re.compile(
+    rf"^{re.escape(_SKILL_MARKER)}\n(<!-- collab skill-content-version: ([0-9a-f]{{12}}) -->\n)",
+    re.MULTILINE,
+)
+_SKILL_MCP_NOTE = "- **Preferred Interface (MCP "
 
 CLIENT_SPECS: dict[str, dict[str, Any]] = {
     "antigravity": {
@@ -190,9 +199,9 @@ def resolve_mcp_command(root: Path, *, cli_path: str | None = None) -> tuple[str
     return sys.executable, ["-m", "collab"], shlex.join([sys.executable, "-m", "collab"])
 
 
-def _resolve_setup_path(path: Path, *, label: str = "配置路径") -> Path:
+def _resolve_setup_path(path: Path, *, label: str = "配置路径", allow_parent_segments: bool = False) -> Path:
     expanded = path.expanduser()
-    if ".." in expanded.parts:
+    if not allow_parent_segments and ".." in expanded.parts:
         raise ValueError(f"路径不能包含 ..：{path}")
     if any(ch in str(expanded) for ch in "\x00\r\n"):
         raise ValueError(f"路径不能包含换行或空字节：{path!r}")
@@ -212,6 +221,19 @@ def _resolve_setup_path(path: Path, *, label: str = "配置路径") -> Path:
     if any(ch in str(resolved) for ch in "\x00\r\n"):
         raise ValueError(f"路径不能包含换行或空字节：{path!r}")
     return resolved
+
+
+def _resolve_skill_path(path: Path) -> Path:
+    if not path.name or path.name == "..":
+        raise ValueError(f"Skill 路径必须指向文件：{path}")
+    return _resolve_setup_path(path.parent, allow_parent_segments=True) / path.name
+
+
+def _skill_body_and_version(text: str) -> tuple[str, str | None]:
+    match = _SKILL_VERSION.search(text)
+    if match is None:
+        return text, None
+    return text[:match.start(1)] + text[match.end(1):], match[2]
 
 
 def _inline_code(text: str) -> str:
@@ -243,7 +265,7 @@ def render_skill_md(
         else ""
     )
     mcp_note = (
-        f"- **Preferred Interface (MCP `{server_name}`, 14 tools)**: call `collab_guide`, `collab_context`, "
+        f"{_SKILL_MCP_NOTE}`{server_name}`, 14 tools)**: call `collab_guide`, `collab_context`, "
         "`collab_post_call`, `collab_run`, `collab_wait`, `collab_pickup`, `collab_post_review`, "
         "`collab_post_reply`, `collab_cancel`, `collab_api_chat`, `collab_memory_record`, and "
         "`collab_memory_resolve` directly when mounted.\n"
@@ -257,7 +279,7 @@ def render_skill_md(
         "--subject '<title>' --body-file <file>"
     )
     api_cli = f"{workspace_cli} api chat <alias> '<prompt>'"
-    return (
+    body = (
         "---\n"
         "name: collab\n"
         "description: >-\n"
@@ -296,6 +318,10 @@ def render_skill_md(
         "- Keep `--sandbox read-only` / `--mode plan` unless workspace writes are explicitly requested.\n"
         "- In shell invocations, pass multi-line or backtick prompts via `--body-file` instead of inline `--body`.\n"
         "- When providing copy-pasteable terminal commands to the user (e.g. host-terminal `collab run --detach`), put descriptions outside the code block and never include `#` comments inside the command block (macOS interactive `zsh` disables `INTERACTIVE_COMMENTS` by default).\n"
+    )
+    version = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+    return body.replace(
+        f"{_SKILL_MARKER}\n", f"{_SKILL_MARKER}\n<!-- collab skill-content-version: {version} -->\n", 1,
     )
 
 
@@ -760,6 +786,7 @@ class _Change:
     path: Path
     original: _Snapshot
     content: bytes | None
+    skill: bool
 
 
 def _file_version(info: os.stat_result | None) -> tuple[int, ...] | None:
@@ -852,7 +879,8 @@ class _SetupFiles:
             return _Snapshot()
 
     def _verify(self, parent: int, change: _Change) -> None:
-        if _resolve_setup_path(change.source) != change.path:
+        resolve = _resolve_skill_path if change.skill else _resolve_setup_path
+        if resolve(change.source) != change.path:
             raise ValueError(f"配置路径或符号链接在配置期间发生变化：{change.source}")
         if _file_version(self._file_info(parent, change.path)) != _file_version(change.original.info):
             raise ValueError(f"目标文件在配置期间发生变化：{change.path}")
@@ -1046,6 +1074,133 @@ def _resolve_target_wait_budget(
     return {"default_wait_sec": eff_def, "max_wait_sec": eff_max}
 
 
+@dataclass
+class _RegisteredSkill:
+    agent: str
+    path: Path
+    target: Path
+    symlink: bool
+    error: str | None
+
+
+def _group_skill_copies(copies: dict[str, Path]) -> dict[Path, list[_RegisteredSkill]]:
+    groups = defaultdict(list)
+    for agent, path in sorted(copies.items()):
+        real_path = target = path
+        symlink = False
+        error = None
+        try:
+            real_path = target = _resolve_skill_path(path)
+            symlink = target.is_symlink()
+            if symlink:
+                real_path = _resolve_setup_path(target)
+        except (OSError, ValueError) as exc:
+            error = str(exc)
+        groups[real_path].append(_RegisteredSkill(agent, path, target, symlink, error))
+    return groups
+
+
+def _expected_skill(root, display_cli, agents, target, default_targets, body):
+    clients = dict.fromkeys(CLIENT_ALIASES[agent] for agent in agents if agent in CLIENT_ALIASES)
+    for client, default_target in default_targets.items():
+        if default_target == target:
+            clients = {client: None, **clients}
+            break
+    profiles = [(client, CLIENT_SPECS[client]["default_agent"]) for client in clients]
+    if not profiles:
+        profiles = [("custom", None), *(("custom", agent) for agent in agents)]
+
+    include_mcp = body is not None and any(line.startswith(_SKILL_MCP_NOTE) for line in body.splitlines())
+    fallback = None
+    for client, agent in profiles:
+        expected_body, version = _skill_body_and_version(render_skill_md(
+            root, display_cli=display_cli, agent=agent, server_name="collab", include_mcp=include_mcp,
+            wait_budget=_resolve_target_wait_budget(CLIENT_SPECS.get(client, {}), None, None),
+        ))
+        matches = body == expected_body
+        result = (client, agent, version, matches)
+        if matches:
+            return result
+        if fallback is None:
+            fallback = result
+    return fallback
+
+
+def _skill_preview(root, client, agent, agents, target, default_targets):
+    client_arg = next((aid for aid in agents if CLIENT_ALIASES.get(aid) == client), client)
+    args = ["collab", "setup", "--client", client_arg, "--mode", "skill", "--root", str(root)]
+    if target != default_targets.get(client):
+        args.extend(["--home", str(target.parent), f"--skill-path={target.name}"])
+    if client == "custom" and agent is not None:
+        args.extend(["--agent", agent])
+    return shlex.join(args)
+
+
+def check_skills(root: Path) -> dict[str, Any]:
+    """Compare registered copies with the setup renderer without initializing or updating anything."""
+    try:
+        copies = registry.read_skill_copies(root)
+        if not copies:
+            return {"ok": True, "copies": [], "errors": []}
+        home = _resolve_setup_path(Path.home())
+        _, _, display_cli = resolve_mcp_command(root)
+    except (OSError, ValueError, RecursionError) as exc:
+        return {"ok": False, "copies": [], "errors": [str(exc)]}
+
+    default_targets = {}
+    for client, spec in CLIENT_SPECS.items():
+        try:
+            default_targets[client] = _resolve_skill_path(home / spec["skill_rel"])
+        except (OSError, ValueError):
+            continue  # A broken default path need not affect an explicitly registered copy.
+
+    files = _SetupFiles(home)
+    results = []
+    for real_path, group in sorted(_group_skill_copies(copies).items()):
+        agents = [entry.agent for entry in group]
+        links = [entry for entry in group if entry.symlink]
+        copy = links[0] if links else group[0]
+        body = installed_version = None
+        error = copy.error
+        if links:
+            status = "symlink"
+        elif error is not None:
+            status = "unreadable"
+        else:
+            try:
+                contents = files.read(copy.target).text
+            except (OSError, ValueError) as exc:
+                status, error = "unreadable", str(exc)
+            else:
+                status = "missing" if contents is None else "outdated"
+                if contents is not None:
+                    body, installed_version = _skill_body_and_version(contents)
+
+        client, agent, expected_version, matches = _expected_skill(
+            root, display_cli, agents, copy.target, default_targets, body,
+        )
+        if matches and installed_version is None:
+            status = "unstamped"
+        elif matches and installed_version == expected_version:
+            status = "current"
+        row = {
+            "status": status, "agents": agents, "path": str(copy.path), "real_path": str(real_path),
+            "installed_version": installed_version, "expected_version": expected_version,
+            "preview_command": _skill_preview(root, client, agent, agents, copy.target, default_targets)
+            if copy.target.name not in ("", "..") else None,
+        }
+        if error is not None:
+            row["error"] = error
+        if links:
+            row["symlink_paths"] = sorted({str(entry.path) for entry in links})
+        results.append(row)
+    return {
+        "ok": all(row["status"] in ("current", "unstamped") for row in results),
+        "copies": results,
+        "errors": [],
+    }
+
+
 def run_setup(
     root: Path,
     *,
@@ -1087,8 +1242,10 @@ def run_setup(
     parsed_max_wait = _parse_optional_wait_sec(max_wait_sec, "max_wait_sec")
     if explicit_agent is not None and len(targets_list) > 1:
         raise ValueError("同时设置多个客户端时请省略 --agent，让各客户端使用各自的默认身份")
-    if (skill_path is not None or mcp_config is not None) and targets_list != ["custom"]:
-        raise ValueError("--skill-path 和 --mcp-config 仅能与单个 --client custom 一起使用")
+    if mcp_config is not None and targets_list != ["custom"]:
+        raise ValueError("--mcp-config 仅能与单个 --client custom 一起使用")
+    if skill_path is not None and targets_list != ["custom"] and (len(targets_list) != 1 or mode != "skill"):
+        raise ValueError("--skill-path 需要 --client custom 或单个客户端的 --mode skill")
 
     command, base_args, display_cli = resolve_mcp_command(resolved_root, cli_path=cli_path)
     want_skill = mode in ("both", "skill")
@@ -1106,15 +1263,15 @@ def run_setup(
 
     files = _SetupFiles(home_dir)
 
-    def resolve_target(source: Path, *, custom: bool) -> Path:
-        target = _resolve_setup_path(source)
+    def resolve_target(source: Path, *, custom: bool, skill: bool = False) -> Path:
+        target = _resolve_skill_path(source) if skill else _resolve_setup_path(source)
         if custom and (target == home_dir or not target.is_relative_to(home_dir)):
             raise ValueError(f"自定义配置的符号链接目标必须在主目录 {home_dir} 下：{source}")
         return target
 
-    for target, active in ((custom_skill_target, want_skill), (custom_mcp_target, want_mcp)):
+    for target, active, skill in ((custom_skill_target, want_skill, True), (custom_mcp_target, want_mcp, False)):
         if target is not None and not active:
-            files.read(resolve_target(target, custom=True), contents=False)
+            files.read(resolve_target(target, custom=True, skill=skill), contents=False)
 
     changes: list[_Change] = []
     removed_skills: list[Path] = []
@@ -1126,8 +1283,8 @@ def run_setup(
         planned.add(path)
         return files.read(path)
 
-    def plan(source: Path, path: Path, original: _Snapshot, content: str | None) -> None:
-        changes.append(_Change(source, path, original, content.encode("utf-8") if content is not None else None))
+    def plan(source: Path, path: Path, original: _Snapshot, content: str | None, *, skill: bool = False) -> None:
+        changes.append(_Change(source, path, original, content.encode("utf-8") if content is not None else None, skill))
 
     target_reports: list[dict[str, Any]] = []
     for client_id in targets_list:
@@ -1144,7 +1301,7 @@ def run_setup(
             mcp_target_path: Path | None = custom_mcp_target
         else:
             spec = CLIENT_SPECS[client_id]
-            skill_target_path = home_dir / spec["skill_rel"]
+            skill_target_path = custom_skill_target or home_dir / spec["skill_rel"]
             mcp_target_path = (home_dir / spec["mcp_rel"]) if spec["mcp_rel"] is not None else None
 
         bound_agent = explicit_agent if explicit_agent is not None else spec["default_agent"]
@@ -1173,7 +1330,7 @@ def run_setup(
 
         if want_skill and skill_target_path is not None:
             source = skill_target_path
-            skill_target_path = resolve_target(source, custom=client_id == "custom")
+            skill_target_path = resolve_target(source, custom=custom_skill_target is not None, skill=True)
             original = inspect(skill_target_path)
             if remove:
                 if original.text is None:
@@ -1181,7 +1338,7 @@ def run_setup(
                 else:
                     if _SKILL_MARKER not in original.text.splitlines():
                         raise ValueError(f"Skill 缺少受管归属标记，拒绝删除：{skill_target_path}")
-                    plan(source, skill_target_path, original, None)
+                    plan(source, skill_target_path, original, None, skill=True)
                     if source == skill_target_path:
                         removed_skills.append(skill_target_path)
                     status = "removed" if apply else "would_remove"
@@ -1197,7 +1354,7 @@ def run_setup(
                 if original.text == new_skill:
                     status = "unchanged"
                 else:
-                    plan(source, skill_target_path, original, new_skill)
+                    plan(source, skill_target_path, original, new_skill, skill=True)
                     status = "written" if apply else "would_write"
             actions.append({"kind": "skill", "path": str(skill_target_path), "status": status})
 
