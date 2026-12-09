@@ -20,6 +20,11 @@ from collab import projects, registry
 FILENAME = "runners.json"
 BUILTIN_CLIS = ("codex", "agy", "cursor-cli", "api")
 _RESERVED_IDS = set(BUILTIN_CLIS) | {"cursor", "plan"}
+CLI_PICKUP_NOTE = (
+    "先用 collab pickup <id> 读完并核对交付成果（有多轮时指定 --run-id）。读取后状态仍为「待查收」。"
+    "核对无误后，发起方需再用 collab pickup <id> --run-id <run_id> --snapshot-id <snapshot_id> --ack "
+    "标记该轮「已查收」。"
+)
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
@@ -499,6 +504,7 @@ def build_guide(root: Path) -> dict[str, Any]:
             "avatar_help": "协作台内如有具备图片输出能力的执行者，可在征求用户同意后向其发 call 请求绘制头像。",
             "run_detach": f"{cli_path} run --detach <msg_id>",
             "pickup": f"{cli_path} pickup --agent <your_id> [<msg_id>]",
+            "pickup_note": CLI_PICKUP_NOTE,
             "pickup_ack": (
                 f"{cli_path} pickup <msg_id> --run-id <run_id> "
                 "--snapshot-id <snapshot_id> --ack --by <your_id>"
@@ -570,6 +576,7 @@ def format_guide_text(guide: dict[str, Any]) -> str:
             f"  4) 向其他代理派活 / 异步拉起 / 查收确认 / 验收评价 / 看上下文:",
             f"     {guide['onboarding']['post_call_inline']}",
             f"     {guide['onboarding']['run_detach']}",
+            f"     {guide['onboarding']['pickup_note']}",
             f"     {guide['onboarding']['pickup']}",
             f"     {guide['onboarding']['pickup_ack']}",
             f"     {guide['onboarding']['post_review']}",

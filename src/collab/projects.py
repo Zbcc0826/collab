@@ -611,7 +611,7 @@ def render_project_summary_md(
     generated_at: str,
 ) -> str:
     """规则驱动压缩生成 projects/<id>/summary.md（全量脱敏，总上限 <= 16 KiB）。"""
-    from collab import mail, runners, schema
+    from collab import adapters, mail, runners, schema
 
     by_id = {str(m["id"]): m for m in messages if m.get("id")}
     accept_reviews = schema.initiator_accepts_by_call(messages)
@@ -754,6 +754,8 @@ def render_project_summary_md(
     ]
     action_lines = awaiting_lines + running_lines + manual_lines + review_action_lines
     if action_lines:
+        if awaiting_lines:
+            parts.append(f"- {adapters.CLI_PICKUP_NOTE}")
         parts.extend(action_lines[:30])
         if len(action_lines) > 30:
             parts.append(f"- ...（另有 {len(action_lines) - 30} 条待办）")

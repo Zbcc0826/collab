@@ -201,14 +201,14 @@ COLLAB='./bin/collab'
 
 受管轮次结束于 `done` 或 `error` 且尚未确认时，交付态为 `awaiting_pickup`（主动中止的 `cancelled` 轮次交付态为 `none`，不进入待查收）。发起方可通过 `pickup --ack`（逐轮快照防呆确认，仅写 `acked_at`/`acked_by`）、`followup`（人工或浮层「标记已跟进」收尾）或直接由原发起方提交 `post review --verdict accept`（自动顺带确认对应已结束受管轮次）完成收尾。
 
-列出待查收的交付，或分页读取指定快照。
+看到「待查收」后，先列出待查收交付，再分页读完并核对指定快照。读取后状态仍为「待查收」。
 
 ```zsh
 "$COLLAB" pickup --agent <initiator_id>
 "$COLLAB" pickup <msg_id> --run-id <run_id> --snapshot-id <snap_id>
 ```
 
-核对快照后显式确认查收（`--run-id` 与 `--snapshot-id` 必填）。
+核对无误后，发起方需显式传 `--ack` 标记该轮「已查收」（`--run-id` 与 `--snapshot-id` 必填）。
 
 ```zsh
 "$COLLAB" pickup <msg_id> --run-id <run_id> --snapshot-id <snap_id> --ack --by <initiator_id>
@@ -400,7 +400,8 @@ EOF
   - 兼容 NDJSON 与 `Content-Length` 帧格式，暴露 **14** 个工具：`collab_guide`、`collab_context`、`collab_list_messages`、`collab_show_message`、`collab_post_call`、`collab_post_review`、`collab_post_reply`、`collab_run`、`collab_wait`、`collab_pickup`、`collab_cancel`、`collab_api_chat`、`collab_memory_record`、`collab_memory_resolve`。
   - `collab_post_call` / `collab_post_review` / `collab_post_reply` 支持可选 `visibility`（`project`|`participants`），返回结构含 `visibility`。
   - `collab_post_call` 支持可选布尔参数 `worktree` 和可选字符串 `worktree_base`，对应 CLI 的 `--worktree` 和 `--worktree-base <ref>`。启用 `worktree` 后可指定基准。`collab_context` 可选 `include_memory` / `memory_*`；`collab_post_call` 可选 `memory_refs`。MCP 工具总数为 14；记忆写入仅锁定身份可用。
-  - **锁定模式**通过 `--agent <id>` 或 `COLLAB_AGENT` 绑定身份。`collab_run` 的 `force=true` 仅限锁定的任务发起方，已有轮次时必须传入与当前轮次匹配的 `expected_run_id`。锁定的任务参与者可调用 `collab_cancel`，发起方可用 `collab_pickup(id, run_id, snapshot_id, ack=true)` 确认待查收交付。
+  - **锁定模式**通过 `--agent <id>` 或 `COLLAB_AGENT` 绑定身份。`collab_run` 的 `force=true` 仅限锁定的任务发起方，已有轮次时必须传入与当前轮次匹配的 `expected_run_id`。锁定的任务参与者可调用 `collab_cancel`。
+  - **待查收交付**先用 `collab_pickup(id=...)` 读完并核对，有多轮时指定 `run_id`。读取后状态仍为「待查收」。核对无误后，发起方需在锁定会话显式调用 `collab_pickup(id=..., run_id=..., snapshot_id=..., ack=True)` 标记该轮「已查收」。
   - **共享受限模式**适用于未通过 `--agent` 或 `COLLAB_AGENT` 绑定身份的会话，仅限访问 `default` 项目。需要身份的工具须显式传入已注册且启用的 `agent` 或 `sender`。共享会话禁止 force 重跑、`collab_cancel` 与 `collab_pickup(..., ack=true)`。
   - **同项目非参与者 C 的可见性矩阵**：
     - `visibility=project`：C 可通过 `collab_context`（含 `load`）、`collab_list_messages`、`collab_show_message`、`collab_wait`、`collab_pickup(id=..., ack=false)`（`role="observer"`, `can_ack=false`）只读查看；写与控制（`collab_run`、`force` 重跑、`collab_cancel`、`collab_pickup ack=true`）始终仅限参与者/发起方。

@@ -499,7 +499,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   function pickupPromptFor(item) {
     const fromId = item?.from || '<from>';
     const runPart = item?.run_id ? `, run_id="${item.run_id}"` : '';
-    return `请切换到 ${fromId} 会话，先调用 collab_pickup(id="${item.id}"${runPart}) 查看交付成果，核对无误后再传 ack=true 确认查收。`;
+    return `请切换到锁定为 ${fromId} 的会话，先调用 collab_pickup(id="${item.id}"${runPart}) 读完并核对交付成果。若仍为「待查收」，请在核对无误后用读取结果中的 id、run_id 和 snapshot_id 再调用 collab_pickup(..., ack=True)，标记「已查收」。`;
   }
   function elapsedLabel(startedAt) {
     if (!startedAt) return '';
@@ -1683,7 +1683,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       mc.append(mh);
 
       if (kind === 'call' && dState === 'awaiting_pickup') {
-        mc.append(el('div', 'pickup-hint', `${m.to} 已完成/结束 ${m.from} 派发的任务（状态：${m.state_label || st}），请切回 ${m.from} 会话查收或确认`));
+        mc.append(el('div', 'pickup-hint', `请切回发起方 ${m.from} 的锁定会话，用 collab_pickup 读完并核对成果。读取后仍为「待查收」，核对无误后再用 ack=True 标记「已查收」。`));
       }
 
       if (kind === 'report') {

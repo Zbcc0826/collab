@@ -75,6 +75,11 @@ _BACKGROUND_TOOLS = _WAIT_TOOLS + _API_TOOLS
 CANCEL_WAIT_NOTE = (
     "客户端取消等待 ≠ 中止任务；如需强制中止后台执行请调用 collab_cancel(id, run_id) 或点击浮层「中止」按钮。"
 )
+PICKUP_NOTE = (
+    "先用 collab_pickup(id=...) 读完并核对交付成果（有多轮时指定 run_id）。读取后状态仍为「待查收」。"
+    "核对无误后，发起方需在锁定会话显式调用 "
+    "collab_pickup(id=..., run_id=..., snapshot_id=..., ack=True)，标记该轮「已查收」。"
+)
 # 含 collab_memory_record / collab_memory_resolve 后的固定工具数
 MCP_TOOL_COUNT = 14
 # MCP context 文本通道中项目记忆摘要的字数上限（structuredContent 仍保留完整 query 结果）
@@ -1065,6 +1070,8 @@ def format_pickup_list_text(payload: dict[str, Any]) -> str:
         f"待查收 ({payload.get('total_pending', len(pending))}):"
         + (f"（当前页 {len(pending)} 条，has_more={bool(payload.get('has_more'))}）" if pending else " 无")
     ]
+    if payload.get("pickup_note"):
+        lines.append(payload["pickup_note"])
     for item in pending:
         lines.append(
             f"  - {item['id']} run={item['run_id']} snap={item.get('snapshot_id') or '-'} "
@@ -1202,8 +1209,9 @@ class CollabMCPServer:
             f"{identity}"
             f"{MCP_TOOL_COUNT}-tool unified workflow: dispatch via collab_post_call -> start and bounded-wait via collab_run; "
             "if it returns delivery_mode='async_escalated' with run_id, follow up with read-only collab_wait; "
-            "retrieve deliverables across sessions with collab_pickup (read-only by default, paginate with run_id+snapshot_id+offset_chars), "
-            "and confirm delivery ONLY via explicit collab_pickup(id, run_id, snapshot_id, ack=true) in a locked initiator session. "
+            "read and verify the full deliverable with collab_pickup (read-only, paginate with run_id+snapshot_id+offset_chars). "
+            "Reading leaves delivery awaiting pickup. After verification, explicitly mark it picked up with "
+            "collab_pickup(id, run_id, snapshot_id, ack=true) in a locked initiator session. "
             "Specify dispatch_mode='manual' on collab_post_call when human pre-approval is required before execution "
             "(background watch --dispatch skips 'manual' calls). "
             "Omit cli to deliver an inbox-only task for the recipient to handle. "
@@ -1471,8 +1479,9 @@ class CollabMCPServer:
             {
                 "name": "collab_pickup",
                 "description": (
-                    "List awaiting_pickup/running_async deliveries (when id is omitted), paginate immutable redacted snapshot output by Unicode codepoints, "
-                    "or explicitly confirm pickup (ack=true with id+run_id+snapshot_id, initiator-only in locked mode). Read-only by default (ack=false)."
+                    "Omit id to list awaiting_pickup/running_async deliveries. Read and verify the full immutable redacted snapshot "
+                    "(ack=false, paginated by Unicode codepoints). Reading leaves delivery awaiting pickup. "
+                    "After verification, explicitly mark it picked up with ack=true and id+run_id+snapshot_id in a locked initiator session."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -1778,11 +1787,15 @@ class CollabMCPServer:
             guide["recent_deliveries_total"] = len(recent)
             guide["recent_deliveries_has_more"] = len(recent) > _MAX_GUIDE_RECENT_DELIVERIES
             if pending:
-                banner = [f"待查收交付 ({len(pending)}，其中需你确认 {guide['awaiting_my_ack_count']} 条):"]
+                guide["pickup_note"] = PICKUP_NOTE
+                banner = [
+                    f"待查收交付 ({len(pending)}，你发起的有 {guide['awaiting_my_ack_count']} 条)",
+                    PICKUP_NOTE,
+                ]
                 for item in pending[:3]:
                     banner.append(
                         f"  * {item['id']} (run={item['run_id']}, snap={item.get('snapshot_id') or '-'}) "
-                        f"[{item['status']}] {item['subject']} -> 用 collab_pickup 读取"
+                        f"[{item['status']}] {item['subject']}"
                     )
                 lines = banner + [""] + lines
         else:
@@ -1877,9 +1890,10 @@ class CollabMCPServer:
             )
             memory_text = format_memory_context_text(payload["memory"])
         if pending:
+            payload["pickup_note"] = PICKUP_NOTE
             top = [
-                f"[待查收 {len(pending)} 条] 请调用 collab_pickup 读取成果："
-                + "；".join(f"{it['id']}({it['run_id']})" for it in pending[:3]),
+                f"[待查收 {len(pending)} 条] " + "；".join(f"{it['id']}({it['run_id']})" for it in pending[:3]),
+                PICKUP_NOTE,
                 "",
             ]
             payload["digest"] = "\n".join(top) + payload["digest"]
@@ -2497,6 +2511,8 @@ class CollabMCPServer:
                 "total_active": len(views["active_runs"]),
                 "cancel_wait_note": CANCEL_WAIT_NOTE,
             }
+            if paged["total"]:
+                payload["pickup_note"] = PICKUP_NOTE
             return _tool_ok(format_pickup_list_text(payload), payload)
 
         if cursor is not None:

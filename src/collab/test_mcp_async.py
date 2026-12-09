@@ -551,6 +551,14 @@ class McpAsyncWorkflowTests(unittest.TestCase):
         self.assertEqual(ctx["structuredContent"]["pending_pickups_total"], 1)
         self.assertIn("待查收", ctx["content"][0]["text"])
 
+        pickup_list = agy.call_tool("collab_pickup", {})
+        for result in (g_agy, ctx, pickup_list):
+            note = result["structuredContent"]["pickup_note"]
+            text = result["content"][0]["text"]
+            self.assertEqual(text.splitlines()[1], note)
+            self.assertIn("读取后状态仍为「待查收」", note)
+            self.assertIn("collab_pickup(id=..., run_id=..., snapshot_id=..., ack=True)", note)
+
         # 确认后 Case C recent_deliveries 依然保留记录
         agy.call_tool(
             "collab_pickup",
@@ -558,6 +566,7 @@ class McpAsyncWorkflowTests(unittest.TestCase):
         )
         g_after = agy.call_tool("collab_guide", {"include_models": False})
         self.assertEqual(g_after["structuredContent"]["pending_pickups_total"], 0)
+        self.assertNotIn("pickup_note", g_after["structuredContent"])
         self.assertEqual(g_after["structuredContent"]["recent_deliveries_total"], 1)
 
         # collab_api_chat 在 max_wait_sec=50 时，默认 timeout=120 或显式 timeout=60 均直接报错引导异步工单
@@ -607,6 +616,13 @@ class McpAsyncWorkflowTests(unittest.TestCase):
         self.assertEqual(rc_list, 0, msg=err_list)
         listed = json.loads(out_list)
         self.assertEqual(listed["total_pending"], 1)
+        self.assertIn("读取后状态仍为「待查收」", listed["pickup_note"])
+        self.assertIn("--snapshot-id <snapshot_id> --ack", listed["pickup_note"])
+
+        rc_ctx, out_ctx, err_ctx = run_cli(["context", "--project", "default", "--agent", "agy"])
+        self.assertEqual(rc_ctx, 0, msg=err_ctx)
+        self.assertEqual(out_ctx.splitlines()[0], listed["pickup_note"])
+        self.assertIn("[done·待查收]", out_ctx)
 
         rc_read, out_read, err_read = run_cli(["pickup", msg_id, "--run-id", run_id, "--json"])
         self.assertEqual(rc_read, 0, msg=err_read)

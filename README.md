@@ -87,10 +87,11 @@
 ./bin/collab show <call_id>
 ```
 
-3. 查收交付快照（查看待查收列表并核对产出后，显式 `--ack` 确认「已读到」）：
+3. 查收交付快照。先列出待查收交付，再读完并核对指定轮次。读取后状态仍为「待查收」，核对无误后再显式传 `--ack` 标记「已查收」。
 
 ```zsh
 ./bin/collab pickup --agent demo-sender
+./bin/collab pickup <call_id> --run-id <run_id> --snapshot-id <snapshot_id>
 ./bin/collab pickup <call_id> --run-id <run_id> --snapshot-id <snapshot_id> --ack --by demo-sender
 ```
 
@@ -116,14 +117,14 @@
 |---|---|---|---|---|
 | 投递 | `pending` | `none` | `post call` / `collab_post_call` | 发起方 |
 | 执行 | `starting` / `running` | `running_async` | `run` / `run --detach` / `watch --dispatch` / 浮层「执行」 | 宿主 / `watch` / 用户 |
-| 结束待查收 | `done` 或 `error` | `awaiting_pickup` | 受管执行器正常结束或出错（仅读 `show` 不消除待查收） | 运行器自动投影 |
+| 结束待查收 | `done` 或 `error` | `awaiting_pickup` | 受管执行器正常结束或出错（读取成果后仍待查收） | 运行器自动投影 |
 | 主动中止 | `cancelled` | `none`（不进入待查收） | `cancel` / `collab_cancel` / 浮层「中止」 | 任务参与者 |
 | 确认已查收 | `done` 或 `error` | `picked_up` | `pickup --ack` / `collab_pickup(ack=true)` / `followup` / 浮层「标记已跟进」 / 发起方 `post review --verdict accept` | 发起方或人工 |
 | 验收闭环 | 保持原执行状态 | `picked_up` | **发起方** `post review --verdict accept`（第三方评审不改变交付态）；需要修订或驳回用 `--verdict revise\|reject`；被评价方可用 `post reply --stance accept\|clarify\|disagree` 回应 | 发起方 / 被评价方 |
 
 **`pickup --ack`、`followup` 与 `post review` 的选择边界：**
 
-- **`pickup --ack`**（MCP `collab_pickup(..., ack=true)`）：面向发起方 Agent 的**逐轮快照防呆确认**，必须同时校验 `run_id` 与 `snapshot_id`，只写入 `acked_at` / `acked_by` 表达「我已读到」，不生成评价留言。
+- 发起方 Agent 读完并核对交付快照后，用 **`pickup --ack`**（MCP `collab_pickup(..., ack=true)`）标记该轮「已查收」。确认时必须校验 `run_id` 和 `snapshot_id`，只写入 `acked_at` / `acked_by`，不生成评价留言。
 - **`followup`**（对应浮层「标记已跟进」）：面向**人工操作**或无锁定身份的**共享受限会话**做跟进收尾确认（`--snapshot-id` 可选）。
 - **`post review`**（MCP `collab_post_review`）：生成不可变评审留言回给执行者；当**原发起方**直接投递 `verdict=accept` 时，系统会自动顺带确认对应的已结束受管轮次（无需再重复跑一次 `pickup --ack`）。仅当评审人是该 call 的原发起方时才顺带确认交付态，第三方评审不会把 `delivery_state` 推到 `picked_up`。
 - **验收与「部分完成」语义**：`accept` 与 `call.status` 相互独立。已结束但非 `done`（如 `error`/超时/`cancelled`）的工单在最新评价为 `accept` 时，`context`、`summary.md` 和浮层显示「部分完成」，原始执行状态保持不变。
@@ -227,7 +228,7 @@ collab guide
 | `collab_post_call` / `collab_post_review` / `collab_post_reply` | 投递 call / review / reply（可选 `visibility`；返回结构含 `visibility`；`post_call` 可选 `memory_refs`） |
 | `collab_run` | 执行 call；支持有界等待与超时后的异步升级 |
 | `collab_wait` | 只读有界等待 / 状态快照（绝不派活、绝不 ack） |
-| `collab_pickup` | 列出/分页读取交付快照；显式 `ack=true` 确认查收 |
+| `collab_pickup` | 列出待查收交付或分页读取快照。读取后仍待查收，发起方核对无误后用 `ack=true` 标记已查收 |
 | `collab_cancel` | 由锁定会话中的任务参与者中止 `pending`、`starting` 或 `running` 的任务 |
 | `collab_api_chat` | 只读外部 helper 模型对话（超时受 `max_wait_sec` 约束） |
 | `collab_memory_record` / `collab_memory_resolve` | 锁定身份写入项目记忆（原文/候选与确认/驳回） |
@@ -253,7 +254,7 @@ collab guide
 
 - `collab_run` 和 `collab_wait` 均接受 `wait_sec`。`0` 表示立即返回，省略使用 `default_wait_sec`，超过 `max_wait_sec` 直接报错。服务内置默认值为 120 秒和 600 秒，Antigravity 安装时默认写入 45 秒和 50 秒。
 - 等待期满而任务尚未进入终态时返回 `delivery_mode=async_escalated`，已有轮次时附带 `run_id`。等待超时或客户端取消等待（`notifications/cancelled` / EOF）时，已启动的后台 Detached Worker 继续执行。中止任务可调用 `collab_cancel` 或使用浮层「中止」。
-- 受管轮次结束于 `done` 或 `error` 且尚未确认时，交付态为 `awaiting_pickup`（主动中止的 `cancelled` 轮次交付态为 `none`，不进入待查收）。发起方可在锁定会话显式调用 `collab_pickup(id, run_id, snapshot_id, ack=true)`、使用 CLI `pickup --ack`、点击浮层「标记已跟进」，或直接提交 `verdict=accept` 完成收尾。
+- 受管轮次结束于 `done` 或 `error` 且尚未确认时，交付态为 `awaiting_pickup`（主动中止的 `cancelled` 轮次交付态为 `none`，不进入待查收）。看到「待查收」后，先用 `collab_pickup(id=...)` 读完并核对交付成果。仅读取会保留「待查收」状态。核对无误后，发起方在锁定会话显式调用 `collab_pickup(id=..., run_id=..., snapshot_id=..., ack=True)` 标记「已查收」。也可使用 CLI `pickup --ack` 或浮层「标记已跟进」。原发起方提交 `verdict=accept` 时会顺带确认查收。
 - 支持多轮次 `run_id` / `snapshot_id`、`expected_run_id` CAS 重跑与 `idempotency_key` 幂等复用。
 - `post call` 省略 `--timeout` 时，`codex` 默认 900 秒，其余 CLI 默认 600 秒。执行失败且 `exit_code=124` 时标记为「执行超时」。错误和超时回执保留脱敏后的 `stderr` 尾部摘要。
 

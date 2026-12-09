@@ -441,6 +441,8 @@ def cmd_pickup(args: argparse.Namespace) -> int:
             "active_runs": views["active_runs"][: args.limit],
             "total_active": len(views["active_runs"]),
         }
+        if paged["total"]:
+            payload["pickup_note"] = adapters.CLI_PICKUP_NOTE
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
@@ -617,6 +619,8 @@ def cmd_context(args: argparse.Namespace) -> int:
         since=args.since,
         search=args.search,
     )
+    if any(row["delivery_state"] == "awaiting_pickup" for row in payload["timeline"]):
+        payload["digest"] = f"{adapters.CLI_PICKUP_NOTE}\n\n{payload['digest']}"
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
