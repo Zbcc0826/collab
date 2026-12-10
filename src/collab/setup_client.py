@@ -276,7 +276,7 @@ def render_skill_md(
     workspace_cli = f"COLLAB_ROOT={shlex.quote(str(root))} {display_cli}"
     dispatch_cli = (
         f"{workspace_cli} post call --from {agent_flag} --to <peer> --cli <runner> "
-        "--subject '<title>' --body-file <file>"
+        "--project '<project_id>' --subject '<title>' --body-file <file>"
     )
     api_cli = f"{workspace_cli} api chat <alias> '<prompt>'"
     body = (
@@ -295,10 +295,14 @@ def render_skill_md(
         f"- **CLI Entrypoint**: {_inline_code(display_cli)}\n"
         f"{mcp_note}\n"
         "## Quick Workflow (14-Tool Unified Sync/Async)\n\n"
-        f"1. **Inspect peers, context & pending pickups**: run {_inline_code(workspace_cli + ' guide')} or "
-        f"{_inline_code(workspace_cli + ' context --project default --agent ' + agent_flag)} "
-        "(or call `collab_guide` / `collab_context` via MCP to see `pending_pickups` and `recent_deliveries`).\n"
-        "2. **Dispatch & bounded-wait**: call `collab_post_call` -> `collab_run` "
+        f"1. **Find the project and its collaborators**: run {_inline_code(workspace_cli + ' guide')} or call `collab_guide`. "
+        f"Read the chosen project with {_inline_code(workspace_cli + ' context --project <project_id> --agent ' + agent_flag)} "
+        "or `collab_context(project=...)` to see `pending_pickups` and `recent_deliveries`.\n"
+        "2. **Dispatch & bounded-wait**: call `collab_post_call(project=...)` for a new task, or "
+        "`collab_post_call(relates_to=...)` to inherit an existing message's project. "
+        "Use `project='default'` only for default tasks. With CLI, use `--relates-to <message_id>` for follow-up tasks. "
+        "If both fields are supplied they must match, and an unknown related ID is rejected. "
+        "Check the returned project before calling `collab_run` "
         f"(CLI: {_inline_code(dispatch_cli)} "
         f"then {_inline_code(workspace_cli + ' run --detach <id>')}). "
         "Pass `dispatch_mode='manual'` only when pre-approval is required (note: background `watch --dispatch` automatically picks up non-`manual` calls).\n"

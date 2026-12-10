@@ -51,9 +51,14 @@ def _body(args: argparse.Namespace) -> str:
 
 
 def _post_raw(raw: dict[str, Any]) -> int:
-    message = schema.post_message(_root(), raw)
+    root = _root()
+    message = schema.post_message(root, raw)
     print(message["id"])
-    print(schema.message_path(_root(), message))
+    print(schema.message_path(root, message))
+    if message["kind"] == "call":
+        print(f"project={message['project']}", file=sys.stderr)
+        if not raw.get("project") and not raw.get("relates_to"):
+            print(f"警告：{schema.CALL_PROJECT_WARNING}", file=sys.stderr)
     return 0
 
 
@@ -79,16 +84,13 @@ def cmd_post_call(args: argparse.Namespace) -> int:
         call["output_path"] = args.output
     body_text = _body(args)
     root = _root()
-    # 先按 schema 规则解析实际工单项目，再 brief；避免省略 project 时误用 default
-    resolved_project = mcp_server.resolve_call_project_for_memory(
-        root,
-        project=args.project,
-        relates_to=args.relates_to,
+    project = schema.resolve_call_project(
+        root, args.project, args.relates_to, sender=args.sender, recipient=args.to,
     )
     # 内联 memory refs：派单时生成决定快照写入托管 input；与外部 --input 互斥
     prompt = mcp_server.compose_call_prompt_with_memory(
         root,
-        project=resolved_project,
+        project=project["id"],
         agent=args.sender,
         prompt=getattr(args, "prompt", None),
         body=body_text,
@@ -585,6 +587,11 @@ def cmd_project(args: argparse.Namespace) -> int:
         created = projects.create_project(root, args.name, args.agent, cwd=args.cwd)
         print(created["id"])
         return 0
+    if args.project_command == "call-routing":
+        if args.mode is not None:
+            projects.set_call_routing_mode(root, args.mode)
+        print(projects.call_routing_mode(root))
+        return 0
     if args.project_command == "members":
         if args.remove:
             updated = projects.remove_collaborators(root, args.id, args.agent)
@@ -1062,14 +1069,14 @@ def cmd_overlay(args: argparse.Namespace) -> int:
     return 2
 
 
-def _add_common(parser: argparse.ArgumentParser) -> None:
+def _add_common(parser: argparse.ArgumentParser, *, project_help: str = "项目 ID，省略时继承目标留言的项目") -> None:
     parser.add_argument("--from", dest="sender", required=True, help="发件代理")
     parser.add_argument("--to", required=True, help="收件代理")
     parser.add_argument("--subject", required=True, help="一行标题")
     parser.add_argument("--body", help="可选补充说明")
     parser.add_argument("--body-file", type=Path, help="从文件读补充说明")
     parser.add_argument("--tag", action="append", help="可选标签，可重复")
-    parser.add_argument("--project", help="项目 id，省略则写入默认项目")
+    parser.add_argument("--project", help=project_help)
     parser.add_argument("--visibility", choices=schema.VISIBILITIES, default=None, help="留言可见范围")
 
 
@@ -1175,17 +1182,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     post = sub.add_parser("post", help="投递一条留言")
     post_sub = post.add_subparsers(dest="post_command", required=True)
-    post_file = post_sub.add_parser("file", help="投递一份 JSON 留言")
+    post_file = post_sub.add_parser(
+        "file", help="投递一份 JSON 留言",
+        description="新工单用 project 指定项目，或用 relates_to 继承项目。严格模式要求至少提供一项。",
+    )
     post_file.add_argument("path", type=Path)
 
-    call = post_sub.add_parser("call", help="投递任务或纯收件箱留言")
-    _add_common(call)
+    call = post_sub.add_parser(
+        "call", help="投递任务或纯收件箱留言",
+        description="新任务用 --project；续派用 --relates-to。严格模式要求至少提供一项，默认项目也需显式选择。",
+    )
+    _add_common(call, project_help="项目 ID；可用 --relates-to 继承，默认项目请显式传 default")
     call.add_argument("--cli",
                       help="执行通道；省略或传 none 则仅投递收件箱")
     call.add_argument("--input", help="任务文件绝对路径（省略时使用 --prompt 或 --body 托管写入）")
     call.add_argument("--output", help="标准输出写入的绝对路径（省略时自动分配到项目托管目录）")
     call.add_argument("--prompt", help="内联任务内容（省略 --input 时写入项目托管附件）")
-    call.add_argument("--cwd", help="CLI 工作目录，默认项目 cwd 或协作目录")
+    call.add_argument("--cwd", help="CLI 工作目录，默认项目 cwd 或协作目录；此参数不决定派单项目")
     call.add_argument("--worktree", action="store_true", help="在独立 Git worktree 分支中隔离执行（执行后保留供验收/合并）")
     call.add_argument("--worktree-base", default=None, help="可选：worktree 基准 Git 引用，默认使用当前 HEAD")
     call.add_argument("--sandbox", choices=schema.SANDBOXES, help="仅 codex：read-only 或 workspace-write")
@@ -1203,7 +1216,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     call.add_argument("--overwrite", action="store_true", help="允许 run 覆盖已有产出")
     call.add_argument("--force", action="store_true", help="目标 Agent 暂不可用时仍强制投递")
-    call.add_argument("--relates-to", help="可选的相关留言 id")
+    call.add_argument("--relates-to", help="继承现有留言的项目；ID 必须存在。与 --project 并用时项目须一致")
     call.add_argument(
         "--memory-ref",
         action="append",
@@ -1301,6 +1314,11 @@ def build_parser() -> argparse.ArgumentParser:
     project_list = project_sub.add_parser("list", help="列出项目")
     project_list.add_argument("--all", action="store_true", help="包含已归档项目")
     project_list.add_argument("--json", action="store_true")
+    call_routing = project_sub.add_parser("call-routing", help="查看或设置本工作区的新工单项目校验")
+    call_routing.add_argument(
+        "mode", nargs="?", choices=projects.CALL_ROUTING_MODES,
+        help="warn 缺少项目时警告并回退到 default；strict 缺少项目时拒绝投递",
+    )
     project_create = project_sub.add_parser("create", help="新建项目")
     project_create.add_argument("--name", required=True)
     project_create.add_argument("--agent", action="append", help="协作者，可重复；省略则全选已启用智能体")

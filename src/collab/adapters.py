@@ -455,6 +455,7 @@ def build_guide(root: Path) -> dict[str, Any]:
         "agents": agents_out,
         "runners": runners_out,
         "projects": projects_out,
+        "call_routing": projects.call_routing_mode(root),
         "docs": doc_candidates,
         "onboarding": {
             "register_identity": f"{register} --wake poll --join default {register_options}",
@@ -474,25 +475,29 @@ def build_guide(root: Path) -> dict[str, Any]:
             ),
             "post_call_inline": (
                 f"{cli_path} post call --from <your_id> --to <target_id> "
-                "--cli <cli_id> --subject '<标题>' --prompt '<任务内容>'"
+                "--project '<project_id>' --cli <cli_id> --subject '<标题>' --prompt '<任务内容>'"
+            ),
+            "post_call_related": (
+                f"{cli_path} post call --from <your_id> --to <target_id> "
+                "--relates-to '<message_id>' --cli <cli_id> --subject '<标题>' --prompt '<任务内容>'"
             ),
             "post_call_worktree": (
                 f"{cli_path} post call --from <your_id> --to <target_id> "
-                "--cli <cli_id> --worktree --subject '<标题>' --prompt '<任务内容>'"
+                "--project '<project_id>' --cli <cli_id> --worktree --subject '<标题>' --prompt '<任务内容>'"
             ),
             "worktree_list": f"{cli_path} worktree list",
             "worktree_diff": f"{cli_path} worktree diff <msg_id>",
             "worktree_cleanup": f"{cli_path} worktree cleanup <msg_id>",
             "post_call_manual": (
                 f"{cli_path} post call --from <your_id> --to <target_id> "
-                "--cli <cli_id> --dispatch-mode manual --subject '<标题>' --prompt '<任务内容>'"
+                "--project '<project_id>' --cli <cli_id> --dispatch-mode manual --subject '<标题>' --prompt '<任务内容>'"
             ),
             "inbox_only": "没有本地 CLI 的成员（如桌面端或纯收发成员）可跳过 runner register。"
                           "派活或留言时省略 --cli，自动以 manual 模式投递到收件箱。"
                           "收件人处理后可用 collab post report 回执并结单。",
             "post_call_inbox": (
                 f"{cli_path} post call --from <your_id> --to <target_id> "
-                "--subject '<标题>' --prompt '<任务内容>'"
+                "--project '<project_id>' --subject '<标题>' --prompt '<任务内容>'"
             ),
             "post_report_inbox": (
                 f"{cli_path} post report --from <your_id> --target <call_id> --status done --summary '<结果摘要>'"
@@ -520,10 +525,10 @@ def build_guide(root: Path) -> dict[str, Any]:
             ),
             "call_api_model": (
                 f"{cli_path} post call --from <your_id> --to <target_id> "
-                "--cli api --model <alias> --subject '<标题>' --prompt '<任务内容>'"
+                "--project '<project_id>' --cli api --model <alias> --subject '<标题>' --prompt '<任务内容>'"
             ),
             "check_inbox": f"{cli_path} list --to <your_id>",
-            "read_context": f"{cli_path} context --project default --agent <your_id>",
+            "read_context": f"{cli_path} context --project '<project_id>' --agent <your_id>",
             "setup_discovery": f"{cli_path} setup --client auto",
             "start_mcp_server": f"{cli_path} mcp --root {root} --agent <your_id>",
         },
@@ -553,6 +558,10 @@ def format_guide_text(guide: dict[str, Any]) -> str:
     lines.append("活跃项目 (projects):")
     for pj in guide["projects"]:
         lines.append(f"  - {pj['id']} ({pj['name']}) members={','.join(pj.get('collaborators') or [])}")
+    lines.append(
+        f"派单模式 {guide['call_routing']}：新任务用 --project，续派用 --relates-to。"
+        "需要默认项目时用 --project default。"
+    )
     lines.extend(
         [
             "",
@@ -575,6 +584,7 @@ def format_guide_text(guide: dict[str, Any]) -> str:
             f"     {guide['onboarding']['call_api_model']}",
             f"  4) 向其他代理派活 / 异步拉起 / 查收确认 / 验收评价 / 看上下文:",
             f"     {guide['onboarding']['post_call_inline']}",
+            f"     {guide['onboarding']['post_call_related']}",
             f"     {guide['onboarding']['run_detach']}",
             f"     {guide['onboarding']['pickup_note']}",
             f"     {guide['onboarding']['pickup']}",

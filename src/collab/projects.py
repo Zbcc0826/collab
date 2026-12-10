@@ -25,6 +25,7 @@ FILENAME = "projects.json"
 # 安装后就存在的项目。旧留言没有 project 字段时都归到这里。
 DEFAULT_ID = "default"
 DEFAULT_NAME = "默认项目"
+CALL_ROUTING_MODES = ("warn", "strict")
 NAME_MAX = 40
 _ID_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
@@ -68,6 +69,23 @@ def _load(root) -> dict[str, Any]:
 
 def _save(root, data: dict[str, Any]) -> None:
     registry.write_json(registry.safe_path(root, FILENAME), data)
+
+
+def call_routing_mode(root) -> str:
+    """迁移期允许旧派单回退；strict 要求每张新工单表明项目。"""
+    mode = _load(root).get("call_routing", "warn")
+    if mode not in CALL_ROUTING_MODES:
+        raise ValueError("项目表 call_routing 必须为 warn 或 strict")
+    return mode
+
+
+def set_call_routing_mode(root, mode: str) -> None:
+    if mode not in CALL_ROUTING_MODES:
+        raise ValueError("派单路由必须为 warn 或 strict")
+    with registry.transaction(root):
+        data = _load(root)
+        data["call_routing"] = mode
+        _save(root, data)
 
 
 def _enabled_ids(agents: dict[str, Any]) -> list[str]:
@@ -172,7 +190,7 @@ def ensure_default(root) -> dict[str, Any]:
             "collaborators": _enabled_ids(agents) or list(agents),
             "created_at": now_iso(),
         }
-        data = {"v": 1, "projects": [created, *rows]}
+        data["projects"] = [created, *rows]
         _save(root, data)
         return _project_dict(created)
 

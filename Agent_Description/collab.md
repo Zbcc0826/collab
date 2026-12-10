@@ -50,7 +50,7 @@ COLLAB='./bin/collab'
 5. **给没有 runner 的成员派活 / 留言**：`collab post call`（及 MCP `collab_post_call`）可直接**省略 `--cli`**（或传 `--cli none`）。系统自动按 `dispatch_mode=manual` 投递为纯收件箱留言；`watch --dispatch` 自动跳过，**不需要**执行 `collab run`，收件人轮询或人工查看即可。
    ```zsh
    "$COLLAB" post call \
-     --from '<sender_id>' --to '<recipient_id>' \
+     --from '<sender_id>' --to '<recipient_id>' --project '<project_id>' \
      --subject '请阅后回执' --prompt '请核对任务说明。'
    "$COLLAB" post report \
      --from '<recipient_id>' --target '<call_id>' \
@@ -86,7 +86,7 @@ COLLAB='./bin/collab'
 | `id` | 工具生成的唯一文件名 |
 | `kind` | `call`（派活）、`review`（评价）、`reply`（回应评价）、`report`（执行完工自动回执） |
 | `from` / `to` | 发件人与收件人（已注册且启用的 Agent ID） |
-| `project` | 所属项目 ID（省略时 `review`/`reply`/`report` 及带 `relates_to` 的留言自动继承目标项目，否则进 `default`） |
+| `project` | 所属项目 ID。新工单用 `project` 指定，或用 `relates_to` 继承现有留言的项目。`review`、`reply`、`report` 继承目标项目 |
 | `created_at` | 带本机时区的 ISO8601 时间戳 |
 | `subject` | 一行标题（≤ 200 字） |
 | `body` / `relates_to` / `tags` | 可选说明、关联留言 ID、最多 8 个标签 |
@@ -100,11 +100,13 @@ COLLAB='./bin/collab'
 
 `dispatch_mode` 支持 `auto`（默认）和 `manual`，兼容旧值 `sync` → `auto`、`async` → `manual`。
 
+新派单按 `collab guide` 或 `collab_guide` 列出的 ID 填 `--project`，续派用 `--relates-to <message_id>`。两项同时提供时必须同项目，找不到或无权关联的留言会报错。默认项目也请写 `--project default`。可用 `collab project call-routing` 查看模式。迁移期 `warn` 会提示缺失项目并使用 `default`，`strict` 会拒绝缺少两项的新工单。在 MCP 中分别传 `project` 或 `relates_to`，检查返回的 `project` 后再执行。
+
 内联任务可省略 `--input` 和 `--output`，文件会自动托管到 `projects/<id>/artifacts/<msg_id>/`。
 
 ```zsh
 "$COLLAB" post call \
-  --from '<sender_id>' --to codex --cli codex \
+  --from '<sender_id>' --to codex --project '<project_id>' --cli codex \
   --subject '核对模块入口与单测' \
   --prompt '只读检查项目结构与测试命令。'
 ```
@@ -113,7 +115,7 @@ COLLAB='./bin/collab'
 
 ```zsh
 "$COLLAB" post call \
-  --from '<sender_id>' --to demo-bot --cli echo-cli \
+  --from '<sender_id>' --to demo-bot --project '<project_id>' --cli echo-cli \
   --dispatch-mode manual \
   --subject '需人工确认后再跑' --prompt '……'
 ```
@@ -122,7 +124,7 @@ COLLAB='./bin/collab'
 
 ```zsh
 "$COLLAB" post call \
-  --from '<sender_id>' --to worker \
+  --from '<sender_id>' --to worker --project '<project_id>' \
   --subject '桌面端成员留言' --prompt '请在会话内查阅并回复。'
 ```
 
@@ -130,7 +132,7 @@ COLLAB='./bin/collab'
 
 ```zsh
 "$COLLAB" post call \
-  --from '<sender_id>' --to demo-bot --cli echo-cli \
+  --from '<sender_id>' --to demo-bot --project '<project_id>' --cli echo-cli \
   --visibility participants \
   --subject '双方私密核对' --prompt '……'
 ```
@@ -139,7 +141,7 @@ COLLAB='./bin/collab'
 
 ```zsh
 "$COLLAB" post call \
-  --from '<sender_id>' --to cursor-cli --cli cursor-cli --mode ask \
+  --from '<sender_id>' --to cursor-cli --project '<project_id>' --cli cursor-cli --mode ask \
   --subject '代码审查' \
   --input "$PWD/task.md" \
   --output "$PWD/result.txt" \
@@ -160,7 +162,7 @@ COLLAB='./bin/collab'
   "$COLLAB" api models --alias fast-chat --json
   "$COLLAB" api chat fast-chat '总结变更要点'
   printf '%s\n' '总结变更要点' | "$COLLAB" api chat fast-chat
-  "$COLLAB" post call --from '<sender_id>' --to demo-bot --cli api --model fast-chat --subject '快速摘要' --prompt '总结变更要点'
+  "$COLLAB" post call --from '<sender_id>' --to demo-bot --project '<project_id>' --cli api --model fast-chat --subject '快速摘要' --prompt '总结变更要点'
   ```
 
   `api chat` 省略提示参数时从 stdin 读取。
@@ -185,7 +187,7 @@ COLLAB='./bin/collab'
 给本地 CLI 工单加 `--worktree` 后，每轮执行会创建独立的 Git worktree 与分支。执行目录须在已有提交的本地 Git 仓库内，默认基准是仓库的 `HEAD`。用 `--worktree-base <ref>` 选择分支、标签或提交。API 通道和纯收件箱工单跳过此功能。
 
 ```zsh
-"$COLLAB" post call --from '<sender_id>' --to '<recipient_id>' --cli codex \
+"$COLLAB" post call --from '<sender_id>' --to '<recipient_id>' --project '<project_id>' --cli codex \
   --cwd "$PWD" --worktree --worktree-base HEAD --sandbox workspace-write \
   --subject '隔离执行代码任务' --prompt '完成修改并汇报验证结果。'
 "$COLLAB" worktree list

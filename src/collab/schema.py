@@ -27,6 +27,12 @@ DISPATCH_MODES = ("auto", "manual")
 VISIBILITIES = ("project", "participants")
 DEFAULT_NEW_VISIBILITY = "project"
 LEGACY_DEFAULT_VISIBILITY = "participants"
+CALL_PROJECT_REQUIRED = (
+    "请用 --project <项目 ID>（MCP/JSON: project）指定项目，"
+    "或用 --relates-to <工单 ID>（MCP/JSON: relates_to）继承关联项目。"
+    "如需默认项目，请显式指定 default。"
+)
+CALL_PROJECT_WARNING = f"本次派单回退到 default。{CALL_PROJECT_REQUIRED}"
 _LEGACY_DISPATCH_MODE = {"sync": "auto", "async": "manual"}
 DELIVERY_STATES = ("none", "running_async", "awaiting_pickup", "picked_up")
 DELIVERY_STATE_LABELS = {
@@ -647,7 +653,14 @@ def _prepare_message(
     if kind == "call":
         if "review" in raw or "reply" in raw or "report" in raw:
             raise ValueError("call 留言不能同时带 review、reply 或 report")
-        project = _resolve_project(message, raw, root, None, new)
+        if new:
+            project = resolve_call_project(
+                root, raw.get("project"), raw.get("relates_to"),
+                sender=message["from"], recipient=message["to"],
+            )
+            message["project"] = project["id"]
+        else:
+            project = _resolve_project(message, raw, root, None, new)
         raw_call = raw.get("call")
         if not isinstance(raw_call, dict):
             raise ValueError("call 必须是对象")
@@ -766,6 +779,39 @@ def _find_related_message(root: Path, relates: str | None) -> dict[str, Any] | N
         except (ValueError, FileNotFoundError):
             pass
     return None
+
+
+def resolve_call_project(
+    root: Path,
+    project: Any,
+    relates_to: str | None,
+    *,
+    sender: str,
+    recipient: str,
+    default_only: bool = False,
+) -> dict[str, Any]:
+    """解析新工单项目，供记忆快照预检和落盘校验共用。"""
+    if project is not None and (not isinstance(project, str) or not project.strip()):
+        raise ValueError("project 必须是非空的项目 ID")
+    if default_only and project not in (None, projects.DEFAULT_ID):
+        raise PermissionError("共享 MCP 会话仅允许投递到 default；请使用绑定 --agent 的独占会话投递其他项目")
+    if relates_to is not None:
+        _, related = find_message(root, relates_to)
+        related_project = projects.project_of(related)
+        if (default_only and related_project != projects.DEFAULT_ID) or not can_read_message(related, sender):
+            raise PermissionError("无权关联该留言")
+        try:
+            projects.require_collaborators(root, related_project, sender, allow_archived=True)
+        except ValueError as exc:
+            raise PermissionError("无权关联该留言") from exc
+        if project not in (None, related_project):
+            raise ValueError("relates_to 必须指向同一个项目里的留言")
+        project = related_project
+    if project is None:
+        if projects.call_routing_mode(root) == "strict":
+            raise ValueError(CALL_PROJECT_REQUIRED)
+        project = projects.DEFAULT_ID
+    return projects.require_collaborators(root, project, sender, recipient)
 
 
 def _resolve_visibility(

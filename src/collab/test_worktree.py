@@ -417,7 +417,7 @@ class WorktreeTests(unittest.TestCase):
         guide = adapters.build_guide(self.root)
         rendered = adapters.format_guide_text(guide)
         commands = {
-            "post_call_worktree": "post call --from <your_id> --to <target_id> --cli <cli_id> --worktree "
+            "post_call_worktree": "post call --from <your_id> --to <target_id> --project '<project_id>' --cli <cli_id> --worktree "
                                   "--subject '<标题>' --prompt '<任务内容>'",
             "worktree_list": "worktree list",
             "worktree_diff": "worktree diff <msg_id>",

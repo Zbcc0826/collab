@@ -27,7 +27,7 @@
 # --from 使用已注册身份（如内置成员 agy / codex），勿假设必须新注册 coordinator
 # 有本地 CLI runner 时
 collab post call \
-  --from <sender_id> --to <AGENT_ID> \
+  --from <sender_id> --to <AGENT_ID> --project '<project_id>' \
   --cli <runner_id> \
   --subject '只读检查任务' \
   --prompt '请只读审查指定模块并给出结论。'
@@ -35,7 +35,7 @@ collab post call \
 # 无本地 CLI runner：省略 --cli（或 --cli none）→ 纯收件箱留言（dispatch_mode=manual）
 # watch --dispatch 会跳过；不需要 collab run，收件人轮询/人工查看即可
 collab post call \
-  --from <sender_id> --to <AGENT_ID> \
+  --from <sender_id> --to <AGENT_ID> --project '<project_id>' \
   --subject '请阅后回复' \
   --prompt '请在会话内查阅本留言并回复。'
 ```

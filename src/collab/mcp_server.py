@@ -86,29 +86,6 @@ MCP_TOOL_COUNT = 14
 _MEMORY_CONTEXT_TEXT_MAX_CHARS = 4_000
 
 
-def resolve_call_project_for_memory(
-    root: Path,
-    *,
-    project: str | None,
-    relates_to: str | None,
-) -> str:
-    """解析内联派单实际工单项目，与 schema._resolve_project(call, 无 target) 对齐。
-
-    省略 project 时从 relates_to 继承；显式 project 与关联留言冲突时提前拒绝，
-    避免用 default 误 brief 后把其他项目记忆写入继承工单。
-    """
-    related = schema._find_related_message(root, relates_to) if relates_to else None
-    if project in (None, ""):
-        if related is not None:
-            return projects.project_of(related)
-        return projects.DEFAULT_ID
-    if not isinstance(project, str):
-        raise ValueError("project 必须是字符串")
-    if related is not None and projects.project_of(related) != project:
-        raise ValueError("relates_to 必须指向同一个项目里的留言")
-    return project
-
-
 def compose_call_prompt_with_memory(
     root: Path,
     *,
@@ -121,7 +98,7 @@ def compose_call_prompt_with_memory(
 ) -> str | None:
     """把已确认决定快照内联进派单 prompt；与外部 input 文件互斥。
 
-    调用方须先传入 resolve_call_project_for_memory 得到的实际项目。
+    调用方须先传入 schema.resolve_call_project 得到的实际项目 ID。
     无 memory_refs 时原样返回 prompt（可为 None）。有 refs 时直接 memory.brief
    （不经 query 再解析），在派单当下固化文本到托管 input.md。
     """
@@ -1208,6 +1185,8 @@ class CollabMCPServer:
             f"(wait_budget default={self.default_wait_sec:g}s, max={self.max_wait_sec:g}s). "
             f"{identity}"
             f"{MCP_TOOL_COUNT}-tool unified workflow: dispatch via collab_post_call -> start and bounded-wait via collab_run; "
+            "Pass project for new tasks or relates_to to inherit the project of an existing message. "
+            "Use project='default' when you intend the default project. "
             "if it returns delivery_mode='async_escalated' with run_id, follow up with read-only collab_wait; "
             "read and verify the full deliverable with collab_pickup (read-only, paginate with run_id+snapshot_id+offset_chars). "
             "Reading leaves delivery awaiting pickup. After verification, explicitly mark it picked up with "
@@ -1327,6 +1306,10 @@ class CollabMCPServer:
                 "name": "collab_post_call",
                 "description": (
                     "Post a task call envelope to another agent's inbox. "
+                    "Set project for a new task, or relates_to to inherit an accessible existing message's project. "
+                    "If both are provided they must agree. Use project='default' explicitly for default tasks. "
+                    "Strict workspaces reject requests missing both. During migration, warn mode returns a warning and uses default. "
+                    "The result includes the resolved project. "
                     "Locked sessions default to and enforce --agent; shared mode requires an explicit registered & enabled sender in project 'default'."
                 ),
                 "inputSchema": {
@@ -1338,9 +1321,9 @@ class CollabMCPServer:
                         "prompt": {"type": "string", "description": "Primary task instructions written to managed input.md."},
                         "body": {"type": "string", "description": "Optional supplementary notes."},
                         "sender": {"type": "string", "description": "Sender agent id (must match --agent in locked mode; required in shared mode)."},
-                        "project": {"type": "string"},
+                        "project": {"type": "string", "description": "Project ID from collab_guide. Set explicitly unless inheriting via relates_to."},
                         "visibility": _VISIBILITY_SCHEMA,
-                        "cwd": {"type": "string", "description": "Optional working directory (defaults to project cwd)."},
+                        "cwd": {"type": "string", "description": "Optional execution directory (defaults to project cwd). Does not select the project."},
                         "worktree": {"type": "boolean", "default": False, "description": "Run in an isolated Git worktree branch under the project directory."},
                         "worktree_base": {"type": "string", "description": "Optional base Git ref for --worktree (defaults to HEAD)."},
                         "sandbox": {"type": "string", "enum": list(schema.SANDBOXES)},
@@ -1352,7 +1335,10 @@ class CollabMCPServer:
                             "enum": ["auto", "manual", "sync", "async"],
                             "description": "Defaults to 'auto' with a runner. Inbox-only calls use 'manual' for recipient handling.",
                         },
-                        "relates_to": {"type": "string"},
+                        "relates_to": {
+                            "type": "string",
+                            "description": "ID of an accessible existing message. Inherits its project when project is omitted. Unknown IDs and project conflicts are rejected.",
+                        },
                         "tags": {"type": "array", "items": {"type": "string"}},
                         "overwrite": {"type": "boolean", "default": False},
                         "force": {"type": "boolean", "default": False},
@@ -2018,28 +2004,20 @@ class CollabMCPServer:
         to = _require_str(args, "to")
         cli = _optional_str(args, "cli")
         subject = _require_str(args, "subject")
-        project = _optional_str(args, "project")
-        if not is_locked and project is not None and project != projects.DEFAULT_ID:
-            raise PermissionError("共享 MCP 会话未锁定身份，仅允许在默认共享项目 default 投递")
+        project = args.get("project")
 
         prompt = args.get("prompt")
         if prompt is not None and not isinstance(prompt, str):
             raise ValueError("prompt 必须是字符串")
         body = _optional_str(args, "body") or ""
         memory_refs = _optional_str_list(args, "memory_refs")
-        relates_to = _optional_str(args, "relates_to")
-        related = schema._find_related_message(self.root, relates_to) if relates_to is not None else None
-        if related is not None:
-            self._require_message_access(related, sender, is_locked, allow_project_read=True, action="关联")
-        # 与 schema 继承规则对齐后再 brief，禁止误用 default 把其他项目记忆带入
-        resolved_project = resolve_call_project_for_memory(
-            self.root,
-            project=project,
-            relates_to=relates_to,
+        relates_to = args.get("relates_to")
+        resolved_project = schema.resolve_call_project(
+            self.root, project, relates_to, sender=sender, recipient=to, default_only=not is_locked,
         )
         prompt = compose_call_prompt_with_memory(
             self.root,
-            project=resolved_project,
+            project=resolved_project["id"],
             agent=sender,
             prompt=prompt,
             body=body,
@@ -2096,7 +2074,11 @@ class CollabMCPServer:
             "worktree": bool(message["call"].get("worktree")),
         }
         cli_label = message["call"]["cli"] or "none"
-        return _tool_ok(f"posted call {message['id']} ({sender} -> {to}, cli={cli_label})\n{msg_path}", result)
+        detail = f"posted call {message['id']} ({sender} -> {to}, cli={cli_label}, project={message['project']})\n{msg_path}"
+        if project is None and relates_to is None:
+            result["warning"] = schema.CALL_PROJECT_WARNING
+            detail += f"\n警告：{schema.CALL_PROJECT_WARNING}"
+        return _tool_ok(detail, result)
 
     def _post_review_or_reply(self, args: dict[str, Any], *, kind: str) -> dict[str, Any]:
         sender, is_locked = self._resolve_caller(args, "sender")

@@ -15,7 +15,7 @@ import unittest.mock
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from collab import availability, cli, codex_probe, mail, projects, registry, runners, schema
+from collab import availability, cli, codex_probe, mail, mcp_server, projects, registry, runners, schema
 from collab.overlay import data as overlay_data
 from collab.overlay import server as overlay_server
 
@@ -78,6 +78,107 @@ class ProjectCase(unittest.TestCase):
         self.assertIn("cursor-cli", default["collaborators"])
         visible = schema.list_messages(self.root, project="default")
         self.assertEqual([item["id"] for item in visible], [message["id"]])
+
+    def test_cli_call_routing_migration_and_json_validation(self) -> None:
+        def run(*args: str) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                status = cli.main(list(args))
+            return status, out.getvalue(), err.getvalue()
+
+        repo = self.root / "repo"
+        repo.mkdir()
+        team = projects.create_project(self.root, "Example project", ["cursor-cli", "codex"], cwd=str(repo))
+        call = (
+            "post", "call", "--from", "cursor-cli", "--to", "codex", "--subject", "路由测试",
+            "--prompt", "仅测试投递", "--cwd", str(repo), "--force",
+        )
+
+        status, output, info = run(*call)
+        self.assertEqual(status, 0, info)
+        message_id, message_path = output.splitlines()
+        self.assertTrue(Path(message_path).is_file())
+        self.assertEqual(schema.find_message(self.root, message_id)[1]["project"], "default")
+        self.assertIn(schema.CALL_PROJECT_WARNING, info)
+        status, _, stderr = run(*call, "--relates-to", "")
+        self.assertNotEqual(status, 0)
+        self.assertIn("id 必须是", stderr)
+        self.assertEqual(run("project", "call-routing", "strict"), (0, "strict\n", ""))
+
+        status, output, info = run(*call, "--project", team["id"])
+        self.assertEqual(status, 0, info)
+        parent_id = output.splitlines()[0]
+        self.assertEqual(info.strip(), f"project={team['id']}")
+
+        status, output, info = run(*call, "--relates-to", parent_id)
+        self.assertEqual(status, 0, info)
+        self.assertEqual(schema.find_message(self.root, output.splitlines()[0])[1]["project"], team["id"])
+        before = schema.iter_message_files(self.root)
+        artifacts = set(self.root.glob("projects/*/artifacts/*"))
+        for options, error in (
+            ((), schema.CALL_PROJECT_REQUIRED),
+            (("--relates-to", "missing-call"), "找不到留言"),
+            (("--project", "default", "--relates-to", "missing-call"), "找不到留言"),
+            (("--project", "default", "--relates-to", parent_id), "同一个项目"),
+        ):
+            with self.subTest(options=options):
+                status, _, stderr = run(*call, *options)
+                self.assertNotEqual(status, 0)
+                self.assertIn(error, stderr)
+
+        raw_path = self.root / "call.json"
+        raw = {
+            "v": 1, "kind": "call", "from": "cursor-cli", "to": "codex",
+            "subject": "JSON 路由测试", "call": {"prompt": "仅测试投递"},
+        }
+        for fields, error in (({}, schema.CALL_PROJECT_REQUIRED), ({"relates_to": "missing-call"}, "找不到留言")):
+            raw_path.write_text(json.dumps({**raw, **fields}), encoding="utf-8")
+            status, _, stderr = run("post", "file", str(raw_path))
+            self.assertNotEqual(status, 0)
+            self.assertIn(error, stderr)
+        self.assertEqual(set(schema.iter_message_files(self.root)), set(before))
+        self.assertEqual(set(self.root.glob("projects/*/artifacts/*")), artifacts)
+
+        raw_path.write_text(json.dumps({**raw, "project": "default"}), encoding="utf-8")
+        status, output, info = run("post", "file", str(raw_path))
+        self.assertEqual(status, 0, info)
+        self.assertEqual(schema.find_message(self.root, output.splitlines()[0])[1]["project"], "default")
+
+    def test_mcp_interleaved_project_dispatch_and_strict_preflight(self) -> None:
+        server = mcp_server.CollabMCPServer(self.root, default_agent="gemini")
+        call = {"to": "cursor-cli", "subject": "路由测试", "prompt": "仅测试投递", "force": True}
+        legacy = server.call_tool("collab_post_call", call)
+        self.assertIn("warning", legacy["structuredContent"])
+        self.assertEqual(legacy["structuredContent"]["project"], "default")
+        blank_related = server.call_tool("collab_post_call", {**call, "relates_to": ""})
+        self.assertTrue(blank_related["isError"])
+        self.assertIn("id 必须是", blank_related["content"][0]["text"])
+
+        projects.set_call_routing_mode(self.root, "strict")
+        members = ["gemini", "cursor-cli"]
+        alpha = projects.create_project(self.root, "skills project", members)["id"]
+        beta = projects.create_project(self.root, "bid project", members)["id"]
+        for project in (alpha, beta, alpha, "default"):
+            result = server.call_tool("collab_post_call", {**call, "project": project})
+            self.assertFalse(result["isError"], result)
+            payload = result["structuredContent"]
+            self.assertNotIn("warning", payload)
+            self.assertEqual(payload["project"], project)
+            if project == alpha:
+                parent_id = payload["id"]
+        child = server.call_tool("collab_post_call", {**call, "relates_to": parent_id})
+        self.assertEqual(child["structuredContent"]["project"], alpha)
+        for fields, error in (
+            ({"cwd": str(self.root)}, schema.CALL_PROJECT_REQUIRED),
+            ({"relates_to": "missing-call"}, "找不到留言"),
+            ({"project": beta, "relates_to": parent_id}, "同一个项目"),
+        ):
+            with self.subTest(fields=fields):
+                with unittest.mock.patch.object(mcp_server, "compose_call_prompt_with_memory") as compose:
+                    result = server.call_tool("collab_post_call", {**call, **fields})
+                    self.assertTrue(result["isError"], result)
+                    self.assertIn(error, result["content"][0]["text"])
+                    compose.assert_not_called()
 
     def test_legacy_cursor_registration_becomes_cursor_cli(self) -> None:
         legacy = registry.record("cursor", "Cu", doc="Agent_Description/cursor.md")

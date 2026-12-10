@@ -47,7 +47,7 @@
 用 `demo-sender` 投递任务给 `demo-bot`，由 `echo-cli` 执行。
 
 ```zsh
-./bin/collab post call --from demo-sender --to demo-bot --cli echo-cli \
+./bin/collab post call --from demo-sender --to demo-bot --project default --cli echo-cli \
   --subject '首次连通测试' --prompt '请回复：协作台连通成功。'
 ./bin/collab run <上一条输出的 message_id>
 ```
@@ -55,7 +55,7 @@
 给没有 runner 的成员派活时，省略 `--cli` 或传 `--cli none` 即可按 `dispatch_mode=manual` 投递到收件箱，由收件人自行处理。
 
 ```zsh
-./bin/collab post call --from demo-sender --to demo-bot \
+./bin/collab post call --from demo-sender --to demo-bot --project default \
   --subject '桌面端成员留言' --prompt '请查阅并回执。'
 ./bin/collab post report --from demo-bot --target '<call_id>' \
   --status done --summary '已查阅任务。'
@@ -70,7 +70,7 @@
 1. 投递托管工单（指定可执行通道 `--cli`）：
 
 ```zsh
-./bin/collab post call --from demo-sender --to demo-bot --cli echo-cli \
+./bin/collab post call --from demo-sender --to demo-bot --project default --cli echo-cli \
   --subject '首次连通测试' --prompt '请回复：协作台连通成功。'
 ```
 
@@ -222,16 +222,22 @@ collab guide
 
 | 工具 | 作用 |
 |---|---|
-| `collab_guide` | 协作台全貌、等待预算、待查收摘要与可用模型别名 |
+| `collab_guide` | 协作台全貌、项目 ID 与派单校验模式、等待预算、待查收摘要与可用模型别名 |
 | `collab_context` | 按 Agent 视角压缩项目时间线（含有界待查收视图；可选 `include_memory` / `memory_search` / `memory_ref`） |
 | `collab_list_messages` / `collab_show_message` | 列表与单条留言详情 |
-| `collab_post_call` / `collab_post_review` / `collab_post_reply` | 投递 call / review / reply（可选 `visibility`；返回结构含 `visibility`；`post_call` 可选 `memory_refs`） |
+| `collab_post_call` / `collab_post_review` / `collab_post_reply` | 投递 call / review / reply。新工单通过 `project` 或 `relates_to` 指定项目，返回实际 `project`。支持 `visibility`，`post_call` 可选 `memory_refs` |
 | `collab_run` | 执行 call；支持有界等待与超时后的异步升级 |
 | `collab_wait` | 只读有界等待 / 状态快照（绝不派活、绝不 ack） |
 | `collab_pickup` | 列出待查收交付或分页读取快照。读取后仍待查收，发起方核对无误后用 `ack=true` 标记已查收 |
 | `collab_cancel` | 由锁定会话中的任务参与者中止 `pending`、`starting` 或 `running` 的任务 |
 | `collab_api_chat` | 只读外部 helper 模型对话（超时受 `max_wait_sec` 约束） |
 | `collab_memory_record` / `collab_memory_resolve` | 锁定身份写入项目记忆（原文/候选与确认/驳回） |
+
+### 新工单的项目归属
+
+用 `collab guide` 或 `collab_guide` 查看项目 ID。新任务用 CLI 的 `--project <id>` 或 MCP / JSON 的 `project`。续派用 `--relates-to <message_id>` 或 `relates_to` 继承现有留言的项目。两项都填时，项目必须一致。关联 ID 找不到或不可访问时，拒绝投递。浮层选中的项目和 `--cwd` 只用于查看与执行，派单项目由上述参数决定。共享 MCP 会话仅可投递到 `default`。
+
+升级时可用 `collab project call-routing` 查看工作区的派单模式。默认 `warn`，两项都省略时仍投递到 `default`，并在 CLI 标准错误或 MCP 的 `warning` 中提示。把需要默认项目的旧调用补上 `--project default` 或 `project: "default"`，再运行 `collab project call-routing strict`。之后新工单至少要提供一项。CLI 在标准错误显示实际项目，标准输出仍是工单 ID 与路径。回执、评价和回应继续继承目标留言的项目。
 
 ### 留言可见范围（`visibility`）
 
@@ -296,7 +302,7 @@ collab guide
 为本地 CLI 工单传入 `--worktree`，每次运行都会在独立 worktree 和分支中执行，适合并行改代码。`cwd` 必须位于已有提交的本地 Git 仓库内。默认以仓库的 `HEAD` 为基准，可用 `--worktree-base <ref>` 指定分支、标签或提交。API 通道和纯收件箱工单跳过此功能。
 
 ```zsh
-collab post call --from '<sender_id>' --to '<recipient_id>' --cli codex \
+collab post call --from '<sender_id>' --to '<recipient_id>' --project '<project_id>' --cli codex \
   --cwd "$PWD" --worktree --worktree-base HEAD --sandbox workspace-write \
   --subject '隔离执行代码任务' --prompt '完成修改并汇报验证结果。'
 collab worktree list
@@ -491,7 +497,7 @@ printf '%s\n' "your-api-key-b" | ./bin/collab api add-model alt-model \
 
 ```zsh
 ./bin/collab post call \
-  --from '<sender_id>' --to '<recipient_id>' --cli api --model reasoner-model \
+  --from '<sender_id>' --to '<recipient_id>' --project '<project_id>' --cli api --model reasoner-model \
   --subject '对照方案清单查漏' \
   --prompt '请逐条核对以下设计约束是否存在遗漏……'
 ```
