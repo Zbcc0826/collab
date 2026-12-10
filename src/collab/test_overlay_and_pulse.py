@@ -335,6 +335,55 @@ class OverlayDataTests(OverlayAndPulseCase):
         self.assertTrue(big_res["available"])
         self.assertTrue(big_res["truncated"])
 
+    def test_task_preview_reads_home_file_outside_workspace(self) -> None:
+        # 任务文件在协作目录之外、用户主目录之内：任务预览可读，产出预览仍然拒绝
+        with tempfile.TemporaryDirectory(dir=self.root.parent) as outside:
+            task_dir = Path(outside) / "tasks"
+            task_dir.mkdir()
+            task = task_dir / "task_outside.md"
+            sentinel = "preview-test-private-value"
+            task.write_text(f"目录外的任务正文\n{sentinel}\n", encoding="utf-8")
+            self.assertNotIn(self.root.resolve(), task.resolve().parents)
+            c = self._post_call()
+            p, m = schema.find_message(self.root, c["id"])
+            m["call"]["input_path"] = str(task)
+            m["call"]["output_path"] = str(task)
+            schema.write_message(p, m)
+
+            with patch.dict(os.environ, {"COLLAB_PREVIEW_TEST_TOKEN": sentinel}):
+                shown = overlay_data.read_safe_preview(self.root, c["id"], "input")
+            self.assertTrue(shown["available"])
+            self.assertIn("目录外的任务正文", shown["text"])
+            self.assertNotIn(sentinel, shown["text"])
+
+            out = overlay_data.read_safe_preview(self.root, c["id"], "output")
+            self.assertFalse(out["available"])
+            self.assertIn("协作目录", out["reason"])
+
+            # 任务文件是符号链接时照样拒绝
+            link = Path(outside) / "task_link.md"
+            link.symlink_to(task)
+            m["call"]["input_path"] = str(link)
+            schema.write_message(p, m)
+            linked = overlay_data.read_safe_preview(self.root, c["id"], "input")
+            self.assertFalse(linked["available"])
+            self.assertIn("符号链接", linked["reason"])
+
+            parent_link = Path(outside) / "linked_tasks"
+            parent_link.symlink_to(task_dir, target_is_directory=True)
+            m["call"]["input_path"] = str(parent_link / task.name)
+            schema.write_message(p, m)
+            linked_parent = overlay_data.read_safe_preview(self.root, c["id"], "input")
+            self.assertFalse(linked_parent["available"])
+            self.assertIn("符号链接", linked_parent["reason"])
+
+        # 主目录之外的文件不读
+        m["call"]["input_path"] = "/etc/hosts"
+        schema.write_message(p, m)
+        beyond = overlay_data.read_safe_preview(self.root, c["id"], "input")
+        self.assertFalse(beyond["available"])
+        self.assertIn("主目录", beyond["reason"])
+
     def test_quota_degrades_gracefully_and_distinguishes_unknown_vs_zero(self) -> None:
         # 1. 缺失缓存 -> today_tokens 为 None（非 0）
         missing_cache = self.root / "nonexistent_cache.json"

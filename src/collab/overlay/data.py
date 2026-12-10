@@ -517,8 +517,14 @@ def read_worktree_diff(
     }
 
 
-def _read_text_fd_chain(root: Path, raw_path: Path, slot: str, message_id: str) -> dict[str, Any]:
-    """基于 O_NOFOLLOW 目录 fd 链安全读取协作目录内文本文件（拦截符号链接/硬链接/目录外路径）。"""
+def _read_text_fd_chain(
+    root: Path, raw_path: Path, slot: str, message_id: str, *, allow_home: bool = False,
+) -> dict[str, Any]:
+    """基于 O_NOFOLLOW 目录 fd 链安全读取文本文件（拦截符号链接/硬链接/范围外路径）。
+
+    默认只读协作目录内的文件。allow_home 只给「任务」预览用：工单登记的任务文件可以放在
+    协作目录之外，但必须仍在用户主目录内，这与投递时对 input_path 的限制一致。
+    """
     resolved_root = root.resolve()
     try:
         link_st = os.lstat(raw_path)
@@ -531,14 +537,20 @@ def _read_text_fd_chain(root: Path, raw_path: Path, slot: str, message_id: str) 
 
     if ".." in raw_path.parts:
         return {"ok": False, "available": False, "reason": "路径超出当前协作目录，摘要不可用", "text": ""}
-    resolved_target = raw_path.resolve()
-    if resolved_target == resolved_root or resolved_root not in resolved_target.parents:
-        return {"ok": False, "available": False, "reason": "路径超出当前协作目录，摘要不可用", "text": ""}
-    rel = resolved_target.relative_to(resolved_root)
+    # 保留原路径的目录分量，让 fd 链检查每一级是否为符号链接。
+    anchor = resolved_root
+    if resolved_root not in raw_path.parents:
+        if not allow_home:
+            return {"ok": False, "available": False, "reason": "路径超出当前协作目录，摘要不可用", "text": ""}
+        home = schema.home_root()
+        if home not in raw_path.parents:
+            return {"ok": False, "available": False, "reason": "任务文件不在用户主目录内，摘要不可用", "text": ""}
+        anchor = home
+    rel = raw_path.relative_to(anchor)
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     no_follow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        parent_fd = os.open(resolved_root, dir_flags)
+        parent_fd = os.open(anchor, dir_flags)
         try:
             for part in rel.parts[:-1]:
                 try:
@@ -583,7 +595,7 @@ def _read_text_fd_chain(root: Path, raw_path: Path, slot: str, message_id: str) 
         "available": True,
         "slot": slot,
         "message_id": message_id,
-        "filename": resolved_target.name,
+        "filename": raw_path.name,
         "truncated": truncated,
         "text": text,
     }
@@ -596,7 +608,7 @@ def read_safe_preview(
     *,
     run_id: str | None = None,
 ) -> dict[str, Any]:
-    """按 (message_id, slot[, run_id]) 通过 O_NOFOLLOW fd 链安全读取并脱敏工作区内文本文件。"""
+    """读取并脱敏工单登记的文本。仅任务文件可访问协作目录外的用户主目录。"""
     if slot not in ("input", "output", "snapshot", "runner_log"):
         raise ValueError("slot 只能是 input、output、snapshot 或 runner_log")
     if run_id is not None and run_id != "":
@@ -657,7 +669,8 @@ def read_safe_preview(
     raw_path = call_block.get("input_path" if slot == "input" else "output_path")
     if not isinstance(raw_path, str) or not raw_path.strip():
         return {"ok": False, "available": False, "reason": "路径未记录", "text": ""}
-    return _read_text_fd_chain(root, Path(raw_path), slot, message_id)
+    # 只有任务文件放宽到用户主目录；产出仍然只读协作目录内的文件
+    return _read_text_fd_chain(root, Path(raw_path), slot, message_id, allow_home=slot == "input")
 
 
 def _load_daily_tokens_cache(cache_path: Path | None) -> dict[str, Any]:
