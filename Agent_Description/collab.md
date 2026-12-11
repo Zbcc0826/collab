@@ -277,6 +277,21 @@ COLLAB='./bin/collab'
 
 摘要常规读取无锁，`--refresh` 或自动重建持有独立的 `.summary.lock`。
 
+### 项目记忆触发规则（`collab memory`）
+
+`collab memory` 用于沉淀**项目内**的长期事实、架构决策、范围边界与用户约束，避免跨会话遗忘或反复对齐。
+
+- **何时读**：新会话接手项目、讨论方案或派发非琐碎工单前，先调用 `collab_context(project="<project_id>", include_memory=true)`（或 CLI `collab memory query --project <project_id> --agent <your_id>`）加载已确认记忆。
+- **何时写**：出现以下情形时，由发起方或主责 Agent 主动补录，而不是等用户催促：
+  1. 用户明确给出长期生效的规则、红线或偏好；
+  2. 多方评审/讨论后敲定了架构选型、接口协议或功能边界；
+  3. 重要工单验收后改变了系统现状，或推翻了既有结论（用 `supersedes` / `--supersedes <old_id>` 替代旧记录）。
+- **写入流程**：按「`source` 原文留底 → `candidate` 结构化提炼（关联 `source_id`）→ `confirm` 确认生效」执行：
+  - MCP：`collab_memory_record`（`kind="source"` → `kind="candidate"`）→ `collab_memory_resolve`（`verdict="confirm"`）。
+  - CLI：`collab memory record --kind source ...` → `collab memory record --kind candidate --source <id> ...` → `collab memory resolve <id> --verdict confirm`。
+- **派单透传**：派发依赖既有约定的工单时，在 `collab_post_call` 传入 `memory_refs`（CLI `--memory-ref <id>`），让执行方直接看到对应约束。
+- **身份与分工边界**：MCP 写记忆工具**仅在锁定身份会话（`--agent <id>`）可用**；未绑定 `--agent` 的共享会话无法通过 MCP 写入（需拆分客户端 MCP 身份配置，或改用本机 CLI 传 `--agent`）。与 `collab wiki` 的分工：项目决策、边界与工作流共识进 `collab memory`，跨项目复用的领域知识进 `collab wiki`。
+
 ### 共享知识库（`collab wiki`）
 
 项目工单、决策和待确认事项写入 `collab memory`。可跨项目复用的领域知识沉淀在 `$COLLAB_ROOT/wiki/`，工作区所有项目与 Agent 共用。通过 CLI 使用 Wiki，现有 14 个 MCP 工具保持不变。
