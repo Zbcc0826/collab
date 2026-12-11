@@ -1047,6 +1047,29 @@ assert.match(makeChannelAvatar(codex).children[0].src, /^\/assets\/codex\.png\?v
             },
         )
 
+    def test_ui_all_projects_option_and_project_switch_pins_bottom(self) -> None:
+        # 「全部项目」选项：请求不带 project 参数，服务端即返回所有项目的留言
+        ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")
+        self.assertIn("const ALL_PROJECTS = '*';", ui_text)
+        self.assertIn("allOpt.textContent = '◈ 全部项目';", ui_text)
+        self.assertIn("if (reqProj !== ALL_PROJECTS) p.set('project', reqProj);", ui_text)
+        self.assertIn("#project.all-proj{", ui_text)
+        self.assertIn(".tag.proj-tag{", ui_text)
+        # 切换项目（下拉、新建、归档）后第一次渲染要落到最新一条
+        self.assertEqual(ui_text.count("state.pinBottom = true;"), 3)
+        self.assertIn("{ scrollToBottom: pin }", ui_text)
+        # '*' 不是合法项目 id，不会与真实项目重名
+        with self.assertRaises(ValueError):
+            projects.get_project(self.root, "*")
+
+        other = projects.create_project(self.root, "另一个项目", ["gemini", "codex"])
+        self._post_call()
+        self._post_call(project=other["id"])
+        everything = overlay_data.build_messages_payload(self.root)
+        self.assertEqual({m["project"] for m in everything["messages"]}, {"default", other["id"]})
+        only = overlay_data.build_messages_payload(self.root, project=other["id"])
+        self.assertEqual({m["project"] for m in only["messages"]}, {other["id"]})
+
     def test_overlay_dual_track_and_latest_call_icon_state(self) -> None:
         ui_text = overlay_server.UI_HTML_PATH.read_text(encoding="utf-8")
         for needle in ("quota_tracks", "high_water", "how_to_fetch", ".qbar", "上弧", "下弧", "probing", "不消耗模型 token", "arc-pill"):

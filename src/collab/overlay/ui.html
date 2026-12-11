@@ -182,6 +182,15 @@ body:not(.collapsed) #hud.narrow-top .acts{gap:3px}
 }
 #project:hover{border-color:var(--bd2);background-color:rgba(255,255,255,.09)}
 #project option{background:#171a22;color:var(--fg)}
+/* 「全部项目」视图：整颗下拉换成强调色胶囊，和具体项目区分开 */
+#project.all-proj{
+  border-color:var(--accent-line);border-radius:11px;color:#cfe0ff;font-weight:600;letter-spacing:.02em;
+  background-color:var(--accent-soft);
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5' viewBox='0 0 8 5'%3E%3Cpath d='M1 1l3 3 3-3' fill='none' stroke='%237ea6ff' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+#project.all-proj:hover{border-color:var(--accent);background-color:rgba(126,166,255,.26)}
+.ibtn:disabled{opacity:.35;cursor:not-allowed;pointer-events:none}
+.tag.proj-tag{background:var(--accent-soft);color:#cfe0ff;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 body:not(.collapsed) #hud.narrow-bar #topbar{padding:0 8px 0 10px}
 body:not(.collapsed) #hud.narrow-bar .proj-wrap{
   width:26px;height:22px;border-radius:7px;border:1px solid var(--bd);background:rgba(255,255,255,.05);
@@ -189,6 +198,7 @@ body:not(.collapsed) #hud.narrow-bar .proj-wrap{
 }
 body:not(.collapsed) #hud.narrow-bar .proj-wrap:hover{background:rgba(255,255,255,.1);border-color:var(--bd2);color:var(--fg)}
 body:not(.collapsed) #hud.narrow-bar .proj-wrap.custom-proj{border-color:var(--accent-line);color:var(--accent);background:var(--accent-soft)}
+body:not(.collapsed) #hud.narrow-bar .proj-wrap.all-proj{border-color:var(--accent);border-radius:11px;color:#cfe0ff;background:rgba(126,166,255,.26)}
 body:not(.collapsed) #hud.narrow-bar .proj-compact{display:inline-flex;align-items:center;justify-content:center;pointer-events:none}
 body:not(.collapsed) #hud.narrow-bar #project{
   position:absolute;inset:0;width:100%;min-width:0;max-width:100%;height:100%;
@@ -511,8 +521,11 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     qHover: null, qTimer: null, project: storeGet('collab-project') || 'default',
     viewer: storeGet('collab-viewer') || '', projects: [], agents: [],
     pickupCountsByFrom: {}, deliveryCounts: {}, recentDeliveries: [], recentExpanded: false,
-    allMessages: [], projSig: '', msgSeq: 0, pulseSeq: 0, refreshing: false, refreshQueued: false, pollTimer: null
+    allMessages: [], projSig: '', pinBottom: false, msgSeq: 0, pulseSeq: 0, refreshing: false, refreshQueued: false, pollTimer: null
   };
+  // 「全部项目」视图的占位值。项目 id 只允许字母、数字、点、下划线和短横线，'*' 不会与真实项目重名。
+  const ALL_PROJECTS = '*';
+  const isAllProjects = () => state.project === ALL_PROJECTS;
   const CANCEL_WAIT_NOTE = '客户端取消等待 ≠ 中止任务；如需强制中止后台执行请调用 collab_cancel(id, run_id) 或点击「中止」按钮。';
   function copyText(text) {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -1161,6 +1174,8 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   }
 
   function currentProjectMembers() {
+    // 全部项目视图没有单一成员表，视角可选所有启用的 agent
+    if (isAllProjects()) return state.agents.filter(a => a.enabled !== false).map(a => a.id);
     const cur = state.projects.find(p => p.id === state.project) || state.projects[0];
     return cur ? (cur.collaborators || []) : [];
   }
@@ -1281,6 +1296,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   }
 
   async function openProjectSummary(refreshFlag = false) {
+    if (isAllProjects()) return;  // 摘要按单个项目生成
     const projId = state.project || 'default';
     openModal(`项目摘要 · ${projId}`, el('div', 'mpre', '生成摘要中…'));
     try {
@@ -1699,6 +1715,13 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
           mh.append(el('span', 'tag manual-tag', m.cli ? '手动 · 待推进' : '收件箱 · 待处理'));
         }
       }
+      // 全部项目视图下标出每条留言所属的项目（'*' 即 ALL_PROJECTS；此函数会被单测单独抽出执行，不依赖外部常量）
+      if (state.project === '*' && m.project) {
+        const proj = state.projects.find(p => p.id === m.project);
+        const pTag = el('span', 'tag proj-tag', proj ? (proj.name || proj.id) : String(m.project));
+        pTag.title = `项目：${m.project}`;
+        mh.append(pTag);
+      }
       if (m.kind === 'call' && m.worktree && m.worktree.enabled) {
         const { branch, base_ref, changed_files, commits_ahead, status } = m.worktree;
         const suffix = status === 'removed' ? ' · 已清理' : status === 'missing' ? ' · 缺失' : '';
@@ -1833,19 +1856,31 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       feed.append(card);
     }
     if (scrollToBottom || keepBottom) feed.scrollTop = feed.scrollHeight;
+    // 强制到底时下一帧再钉一次：卡片高度可能在首帧之后才稳定（字体、头像、窄宽布局切换）
+    if (scrollToBottom && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => { feed.scrollTop = feed.scrollHeight; });
+    }
   }
 
   function fillProjectControls() {
     const sel = $('project');
     const wrap = $('proj-wrap');
     const projectIds = state.projects.map(p => p.id + ':' + p.name).join('|');
-    const current = state.projects.find(p => p.id === state.project) || state.projects[0];
+    const all = isAllProjects();
+    const current = all ? null : (state.projects.find(p => p.id === state.project) || state.projects[0]);
     if (current) state.project = current.id;
-    const members = current ? current.collaborators || [] : [];
-    const projName = current ? (current.name || current.id) : state.project;
+    const members = all ? currentProjectMembers() : (current ? current.collaborators || [] : []);
+    const projName = all ? '全部项目' : (current ? (current.name || current.id) : state.project);
     if (wrap) {
-      wrap.title = `项目：${projName}`;
-      wrap.classList.toggle('custom-proj', state.project !== 'default');
+      wrap.title = all ? '全部项目（汇总所有项目的留言）' : `项目：${projName}`;
+      wrap.classList.toggle('custom-proj', !all && state.project !== 'default');
+      wrap.classList.toggle('all-proj', all);
+    }
+    sel.classList.toggle('all-proj', all);
+    // 摘要和管理都针对单个项目，全部视图下禁用
+    for (const [id, tip] of [['btn-summary', '项目摘要'], ['btn-project-edit', '管理项目']]) {
+      $(id).disabled = all;
+      $(id).title = all ? `${tip}（请先选择具体项目）` : tip;
     }
     if (state.viewer && !members.includes(state.viewer)) {
       state.viewer = '';
@@ -1856,6 +1891,11 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     if (sig === state.projSig && sel.options.length) return;
     state.projSig = sig;
     sel.replaceChildren();
+    // 「全部项目」排在最前，用分隔线与具体项目隔开
+    const allOpt = document.createElement('option');
+    allOpt.value = ALL_PROJECTS;
+    allOpt.textContent = '◈ 全部项目';
+    sel.append(allOpt, document.createElement('hr'));
     for (const p of state.projects) {
       const o = document.createElement('option');
       o.value = p.id;
@@ -1873,7 +1913,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       const data = await r.json();
       state.projects = Array.isArray(data.projects) ? data.projects : [];
       state.agents = Array.isArray(data.agents) ? data.agents : [];
-      if (!state.projects.some(p => p.id === state.project)) state.project = 'default';
+      if (!isAllProjects() && !state.projects.some(p => p.id === state.project)) state.project = 'default';
       fillProjectControls();
     } catch {}
   }
@@ -1909,6 +1949,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
         state.project = data.project.id;
         state.viewer = '';
         state.projSig = '';
+        state.pinBottom = true;
         storeSet('collab-project', state.project);
         storeDel('collab-viewer');
         closeModal();
@@ -1922,6 +1963,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   }
 
   function openEditProject() {
+    if (isAllProjects()) return;  // 「全部」不是可管理的项目
     const cur = state.projects.find(p => p.id === state.project) || state.projects[0];
     if (!cur) return;
     const box = el('div');
@@ -1994,6 +2036,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
           state.project = 'default';
           state.viewer = '';
           state.projSig = '';
+          state.pinBottom = true;
           storeSet('collab-project', 'default');
           storeDel('collab-viewer');
           closeModal();
@@ -2014,7 +2057,8 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     const reqProj = state.project || 'default';
     const reqViewer = state.viewer || '';
     const p = new URLSearchParams(state.filters);
-    p.set('project', reqProj);
+    // 全部项目视图不带 project 参数，服务端返回所有项目的留言
+    if (reqProj !== ALL_PROJECTS) p.set('project', reqProj);
     if (reqViewer) p.set('viewer', reqViewer);
     try {
       const r = await fetch(`/api/messages?${p}`);
@@ -2028,7 +2072,10 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       renderPickupBar();
       renderRecentBar();
       if (state.channels.length) renderChannels(state.channels);
-      renderMessages(Array.isArray(data) ? data : (data.messages || data.items || []));
+      // 切换项目后的第一次渲染固定落在最新一条；之后的轮询保持用户当前位置
+      const pin = state.pinBottom;
+      state.pinBottom = false;
+      renderMessages(Array.isArray(data) ? data : (data.messages || data.items || []), { scrollToBottom: pin });
     } catch {}
   }
 
@@ -2047,7 +2094,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     const seq = ++state.pulseSeq;
     const reqProj = state.project || 'default';
     try {
-      const r = await fetch(`/api/inbox-pulse?project=${encodeURIComponent(reqProj)}`);
+      const r = await fetch(reqProj === ALL_PROJECTS ? '/api/inbox-pulse' : `/api/inbox-pulse?project=${encodeURIComponent(reqProj)}`);
       if (!r.ok) throw new Error(r.status);
       const p = await r.json();
       if (seq !== state.pulseSeq || reqProj !== (state.project || 'default')) return;
@@ -2100,6 +2147,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     state.project = $('project').value;
     state.viewer = '';
     state.projSig = '';
+    state.pinBottom = true;
     storeSet('collab-project', state.project);
     storeDel('collab-viewer');
     updateFilterBtn();
