@@ -115,8 +115,19 @@ def _redact_json(value, secret: str):
 
 
 def _cursor_executable() -> str:
-    override = os.environ.get("COLLAB_CURSOR", "").strip() or os.environ.get("CURSOR_AGENT", "").strip()
-    candidates = (override,) if override else ("agent", "cursor-agent", runners.CURSOR_BIN)
+    explicit = os.environ.get("COLLAB_CURSOR", "").strip()
+    if explicit:
+        executable = shutil.which(os.path.expanduser(explicit))
+        if executable:
+            return os.path.abspath(executable)
+        raise ValueError("未找到 cursor-cli 可执行文件，请安装 Cursor CLI 或设置 COLLAB_CURSOR。")
+    cursor_env = os.environ.get("CURSOR_AGENT", "").strip()
+    candidates = (
+        *((cursor_env,) if cursor_env and cursor_env.lower() not in ("0", "1", "true", "false") else ()),
+        "agent",
+        "cursor-agent",
+        runners.CURSOR_BIN,
+    )
     for candidate in candidates:
         executable = shutil.which(os.path.expanduser(candidate))
         if executable:
