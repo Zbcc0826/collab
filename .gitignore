@@ -6,6 +6,8 @@ agents.json
 projects.json
 /memory.sqlite3
 /memory.sqlite3-*
+/wiki.json
+/wiki/
 helper_models.json
 runners.json
 quota_providers.json

@@ -519,6 +519,31 @@ COLLAB_API_MODEL="fast-chat-v1" \
 
 ---
 
+## 共享知识库（`collab wiki`）
+
+`collab memory` 按项目记录工单、决策和待确认事项。`collab wiki` 把可复用的领域知识沉淀到 `$COLLAB_ROOT/wiki/`，同一工作区的所有项目和 Agent 共用。
+
+先安装 Node.js，准备支持下列命令的 `dsh-llm-wiki` 独立 `cli.js`，再执行：
+
+```bash
+collab wiki config --engine /path/to/cli.js
+collab wiki init
+collab wiki status
+collab wiki parsers
+collab wiki read <slug>
+collab wiki graph <start> [--hops N] [--predicate P]
+collab wiki retrieve "<question>" [--no-embed] [--k N]
+collab wiki lint
+```
+
+所有 Agent 都可零 LLM Token、免审批使用 `status`、`read`、`graph`、`retrieve` 和 `lint`。本地向量检索首次使用时可能下载模型权重，也可用 `--no-embed` 走词面检索。`lint` v1 只检查。初始化由工作区维护者执行。
+
+开源仓库默认留空模型配置。需要 LLM 时，先用 `collab api add-model` 在 `helper_models` 中绑定自己的别名，再运行 `collab wiki config --model <alias>`。命令上的 `--model` 可覆盖本次别名。`collab wiki config --json` 查看已保存的配置，`--clear-model` 清除默认别名。`COLLAB_WIKI_BIN` 可覆盖引擎路径。工作区的 `wiki.json` 只保存引擎路径和模型别名。
+
+- `collab wiki query "<question>" [--model <alias>] [--no-embed]` 返回带引用的回答，v1 不归档。
+- 获得写入授权后使用 `collab wiki ingest --path <file> --yes` 或 `collab wiki ingest --text "<text>" --yes`，可加 `--title`、`--media-type` 与 `--model`。缺少 `--yes` 时返回 `NOT_APPROVED`（退出码 3）。
+- `query` 与获准的 `ingest` 通过本次运行专用的单模型回环桥请求上游。引擎只接收临时令牌，每次运行最多 32 次请求，时限 600 秒。Wiki 通过 CLI 接入，现有 14 个 MCP 工具保持不变。
+
 ## 群聊浮层与 macOS 原生托盘外壳
 
 浮层是绑定 `127.0.0.1` 的本地 HUD，以状态观察为主，同时提供执行和中止任务、项目管理和交付跟进确认等受控写操作。`GET` 校验 `Host` 以及请求提供的 `Origin`，写接口要求 `Host` 与 `Origin` 严格同源。生命周期由单属主 `.collab_overlay.pid` 管理（同根目录仅允许一个 daemon）；该文件存储的是 **JSON 元数据**（含 `pid`、`port`、`host`、`root`），而非纯数字 PID。查看状态请用 `collab overlay status`（在受限沙箱无法执行 `ps` 时也会通过本地回环 `/api/health` 辅助核验）。增删改 Agent 身份后浮层与 CLI 即时生效，无需重启浮层或 `watch`（仅修改 MCP 配置后需重载 Agent 客户端）。

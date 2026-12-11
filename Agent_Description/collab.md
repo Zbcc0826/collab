@@ -277,6 +277,16 @@ COLLAB='./bin/collab'
 
 摘要常规读取无锁，`--refresh` 或自动重建持有独立的 `.summary.lock`。
 
+### 共享知识库（`collab wiki`）
+
+项目工单、决策和待确认事项写入 `collab memory`。可跨项目复用的领域知识沉淀在 `$COLLAB_ROOT/wiki/`，工作区所有项目与 Agent 共用。通过 CLI 使用 Wiki，现有 14 个 MCP 工具保持不变。
+
+- 所有 Agent 都可零 LLM Token、免审批运行 `collab wiki status`、`read <slug>`、`graph <start> [--hops N] [--predicate P]`、`retrieve "<question>" [--no-embed] [--k N]` 和 `lint`。本地向量权重可能在首次检索时下载。可用 `--no-embed` 走词面检索。v1 的 `lint` 仅检查。
+- `collab wiki query "<question>" [--model <alias>] [--no-embed]` 使用 LLM 回答并给出引用，v1 不归档。
+- 获得写入授权后，运行 `collab wiki ingest --path <file> --yes` 或 `collab wiki ingest --text "<text>" --yes`，可加 `--title`、`--media-type` 与 `--model`。缺少 `--yes` 时会直接返回 `NOT_APPROVED` 和退出码 3。
+- 工作区维护者准备 Node.js 和支持上述命令的独立引擎入口，用 `collab wiki config --engine <cli.js 路径>` 配置，再用 `collab wiki init` 初始化。用 `collab wiki parsers` 查询解析器。`COLLAB_WIKI_BIN` 可覆盖已保存的引擎路径。
+- 开源仓库默认不绑定模型。需要 LLM 时，用 `collab api add-model` 注册自己的 `helper_models` 别名，再用 `collab wiki config --model <alias>` 设为默认，也可给单条命令传 `--model <alias>`。`wiki.json` 只保存引擎路径与模型别名。引擎通过单模型回环桥请求上游，只接收本次调用的临时令牌。
+
 ## 五、事件驱动唤醒（`pulse` 与 `watch`）
 
 - 默认 `collab watch` 仅作被动事件通知（支持 `--notify-macos` 桌面提示），不会自动拉起任何外部 CLI。
