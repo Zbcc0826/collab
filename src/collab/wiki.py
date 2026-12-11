@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hmac
 import http.client
 import json
@@ -10,37 +11,55 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from collab import api_channel, helper_models, registry
+from collab import api_channel, helper_models, registry, runners
 
 CONFIG_NAME = "wiki.json"
-DEFAULT_CONFIG = {"engine_path": "", "model_alias": ""}
+DEFAULT_CONFIG = {"engine_path": "", "backend": "api", "model_alias": "", "disable_thinking": False}
+MODEL_PATTERNS = {
+    "api": re.compile(r"[a-z][a-z0-9_-]{0,63}"),
+    "cursor-cli": re.compile(r"[A-Za-z0-9._/:-]{1,160}"),
+}
 MODEL_HINT = (
     "请使用 collab api add-model 注册模型别名，再用 collab wiki config --model <alias> 设置默认别名。"
 )
+CURSOR_MODEL_HINT = "请使用 collab wiki config --backend cursor-cli --model <模型名> 设置默认模型。"
 ENGINE_HINT = "请使用 collab wiki config --engine <cli.js 路径> 或设置 COLLAB_WIKI_BIN。"
 CHAT_PATH = "/v1/chat/completions"
-CHILD_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LLM_WIKI_HF_ENDPOINT")
+BASE_CHILD_ENV = ("PATH", "HOME", "LANG", "LC_ALL")
+CHILD_ENV = (*BASE_CHILD_ENV, "LLM_WIKI_HF_ENDPOINT")
+MAX_IMAGES = 4
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_ENCODED_IMAGE_BYTES = 4 * ((MAX_IMAGE_BYTES + 2) // 3)
+CURSOR_MAX_BODY_BYTES = api_channel.MAX_BODY_BYTES + MAX_IMAGES * MAX_ENCODED_IMAGE_BYTES
+IMAGE_DATA_HEADER = re.compile(r"data:image/(png|jpeg|jpg|webp|gif);base64")
 
 
 def _validate_config(values):
     if not isinstance(values, dict) or values.keys() - DEFAULT_CONFIG.keys():
-        raise ValueError("wiki.json 只允许 engine_path 和 model_alias 字段，禁止保存密钥。")
+        raise ValueError("wiki.json 只允许 engine_path、backend、model_alias 和 disable_thinking 字段，禁止保存密钥。")
     config = {**DEFAULT_CONFIG, **values}
     path = config["engine_path"]
     if not isinstance(path, str) or (path and not path.isprintable()):
         raise ValueError("wiki.json 的 engine_path 必须是有效的路径字符串。")
+    backend = config["backend"]
+    if not isinstance(backend, str) or backend not in MODEL_PATTERNS:
+        raise ValueError("wiki.json 的 backend 必须是 api 或 cursor-cli。")
     alias = config["model_alias"]
-    if not isinstance(alias, str) or (alias and not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", alias)):
-        raise ValueError("wiki.json 的 model_alias 必须是有效的模型别名。")
+    if not isinstance(alias, str) or (alias and not MODEL_PATTERNS[backend].fullmatch(alias)):
+        raise ValueError("wiki.json 的 model_alias 必须符合所选后端的模型名称格式。")
+    if not isinstance(config["disable_thinking"], bool):
+        raise ValueError("wiki.json 的 disable_thinking 必须是布尔值。")
     return config
 
 
@@ -51,7 +70,7 @@ def _unique_fields(pairs):
     return result
 
 
-def load_config(root: Path) -> dict[str, str]:
+def load_config(root: Path) -> dict[str, str | bool]:
     """Read and validate the stored public configuration."""
     try:
         path = registry.safe_path(root, CONFIG_NAME)
@@ -70,9 +89,8 @@ def load_config(root: Path) -> dict[str, str]:
         raise ValueError("无法读取 wiki.json，请检查工作区权限。") from None
 
 
-def save_config(root: Path, **changes: str) -> dict[str, str]:
+def save_config(root: Path, **changes: str | bool) -> dict[str, str | bool]:
     """Atomically update public fields, preserving concurrent updates to other fields."""
-    _validate_config(changes)
     try:
         root.mkdir(parents=True, exist_ok=True)
         with registry.locked(root):
@@ -96,15 +114,129 @@ def _redact_json(value, secret: str):
     return value
 
 
+def _cursor_executable() -> str:
+    override = os.environ.get("COLLAB_CURSOR", "").strip() or os.environ.get("CURSOR_AGENT", "").strip()
+    candidates = (override,) if override else ("agent", "cursor-agent", runners.CURSOR_BIN)
+    for candidate in candidates:
+        executable = shutil.which(os.path.expanduser(candidate))
+        if executable:
+            return os.path.abspath(executable)
+    raise ValueError("未找到 cursor-cli 可执行文件，请安装 Cursor CLI 或设置 COLLAB_CURSOR。")
+
+
+def _cursor_image(part, workspace: Path, index: int) -> str:
+    if index > MAX_IMAGES:
+        raise ValueError("cursor-cli 每次请求最多接收 4 张图片。")
+    image = part.get("image_url")
+    url = image.get("url") if isinstance(image, dict) else None
+    header, _, encoded = url.partition(",") if isinstance(url, str) else ("", "", "")
+    mime = IMAGE_DATA_HEADER.fullmatch(header)
+    if not mime or not encoded:
+        raise ValueError("图片必须是 PNG、JPEG、JPG、WebP 或 GIF 的 Base64 data URL。")
+    if len(encoded) > MAX_ENCODED_IMAGE_BYTES:
+        raise ValueError("单张图片不能超过 5 MiB。")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise ValueError("图片的 Base64 编码无效。") from None
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("图片不能为空，且单张不能超过 5 MiB。")
+    path = workspace / f"img_{index}.{mime[1]}"
+    path.write_bytes(data)
+    path.chmod(0o400)
+    return path.name
+
+
+def _cursor_prompt(messages, workspace: Path) -> str:
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("cursor-cli 请求必须包含非空的 messages 列表。")
+    sections = []
+    images = []
+    for message in messages:
+        role = message.get("role") if isinstance(message, dict) else None
+        if role not in ("system", "user", "assistant"):
+            raise ValueError("cursor-cli 消息角色必须是 system、user 或 assistant。")
+        content = message.get("content")
+        if isinstance(content, str):
+            sections.extend((f"[{role}]", content))
+            continue
+        if not isinstance(content, list):
+            raise ValueError("cursor-cli 消息内容必须是字符串或内容列表。")
+        sections.append(f"[{role}]")
+        for part in content:
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind == "text" and isinstance(part.get("text"), str):
+                sections.append(part["text"])
+            elif kind == "image_url":
+                filename = _cursor_image(part, workspace, len(images) + 1)
+                images.append(filename)
+                sections.append(f"[图片：{filename}]")
+            else:
+                raise ValueError("cursor-cli 仅支持文本和 image_url 内容。")
+    if images:
+        rule = f"仅可读取当前 workspace 目录中的这些图片文件：{', '.join(images)}。严禁执行 shell 命令或修改任何文件。"
+    else:
+        rule = "严禁调用任何工具、执行 shell 命令或修改任何文件。"
+    prompt = "\n".join((rule, "最终只输出消息要求的正文或 JSON。", "", *sections))
+    if "\0" in prompt:
+        raise ValueError("cursor-cli 消息不能包含空字符。")
+    return prompt
+
+
+def _cursor_content(output: str) -> str:
+    output = output.strip()
+    try:
+        payload = json.loads(output)
+    except ValueError:
+        return output
+    if isinstance(payload, dict):
+        for field in ("result", "text", "message"):
+            content = payload.get(field)
+            if isinstance(content, dict):
+                content = content.get("content")
+            if isinstance(content, str):
+                return content
+    return output
+
+
+def _kill_cursor(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 class EphemeralModelBridge:
     """Expose just one authenticated chat endpoint for one child process."""
 
     def __init__(
         self, root: Path, alias: str, *, max_requests: int = 32,
         timeout: float = api_channel.UPSTREAM_TIMEOUT_SEC,
+        backend: str = "api", disable_thinking: bool = False,
     ):
         if max_requests < 1 or not 0 < timeout < float("inf"):
             raise ValueError("回环桥的请求次数与时限必须为正数。")
+        _validate_config({"backend": backend, "model_alias": alias, "disable_thinking": disable_thinking})
+        if not alias:
+            raise ValueError(CURSOR_MODEL_HINT if backend == "cursor-cli" else MODEL_HINT)
+        self._backend = backend
+        self._disable_thinking = disable_thinking
+        self._model_id = alias
+        if backend == "cursor-cli":
+            self._cursor_bin = _cursor_executable()
+        else:
+            self._init_api(root, alias)
+        self.token = secrets.token_urlsafe(32)
+        self._timeout = timeout
+        self._requests_left = max_requests
+        self._lock = threading.Lock()
+        self._cursor_idle = threading.Condition(self._lock)
+        self._cursor_requests = 0
+        self._cursor_processes = set()
+        self._closed = threading.Event()
+        self._used = False
+
+    def _init_api(self, root: Path, alias: str):
         try:
             resolved = helper_models.resolve(root, alias)
             if resolved is None:
@@ -116,12 +248,6 @@ class EphemeralModelBridge:
             )
         except (ValueError, OSError, KeyError, TypeError):
             raise ValueError(f"无法加载 Wiki 模型或凭据。{MODEL_HINT}") from None
-        self.token = secrets.token_urlsafe(32)
-        self._timeout = timeout
-        self._requests_left = max_requests
-        self._lock = threading.Lock()
-        self._closed = threading.Event()
-        self._used = False
 
     def __enter__(self):
         with self._lock:
@@ -142,7 +268,12 @@ class EphemeralModelBridge:
         return self
 
     def __exit__(self, *_exc):
-        self._closed.set()
+        with self._cursor_idle:
+            self._closed.set()
+            # Request handlers are daemon threads. Wait for their image directories before exiting.
+            for process in self._cursor_processes:
+                _kill_cursor(process)
+            self._cursor_idle.wait_for(lambda: self._cursor_requests == 0)
         try:
             self._server.shutdown()
         finally:
@@ -160,6 +291,64 @@ class EphemeralModelBridge:
                 return 429
             self._requests_left -= 1
             return 200
+
+    def _cursor_completion(self, body):
+        with self._cursor_idle:
+            if self._closed.is_set() or self.remaining() <= 0:
+                raise TimeoutError
+            self._cursor_requests += 1
+        try:
+            with tempfile.TemporaryDirectory(prefix="collab-wiki-img-") as tmp:
+                workspace = Path(tmp)
+                workspace.chmod(0o700)
+                prompt = _cursor_prompt(body.get("messages"), workspace)
+                content = self._run_cursor(workspace, prompt)
+        finally:
+            with self._cursor_idle:
+                self._cursor_requests -= 1
+                self._cursor_idle.notify_all()
+        return {
+            "id": f"chatcmpl-{secrets.token_hex(16)}",
+            "object": "chat.completion",
+            "model": self._model_id,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }],
+        }
+
+    def _run_cursor(self, workspace: Path, prompt: str) -> str:
+        # Keep model names beginning with "-" from being parsed as options.
+        model_args = [f"--model={self._model_id}"] if self._model_id.startswith("-") else ["--model", self._model_id]
+        argv = [
+            self._cursor_bin, "--print", "--output-format", "json", "--mode", "ask",
+            "--workspace", str(workspace), *model_args, prompt,
+        ]
+        with self._lock:
+            if self._closed.is_set() or self.remaining() <= 0:
+                raise TimeoutError
+            process = subprocess.Popen(
+                argv, cwd=workspace, start_new_session=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                env={key: os.environ[key] for key in BASE_CHILD_ENV if key in os.environ},
+            )
+            self._cursor_processes.add(process)
+        try:
+            with process:
+                try:
+                    output, _ = process.communicate(timeout=self.remaining())
+                except subprocess.TimeoutExpired:
+                    _kill_cursor(process)
+                    raise
+        finally:
+            with self._lock:
+                self._cursor_processes.remove(process)
+        if self._closed.is_set():
+            raise TimeoutError
+        if process.returncode:
+            raise OSError
+        return _cursor_content(output)
 
     def _handler_class(self):
         bridge = self
@@ -210,7 +399,8 @@ class EphemeralModelBridge:
                 except ValueError:
                     self._error(400, "无效的请求体长度")
                     return
-                if length > api_channel.MAX_BODY_BYTES:
+                max_body_bytes = CURSOR_MAX_BODY_BYTES if bridge._backend == "cursor-cli" else api_channel.MAX_BODY_BYTES
+                if length > max_body_bytes:
                     self._error(413, "请求体过大")
                     return
                 try:
@@ -228,7 +418,12 @@ class EphemeralModelBridge:
                 if bridge._closed.is_set() or remaining <= 0:
                     self._error(504, "回环桥已超时")
                     return
+                if bridge._backend == "cursor-cli":
+                    self._forward_cursor(body)
+                    return
                 body.update(model=bridge._model_id, stream=False)
+                if bridge._disable_thinking:
+                    body.setdefault("thinking", {"type": "disabled"})
                 try:
                     response, _ = bridge._upstream.open("/chat/completions", body, timeout=remaining)
                     with response:
@@ -255,14 +450,33 @@ class EphemeralModelBridge:
                 except UnicodeEncodeError:
                     self._error(502, "上游返回的 JSON 编码无效")
 
+            def _forward_cursor(self, body):
+                try:
+                    payload = bridge._cursor_completion(body)
+                    if bridge._closed.is_set() or bridge.remaining() <= 0:
+                        raise TimeoutError
+                except (subprocess.TimeoutExpired, TimeoutError):
+                    self._error(504, "cursor-cli 请求超时")
+                except UnicodeError:
+                    self._error(400, "cursor-cli 消息编码无效")
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                except (OSError, RecursionError):
+                    self._error(502, "cursor-cli 请求失败，请检查本机登录状态及模型配置。")
+                else:
+                    api_channel._send_json(self, 200, payload)
+
         return Handler
 
 
-def add_parser(subparsers):
-    parser = subparsers.add_parser("wiki", help="访问工作区共享知识库")
+def add_commands(parser):
     sub = parser.add_subparsers(dest="wiki_command", required=True)
-    config = sub.add_parser("config", help="查看或设置 Wiki 引擎与模型别名", allow_abbrev=False)
+    config = sub.add_parser("config", help="查看或设置 Wiki 引擎与模型后端", allow_abbrev=False)
     config.add_argument("--engine")
+    config.add_argument("--backend", choices=MODEL_PATTERNS)
+    thinking = config.add_mutually_exclusive_group()
+    thinking.add_argument("--disable-thinking", action="store_true", default=None)
+    thinking.add_argument("--allow-thinking", dest="disable_thinking", action="store_false")
     model = config.add_mutually_exclusive_group()
     model.add_argument("--model")
     model.add_argument("--clear-model", action="store_true")
@@ -316,13 +530,19 @@ def _config_command(root, args):
         changes["engine_path"] = str(Path(args.engine).expanduser().absolute()) if args.engine else ""
     if args.clear_model or args.model is not None:
         changes["model_alias"] = "" if args.clear_model else args.model
+    if args.backend is not None:
+        changes["backend"] = args.backend
+    if args.disable_thinking is not None:
+        changes["disable_thinking"] = args.disable_thinking
     config = save_config(root, **changes) if changes else load_config(root)
     if args.json:
         print(json.dumps(config, ensure_ascii=False))
     else:
         engine = os.environ.get("COLLAB_WIKI_BIN") or config["engine_path"]
         print(f"Wiki 引擎：{engine or '未配置'}")
-        print(f"Wiki 模型别名：{config['model_alias'] or '未配置'}")
+        print(f"Wiki 后端：{config['backend']}")
+        print(f"Wiki 模型：{config['model_alias'] or '未配置'}")
+        print(f"Wiki 禁用 API 模型思考：{'是' if config['disable_thinking'] else '否'}")
     return 0
 
 
@@ -348,8 +568,10 @@ def dispatch(root: Path, args: argparse.Namespace) -> int:
         alias = getattr(args, "model", None)
         if alias is None:
             alias = config["model_alias"]
-        if needs_llm and not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", alias):
-            raise ValueError(f"Wiki 缺少有效的模型别名。{MODEL_HINT}")
+        backend = config["backend"]
+        if needs_llm and not MODEL_PATTERNS[backend].fullmatch(alias):
+            hint = CURSOR_MODEL_HINT if backend == "cursor-cli" else MODEL_HINT
+            raise ValueError(f"Wiki 缺少有效的模型名称。{hint}")
         engine = os.environ.get("COLLAB_WIKI_BIN") or config["engine_path"]
         if not engine or not Path(engine).expanduser().is_file():
             raise ValueError(f"未找到 Wiki 引擎。{ENGINE_HINT}")
@@ -361,7 +583,7 @@ def dispatch(root: Path, args: argparse.Namespace) -> int:
         env["LLM_WIKI_ROOT"] = str(registry.safe_path(root, "wiki"))
         if not needs_llm:
             return subprocess.run(argv, env=env).returncode
-        with EphemeralModelBridge(root, alias) as bridge:
+        with EphemeralModelBridge(root, alias, backend=backend, disable_thinking=config["disable_thinking"]) as bridge:
             env.update(
                 WIKI_OPENAI_BASE_URL=bridge.base_url,
                 WIKI_OPENAI_MODEL=alias,

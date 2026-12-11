@@ -538,9 +538,11 @@ collab wiki lint
 
 所有 Agent 都可零 LLM Token、免审批使用 `status`、`read`、`graph`、`retrieve` 和 `lint`。本地向量检索首次使用时可能下载模型权重，也可用 `--no-embed` 走词面检索。`lint` v1 只检查。初始化由工作区维护者执行。
 
-开源仓库默认留空模型配置。需要 LLM 时，先用 `collab api add-model` 在 `helper_models` 中绑定自己的别名，再运行 `collab wiki config --model <alias>`。命令上的 `--model` 可覆盖本次别名。`collab wiki config --json` 查看已保存的配置，`--clear-model` 清除默认别名。`COLLAB_WIKI_BIN` 可覆盖引擎路径。工作区的 `wiki.json` 只保存引擎路径和模型别名。
+开源仓库默认留空引擎路径和模型配置。后端默认是 `api`。工作区的 `wiki.json` 只保存 `engine_path`、`backend`、`model_alias` 和 `disable_thinking` 四个公开字段。`collab wiki config --json` 查看配置，`--clear-model` 清除默认模型，`COLLAB_WIKI_BIN` 可覆盖引擎路径。
 
-- `collab wiki query "<question>" [--model <alias>] [--no-embed]` 返回带引用的回答，v1 不归档。
+- API 后端先用 `collab api add-model` 在 `helper_models` 中注册别名，再运行 `collab wiki config --backend api --model <alias>`。设置 `collab wiki config --disable-thinking` 后，回环桥只在 API 请求缺少 `thinking` 时补入 `{"type":"disabled"}`。`--allow-thinking` 恢复默认行为。
+- 使用本机已登录的 Cursor CLI 时，运行 `collab wiki config --backend cursor-cli --model <model-name>`。回环桥优先查找 `COLLAB_CURSOR` 和 `CURSOR_AGENT` 指定的程序，再查找 `agent` 或 `cursor-agent`，以只读 Ask 模式运行。每次请求使用独立的私有临时工作目录，最多将 4 张 Base64 图片写为只读文件，每张至多 5 MiB，支持 PNG、JPEG、JPG、WebP 和 GIF。请求结束后立即删除目录。
+- `collab wiki query "<question>" [--model <model>] [--no-embed]` 返回带引用的回答，v1 不归档。命令上的 `--model` 可覆盖当前后端的默认模型。
 - 获得写入授权后使用 `collab wiki ingest --path <file> --yes` 或 `collab wiki ingest --text "<text>" --yes`，可加 `--title`、`--media-type` 与 `--model`。缺少 `--yes` 时返回 `NOT_APPROVED`（退出码 3）。
 - `query` 与获准的 `ingest` 通过本次运行专用的单模型回环桥请求上游。引擎只接收临时令牌，每次运行最多 32 次请求，时限 600 秒。Wiki 通过 CLI 接入，现有 14 个 MCP 工具保持不变。
 

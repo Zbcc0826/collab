@@ -1,6 +1,8 @@
 """Wiki CLI and bridge tests with a fake engine and no external requests."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+import base64
 import http.client
 import io
 import json
@@ -11,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -35,11 +38,12 @@ function report(response) {
 if (!process.env.WIKI_OPENAI_BASE_URL) {
   report(null);
 } else {
+  const body = JSON.stringify({messages: [{role: 'user', content: 'Wiki question'}]});
   const req = http.request(process.env.WIKI_OPENAI_BASE_URL + '/chat/completions', {
     method: 'POST',
     headers: {
       Authorization: 'Bearer ' + process.env.WIKI_OPENAI_API_KEY,
-      'Content-Length': 2,
+      'Content-Length': Buffer.byteLength(body),
     },
   }, (res) => {
     let text = '';
@@ -47,8 +51,41 @@ if (!process.env.WIKI_OPENAI_BASE_URL) {
     res.on('data', (chunk) => { text += chunk; });
     res.on('end', () => report({ status: res.statusCode, body: JSON.parse(text) }));
   });
-  req.end('{}');
+  req.end(body);
 }
+"""
+CURSOR_MODEL = "example/Model-v1.0:fast"
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR1sAAAAASUVORK5CYII="
+)
+FAKE_AGENT = """#!/usr/bin/env python3
+import base64
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import time
+
+args = sys.argv[1:]
+prompt = args[-1]
+workspace = Path(args[args.index("--workspace") + 1])
+if "simulate-failure" in prompt:
+    print("private diagnostic", file=sys.stderr)
+    sys.exit(1)
+if "simulate-timeout" in prompt:
+    time.sleep(60)
+report = {
+    "args": args,
+    "cwd": str(Path.cwd().resolve()),
+    "workspace_mode": stat.S_IMODE(workspace.stat().st_mode),
+    "api_key_present": "WIKI_OPENAI_API_KEY" in os.environ or "COLLAB_API_KEY" in os.environ,
+    "images": {
+        image.name: [base64.b64encode(image.read_bytes()).decode(), stat.S_IMODE(image.stat().st_mode)]
+        for image in workspace.iterdir()
+    },
+}
+print(json.dumps({"result": json.dumps(report)}))
 """
 
 
@@ -79,13 +116,39 @@ class WikiTests(unittest.TestCase):
     def test_config_reads_updates_and_clears(self):
         code, output, _ = self.invoke("config", "--json")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(output), {"engine_path": "", "model_alias": ""})
+        self.assertEqual(json.loads(output), {
+            "engine_path": "", "backend": "api", "model_alias": "", "disable_thinking": False,
+        })
         self.assertFalse((self.root / "wiki.json").exists())
         code, output, _ = self.invoke("config", "--engine", str(self.engine), "--model", "test-model", "--json")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(output), {"engine_path": str(self.engine), "model_alias": "test-model"})
+        self.assertEqual(json.loads(output), {
+            "engine_path": str(self.engine), "backend": "api",
+            "model_alias": "test-model", "disable_thinking": False,
+        })
         self.assertEqual(self.invoke("config", "--clear-model")[0], 0)
-        self.assertEqual(wiki.load_config(self.root), {"engine_path": str(self.engine), "model_alias": ""})
+        self.assertEqual(wiki.load_config(self.root)["model_alias"], "")
+
+    def test_config_backend_and_thinking_flags(self):
+        path = self.root / "wiki.json"
+        path.write_text('{"engine_path": "", "model_alias": "old-alias"}', encoding="utf-8")
+        self.assertEqual(self.invoke("config", "--disable-thinking")[0], 0)
+        self.assertTrue(wiki.load_config(self.root)["disable_thinking"])
+        code, output, _ = self.invoke("config", "--backend", "cursor-cli", "--model", CURSOR_MODEL, "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output), {
+            "engine_path": "", "backend": "cursor-cli", "model_alias": CURSOR_MODEL, "disable_thinking": True,
+        })
+        self.assertEqual(self.invoke("config", "--model", "Other/Model")[0], 0)
+        self.assertEqual(self.invoke("config", "--backend", "api")[0], 2)
+        self.assertEqual(self.invoke("config", "--model", "x" * 161)[0], 2)
+        self.assertEqual(wiki.load_config(self.root)["model_alias"], "Other/Model")
+        self.assertEqual(self.invoke("config", "--backend", "api", "--clear-model", "--allow-thinking")[0], 0)
+        self.assertEqual(wiki.load_config(self.root), wiki.DEFAULT_CONFIG)
+        for flags in (("--backend", "invalid"), ("--disable-thinking", "--allow-thinking")):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit) as error:
+                self.invoke("config", *flags)
+            self.assertEqual(error.exception.code, 2)
 
     def test_config_rejects_secrets_and_invalid_schema(self):
         with self.assertRaisesRegex(ValueError, "禁止保存密钥"):
@@ -94,7 +157,8 @@ class WikiTests(unittest.TestCase):
         self.assertFalse(path.exists())
         for invalid in (
             json.dumps({"key_ref": TEST_KEY}), '{"engine_path": 123}', '{"model_alias": "bad alias"}',
-            '{"model_alias": "", "model_alias": "other"}', '[]',
+            '{"model_alias": "", "model_alias": "other"}', '[]', '{"backend": "invalid"}', '{"backend": []}',
+            '{"disable_thinking": "true"}', '{"disable_thinking": 1}',
         ):
             with self.subTest(invalid=invalid):
                 path.write_text(invalid, encoding="utf-8")
@@ -175,6 +239,26 @@ class WikiTests(unittest.TestCase):
         self.assertEqual(child.returncode, 4, child.stderr)
         self.assertEqual(child.stderr, "")
         self.assertEqual(child.stdout, ' { "ok": false, "command": "lint" }\n')
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_query_uses_configured_cursor_backend(self):
+        agent = self.root / "agent"
+        agent.write_text(FAKE_AGENT, encoding="utf-8")
+        agent.chmod(0o700)
+        wiki.save_config(self.root, engine_path=str(self.engine), backend="cursor-cli", model_alias=CURSOR_MODEL)
+        with patch.dict(os.environ, {"CURSOR_AGENT": str(agent)}):
+            child = subprocess.run(
+                [sys.executable, "-c", "from collab.cli import main; raise SystemExit(main())",
+                 "wiki", "query", "问题", "--model", "Override/Model"],
+                env={**os.environ, "PYTHONPATH": str(Path(cli.__file__).resolve().parents[1])},
+                capture_output=True, text=True, check=False,
+            )
+        self.assertEqual(child.returncode, 0, child.stderr)
+        result = json.loads(child.stdout)
+        self.assertEqual(result["response"]["status"], 200)
+        self.assertEqual(result["response"]["body"]["model"], "Override/Model")
+        self.assertEqual(result["env"]["WIKI_OPENAI_MODEL"], "Override/Model")
+        assert_port_closed(self, result["env"]["WIKI_OPENAI_BASE_URL"])
 
     @unittest.skipUnless(shutil.which("node"), "requires Node.js")
     def test_llm_child_uses_loopback_then_releases_port(self):
@@ -259,7 +343,7 @@ class BridgeTests(unittest.TestCase):
 
     def request(self, bridge, *, path=wiki.CHAT_PATH, method="POST", token=None, headers=None, body=b"{}"):
         parsed = urlsplit(bridge.base_url)
-        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=2)
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
         self.addCleanup(conn.close)
         conn.request(method, path, body=body, headers={
             "Authorization": "Bearer " + (bridge.token if token is None else token), **(headers or {}),
@@ -310,3 +394,133 @@ class BridgeTests(unittest.TestCase):
             with patch.object(bridge, "remaining", return_value=0):
                 self.assertEqual(self.request(bridge)[0], 504)
         self.upstream.return_value.open.assert_not_called()
+
+    def test_disable_thinking_only_injects_when_missing(self):
+        with wiki.EphemeralModelBridge(self.root, "test-model", disable_thinking=True) as bridge:
+            for body, expected in (({}, {"type": "disabled"}), ({"thinking": {"type": "enabled"}}, {"type": "enabled"}),
+                                   ({"thinking": None}, None)):
+                with self.subTest(body=body):
+                    self.assertEqual(self.request(bridge, body=json.dumps(body).encode())[0], 200)
+                    forwarded = self.upstream.return_value.open.call_args.args[1]
+                    self.assertEqual(forwarded["thinking"], expected)
+
+    def cursor_bridge(self, **kwargs):
+        agent = self.root / "agent"
+        agent.write_text(FAKE_AGENT, encoding="utf-8")
+        agent.chmod(0o700)
+        env = patch.dict(os.environ, {
+            "COLLAB_CURSOR": str(agent),
+            "CURSOR_AGENT": str(self.root / "unused-agent"),
+            "WIKI_OPENAI_API_KEY": TEST_KEY,
+            "COLLAB_API_KEY": TEST_KEY,
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        tempdir = patch.object(wiki.tempfile, "tempdir", str(self.root))
+        tempdir.start()
+        self.addCleanup(tempdir.stop)
+        return wiki.EphemeralModelBridge(self.root, CURSOR_MODEL, backend="cursor-cli", **kwargs)
+
+    def request_cursor(self, bridge, content):
+        body = {
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": "系统说明"},
+                {"role": "assistant", "content": "先前回答"},
+                {"role": "user", "content": content},
+            ],
+        }
+        status, raw = self.request(bridge, body=json.dumps(body).encode())
+        self.assertEqual(list(self.root.glob("collab-wiki-img-*")), [])
+        return status, json.loads(raw)
+
+    def test_cursor_text_and_images_use_isolated_read_only_workspaces(self):
+        encoded = base64.b64encode(PNG).decode()
+        image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}}
+        workspaces = []
+        with self.cursor_bridge(disable_thinking=True) as bridge:
+            for content in ("问题", [{"type": "text", "text": "问题"}, image]):
+                with self.subTest(content=content):
+                    status, payload = self.request_cursor(bridge, content)
+                    self.assertEqual(status, 200, payload)
+                    self.assertTrue(payload["id"].startswith("chatcmpl-"))
+                    self.assertEqual(payload["object"], "chat.completion")
+                    self.assertEqual(payload["model"], CURSOR_MODEL)
+                    choice, = payload["choices"]
+                    self.assertEqual((choice["index"], choice["finish_reason"]), (0, "stop"))
+                    self.assertEqual(choice["message"]["role"], "assistant")
+                    report = json.loads(choice["message"]["content"])
+                    args = report["args"]
+                    workspace = Path(args[6])
+                    workspaces.append(workspace)
+                    self.assertEqual(args[:-1], [
+                        "--print", "--output-format", "json", "--mode", "ask", "--workspace", str(workspace),
+                        "--model", CURSOR_MODEL,
+                    ])
+                    self.assertEqual(report["cwd"], str(workspace.resolve()))
+                    self.assertTrue(workspace.name.startswith("collab-wiki-img-"))
+                    self.assertEqual(report["workspace_mode"], 0o700)
+                    self.assertFalse(workspace.exists())
+                    self.assertFalse(report["api_key_present"])
+                    prompt = args[-1]
+                    self.assertIn("[system]\n系统说明\n[assistant]\n先前回答\n[user]\n问题", prompt)
+                    self.assertIn("shell 命令或修改任何文件", prompt)
+                    if isinstance(content, str):
+                        self.assertIn("严禁调用任何工具", prompt)
+                        self.assertEqual(report["images"], {})
+                    else:
+                        self.assertIn("img_1.png", prompt)
+                        self.assertIn("仅可读取当前 workspace 目录中的这些图片文件", prompt)
+                        self.assertEqual(report["images"], {"img_1.png": [encoded, 0o400]})
+        self.assertNotEqual(*workspaces)
+        self.resolve.assert_not_called()
+        self.upstream.assert_not_called()
+
+    def test_cursor_rejects_invalid_images_and_cleans_partial_writes(self):
+        valid = {"type": "image_url", "image_url": {"url": "data:image/gif;base64,YQ=="}}
+        too_large = base64.b64encode(b"x" * (wiki.MAX_IMAGE_BYTES + 1)).decode()
+        with self.cursor_bridge() as bridge, patch.object(wiki, "_cursor_content") as parse:
+            for url in ("data:image/svg+xml;base64,YQ==", "data:image/png;base64,@@@@",
+                        "https://example.invalid/image.jpg", f"data:image/png;base64,{too_large}"):
+                with self.subTest(header=url.split(",")[0]):
+                    invalid = {"type": "image_url", "image_url": {"url": url}}
+                    self.assertEqual(self.request_cursor(bridge, [valid, invalid])[0], 400)
+            self.assertEqual(self.request_cursor(bridge, [valid] * (wiki.MAX_IMAGES + 1))[0], 400)
+            parse.assert_not_called()
+
+    def test_cursor_subprocess_failure_and_timeout(self):
+        with self.cursor_bridge() as bridge:
+            status, failure = self.request_cursor(bridge, "simulate-failure")
+            self.assertEqual(status, 502)
+            self.assertNotIn("private diagnostic", str(failure))
+        with self.cursor_bridge(timeout=2) as bridge:
+            status, failure = self.request_cursor(bridge, "simulate-timeout")
+            self.assertEqual(status, 504)
+            self.assertIn("超时", failure["error"]["message"])
+
+    def test_cursor_bridge_exit_kills_pending_request_and_cleans_images(self):
+        started = threading.Event()
+        popen = subprocess.Popen
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
+
+        def spawn(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            started.set()
+            return process
+
+        with ThreadPoolExecutor(max_workers=1) as requests, patch.object(wiki.subprocess, "Popen", side_effect=spawn):
+            with self.cursor_bridge() as bridge:
+                pending = requests.submit(self.request_cursor, bridge, [
+                    image, {"type": "text", "text": "simulate-timeout"},
+                ])
+                self.assertTrue(started.wait(3))
+                (workspace,) = self.root.glob("collab-wiki-img-*")
+                self.assertTrue((workspace / "img_1.png").is_file())
+            self.assertFalse(workspace.exists())
+            self.assertEqual(pending.result(timeout=3)[0], 504)
+
+    def test_cursor_output_formats(self):
+        for output in ('{"result":"answer"}', '{"text":"answer"}', '{"message":"answer"}',
+                       '{"message":{"content":"answer"}}', "answer\n"):
+            with self.subTest(output=output):
+                self.assertEqual(wiki._cursor_content(output), "answer")

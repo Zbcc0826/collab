@@ -1430,7 +1430,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     api_parser = sub.add_parser("api", help="通用 OpenAI 兼容 HTTP API 通道（管理 key / base_url / model 或直接对话）")
     api_parser.add_argument("api_argv", nargs=argparse.REMAINDER)
-    wiki.add_parser(sub)
+    wiki.add_commands(sub.add_parser("wiki", help="访问工作区共享知识库"))
 
     runner_parser = sub.add_parser("runner", help="查看或自助注册自定义 CLI 执行器")
     runner_sub = runner_parser.add_subparsers(dest="runner_command", required=True)
