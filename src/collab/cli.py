@@ -1471,7 +1471,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     setup_parser.add_argument(
         "--agent",
-        help="显式锁定 MCP Agent 身份（单客户端时生效；共享配置 antigravity/generic/custom 默认不绑定）",
+        help="显式锁定 MCP Agent 身份（单客户端时生效；共享配置 generic/custom 默认不绑定）",
     )
     setup_parser.add_argument("--mode", choices=setup_client.MODES, default="both", help="配置内容：both、skill 或 mcp")
     setup_parser.add_argument("--server-name", default="collab", help="MCP 服务名（默认 collab）")

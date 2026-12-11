@@ -98,7 +98,7 @@ class SkillCheckTests(unittest.TestCase):
         self.assertIn(b"Locked Agent Identity**: `cursor-cli`", copies["cursor-cli"].read_bytes())
         self.assertIn(b"Locked Agent Identity**: `codex`", copies["codex"].read_bytes())
         self.assertIn(b"Preferred Interface (MCP", copies["codex"].read_bytes())
-        self.assertIn(b"Shared MCP Mode", copies["agy"].read_bytes())
+        self.assertIn(b"Locked Agent Identity**: `agy`", copies["agy"].read_bytes())
         self.assertIn(b"default `45s`, max `50s`", copies["agy"].read_bytes())
         snapshot = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in self.base.rglob("*") if path.is_file()}
         report = self.check_copies()["skills"]

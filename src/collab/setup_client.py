@@ -33,18 +33,18 @@ _SKILL_VERSION = re.compile(
 _SKILL_MCP_NOTE = "- **Preferred Interface (MCP "
 
 CLIENT_SPECS: dict[str, dict[str, Any]] = {
+    # antigravity 配置目录由 agy 独占：默认锁定身份，不再走共享配置。
     "antigravity": {
-        "default_agent": None,
-        "shared_config": True,
+        "default_agent": "agy",
+        "shared_config": False,
         "default_wait_sec": 45,
         "max_wait_sec": 50,
         "skill_rel": ".gemini/config/skills/collab/SKILL.md",
         "mcp_rel": ".gemini/config/mcp_config.json",
         "mcp_format": "json",
         "reload_hint": (
-            "该配置路径通常由多个兼容客户端共用，默认以共享受限模式接入（不写死 --agent），"
-            "并写入 --default-wait-sec 45 --max-wait-sec 50 避免 60s 硬超时；"
-            "仅确认独占使用时才显式加 --agent agy。重载客户端 MCP 服务或重启后生效。"
+            "默认以锁定 agy 身份接入，并写入 --default-wait-sec 45 --max-wait-sec 50；"
+            "重载客户端后生效。"
         ),
     },
     "codex": {

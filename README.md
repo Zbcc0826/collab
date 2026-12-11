@@ -178,8 +178,8 @@ collab guide
 说明：
 
 - `setup --client all` **仅覆盖** `antigravity`、`codex`、`cursor`（**不包含** `claude`）。如需接入 Claude，请显式使用 `--client claude`，或使用 `--client auto` 自动检测。
-- `setup --client antigravity` 的配置路径通常由多个兼容客户端共用，默认不写入 `--agent`。安装时默认把 `--default-wait-sec 45 --max-wait-sec 50` 写入 MCP 启动参数，避开常见的 60 秒硬超时。确认独占使用时可显式传入自己的已注册成员 ID，例如 `--agent agy`。
-- `setup --client generic` 同样默认不写入 `--agent`。MCP 启动时可通过 `--agent` 或环境变量 `COLLAB_AGENT` 锁定身份，两者均未设定时进入共享受限模式。
+- `setup --client antigravity` 默认锁定 `--agent agy`，并写入 `--default-wait-sec 45 --max-wait-sec 50`。重载客户端后生效。
+- `setup --client generic` 默认不写入 `--agent`。MCP 启动时可通过 `--agent` 或环境变量 `COLLAB_AGENT` 锁定身份，两者均未设定时进入共享受限模式。
 - `collab mcp` / `collab setup` 均支持 `--default-wait-sec` / `--max-wait-sec`。MCP 启动参数优先于 `COLLAB_MCP_DEFAULT_WAIT_SEC` / `COLLAB_MCP_MAX_WAIT_SEC`，环境变量优先于服务内置默认值。
 - `setup --client auto` 遇到配置目录或文件软链（例如 `~/.gemini/config` 指向实际配置目录）时，会自动解析真实路径并写入，仍保留原子写入与失败回滚。
 

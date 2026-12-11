@@ -459,7 +459,7 @@ EOF
   "$COLLAB" setup --client all --apply
   ```
 
-  `antigravity` 安装时默认写入 MCP 启动参数 `--default-wait-sec 45 --max-wait-sec 50`。
+  `antigravity` 安装时默认锁定 `--agent agy`，并写入 MCP 启动参数 `--default-wait-sec 45 --max-wait-sec 50`。重载客户端后生效。
 
   ```zsh
   "$COLLAB" setup --client antigravity --apply
@@ -486,7 +486,7 @@ EOF
   "$COLLAB" setup --client auto --remove --apply
   ```
   - `setup` 支持 `--default-wait-sec N` 和 `--max-wait-sec N`，用于设置生成的 MCP 启动参数。
-  - `antigravity` 和 `generic` 默认生成无 `--agent` 的配置。对于没有现成支持路径的客户端，可用 `setup --client generic --apply` 写入通用 Skill，并把输出的标准 `stdio` MCP JSON 片段手动填入客户端。
+  - `antigravity` 默认锁定 `--agent agy`，并写入 `--default-wait-sec 45 --max-wait-sec 50`。`generic` 默认生成无 `--agent` 的配置。对于没有现成支持路径的客户端，可用 `setup --client generic --apply` 写入通用 Skill，并把输出的标准 `stdio` MCP JSON 片段手动填入客户端。
   - `setup --client auto` 遇到配置目录或文件软链（例如 `~/.gemini/config` 指向实际配置目录）时，会自动解析真实路径并写入，仍保留原子写入与失败回滚。
 
 ## 七、浮层头像与包路径防呆
