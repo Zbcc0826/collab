@@ -184,7 +184,7 @@ class PickupTests(unittest.TestCase):
         self.assertIn("--comment", guide["onboarding"]["post_review"])
 
         repo_root = Path(__file__).resolve().parents[2]
-        for rel in ("README.md", "Agent_Description/collab.md"):
+        for rel in ("README.md", "README.zh-CN.md", "docs/guide.zh-CN.md", "docs/guide.en.md", "Agent_Description/collab.md"):
             text = (repo_root / rel).read_text(encoding="utf-8")
             with self.subTest(doc=rel):
                 self.assertNotIn("（done、error、cancelled）且尚未确认时，交付态为 `awaiting_pickup`", text)

@@ -504,7 +504,7 @@ def build_guide(root: Path) -> dict[str, Any]:
             ),
             "register_quota_provider": f"{cli_path} quota provider register <provider> --file <provider.json>",
             "bind_quota_provider": f"{cli_path} agent quota <your_id> <provider>",
-            "quota_help": "可按需接入零 Token 双轨额度，配置详见 README.md。",
+            "quota_help": "可按需接入零 Token 双轨额度，配置详见 docs/guide.zh-CN.md（入口在 README.md）。",
             "avatar_path": "<COLLAB_ROOT>/avatars/<your_id>.png",
             "avatar_help": "协作台内如有具备图片输出能力的执行者，可在征求用户同意后向其发 call 请求绘制头像。",
             "run_detach": f"{cli_path} run --detach <msg_id>",

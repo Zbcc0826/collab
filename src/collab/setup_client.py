@@ -335,7 +335,7 @@ def render_skill_md(
         "`ingest --text \"<text>\" --yes`。两条命令均可用 `--model` 覆盖后端默认模型。\n"
         "- 工作区维护者用 `config --engine <cli.js 路径>` 配置引擎，再用 `init` 初始化。模型后端可用 "
         "`config --backend api --model <alias>`（已注册的 API 别名），或 `config --backend cursor-cli --model <model-name>`"
-        "（本机已登录的 Cursor CLI，以只读 Ask 模式运行）。详细选项见工作区 `README.md` 的共享知识库一节。\n\n"
+        "（本机已登录的 Cursor CLI，以只读 Ask 模式运行）。详细选项见 `docs/guide.zh-CN.md` 的共享知识库一节。\n\n"
         "## Guardrails\n\n"
         "- Client cancelling/closing an MCP wait does **not** abort the background task (`客户端取消等待 ≠ 中止任务`); explicitly call `collab_cancel(id, run_id)` or click Overlay 「中止」 to stop execution.\n"
         "- Never inspect, echo, or commit external API private credential files.\n"
