@@ -1066,7 +1066,12 @@ assert.match(makeChannelAvatar(codex).children[0].src, /^\/assets\/codex\.png\?v
         self.assertIn("document.querySelector('.brand').addEventListener('dblclick', toggleCollapseFromTitle);", ui_text)
         swift = (Path(overlay_data.__file__).resolve().parents[3] / "macos" / "Sources" / "main.swift")
         if swift.is_file():
-            self.assertIn('case "toggleCollapse":', swift.read_text(encoding="utf-8"))
+            swift_text = swift.read_text(encoding="utf-8")
+            self.assertIn('case "toggleCollapse":', swift_text)
+            # 展开记下胶囊原位、朝空间大的一侧长；收起时窗口未动就回原位，动过就贴最近的屏幕角
+            for needle in ("pillFrameBeforeExpand = cur", "frameAfterExpand = panel.frame",
+                           "let growUp = cur.midY < screenFrame.midY", "let nearBottom ="):
+                self.assertIn(needle, swift_text)
 
     def test_ui_all_projects_option_and_project_switch_pins_bottom(self) -> None:
         # 「全部项目」选项：请求不带 project 参数，服务端即返回所有项目的留言

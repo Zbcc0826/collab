@@ -369,6 +369,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     var isCollapsed = false
     var expandedSize = NSSize(width: 430, height: 620)
     let pillSize = NSSize(width: 310, height: 48)
+    // 最近一次展开前的胶囊位置，以及展开后的窗口位置。窗口没被挪动或改尺寸时，收起会精确回到这个胶囊位置。
+    var pillFrameBeforeExpand: NSRect?
+    var frameAfterExpand: NSRect?
     var currentOpacity: Double = 0.96
     var lockFD: Int32 = -1
     var reopenObserver: NSObjectProtocol?
@@ -525,28 +528,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         refreshMenuStates()
     }
 
+    /// 把矩形整体平移进屏幕可见区域（四周留 margin）；比可见区域还大时贴左/下边。
+    func clampToScreen(_ rect: NSRect, _ screen: NSRect, margin: CGFloat = 8) -> NSRect {
+        var r = rect
+        r.origin.x = max(min(r.origin.x, screen.maxX - r.width - margin), screen.minX + margin)
+        r.origin.y = max(min(r.origin.y, screen.maxY - r.height - margin), screen.minY + margin)
+        return r
+    }
+
+    /// 收起/展开切换。
+    /// 展开：从胶囊朝屏幕上空间更大的一侧长出（胶囊在下半屏就往上长，在左半屏就往右长）。
+    /// 收起：窗口自展开后没动过就回到原胶囊位置；动过则贴到窗口离屏幕边最近的那个角，避免胶囊停在屏幕中间。
     @objc func toggleCollapse() {
         let cur = panel.frame
+        let screenFrame = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         if !isCollapsed {
             expandedSize = cur.size
             isCollapsed = true
-            let next = NSRect(
-                x: cur.maxX - pillSize.width,
-                y: cur.maxY - pillSize.height,
-                width: pillSize.width,
-                height: pillSize.height
-            )
+            var next: NSRect
+            if let pill = pillFrameBeforeExpand, let opened = frameAfterExpand,
+               abs(opened.minX - cur.minX) < 1, abs(opened.minY - cur.minY) < 1,
+               abs(opened.width - cur.width) < 1, abs(opened.height - cur.height) < 1 {
+                next = NSRect(origin: pill.origin, size: pillSize)
+            } else {
+                let nearRight = screenFrame.maxX - cur.maxX <= cur.minX - screenFrame.minX
+                let nearBottom = cur.minY - screenFrame.minY <= screenFrame.maxY - cur.maxY
+                next = NSRect(
+                    x: nearRight ? cur.maxX - pillSize.width : cur.minX,
+                    y: nearBottom ? cur.minY : cur.maxY - pillSize.height,
+                    width: pillSize.width,
+                    height: pillSize.height
+                )
+            }
+            next = clampToScreen(next, screenFrame)
+            pillFrameBeforeExpand = nil
+            frameAfterExpand = nil
             panel.setFrame(next, display: true, animate: true)
         } else {
             isCollapsed = false
-            let w = max(expandedSize.width, 360)
-            let h = max(expandedSize.height, 420)
-            let screenFrame = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-                ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            let nx = min(max(cur.maxX - w, screenFrame.minX + 8), screenFrame.maxX - w - 8)
-            let ny = max(cur.maxY - h, screenFrame.minY + 8)
-            let next = NSRect(x: nx, y: ny, width: w, height: h)
+            let w = min(max(expandedSize.width, 360), screenFrame.width - 16)
+            let h = min(max(expandedSize.height, 420), screenFrame.height - 16)
+            let growRight = cur.midX < screenFrame.midX
+            let growUp = cur.midY < screenFrame.midY
+            let raw = NSRect(
+                x: growRight ? cur.minX : cur.maxX - w,
+                y: growUp ? cur.minY : cur.maxY - h,
+                width: w,
+                height: h
+            )
+            let next = clampToScreen(raw, screenFrame)
+            pillFrameBeforeExpand = cur
             panel.setFrame(next, display: true, animate: true)
+            // 取窗口实际落定的位置（最小尺寸等约束可能微调 next），用于收起时判断窗口是否被动过
+            frameAfterExpand = panel.frame
         }
         syncCollapsedStateToWeb()
         refreshMenuStates()
