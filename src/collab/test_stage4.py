@@ -773,6 +773,19 @@ class OverlayPIDTests(unittest.TestCase):
         self.assertEqual(signal.getsignal(signal.SIGTERM), previous_sigterm)
         self.assertFalse(self.pid_path.exists())
 
+    def test_overlay_server_binds_without_reverse_dns_lookup(self) -> None:
+        # 绑定回环地址时不能做主机名反查：反查慢的机器上会让浮层卡几十秒才启动
+        import socket
+
+        try:
+            with patch.object(socket, "getfqdn", side_effect=AssertionError("不应反查主机名")):
+                with overlay_server.OverlayServer(self.root, 0) as server:
+                    self.assertEqual(server.server_name, overlay_server.DEFAULT_HOST)
+                    self.assertEqual(server.server_port, server.server_address[1])
+                    self.assertGreater(server.server_port, 0)
+        except PermissionError as exc:
+            self.skipTest(f"Sandbox prevents binding a loopback socket: {exc}")
+
     def test_serve_publishes_bound_port_and_removes_pid_file_on_sigterm(self) -> None:
         try:
             with overlay_server.OverlayServer(self.root, 0):
@@ -785,7 +798,7 @@ class OverlayPIDTests(unittest.TestCase):
         command = [sys.executable, "-m", "collab", "overlay", "serve", "--root", str(self.root), "--port", "0"]
         with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
             try:
-                # CI 机器启动子进程较慢，等待上限放宽；正常情况下一秒内就会发布
+                # 正常一秒内就会发布；上限放宽是为了慢机器上不误报
                 deadline = time.monotonic() + 30.0
                 while not self.pid_path.is_file():
                     if proc.poll() is not None:

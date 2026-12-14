@@ -14,6 +14,7 @@ import threading
 import time
 from contextlib import suppress
 from http.client import HTTPConnection, HTTPException
+import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -570,6 +571,17 @@ class OverlayServer(ThreadingHTTPServer):
         handler_cls = make_handler_class(root, daily_cache_path=daily_cache_path, quiet=quiet)
         super().__init__((DEFAULT_HOST, port), handler_cls)
         self.root = root
+
+    def server_bind(self) -> None:
+        """绑定端口，但跳过标准库对主机名的反向解析。
+
+        HTTPServer.server_bind 会调用 socket.getfqdn，在反查慢的机器上能卡几十秒，
+        浮层因此迟迟不发布 PID 文件。浮层只监听回环地址，直接用绑定地址作 server_name。
+        """
+        socketserver.TCPServer.server_bind(self)
+        host, bound_port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = bound_port
 
 
 def serve_overlay(root: Path, port: int | None = None) -> int:
