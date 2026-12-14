@@ -21,7 +21,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # ubuntu-latest 已没有 Python 3.9 的安装包，最低支持版本固定在 24.04 上跑
+          - os: ubuntu-24.04
             python: "3.9"
           - os: ubuntu-latest
             python: "3.13"

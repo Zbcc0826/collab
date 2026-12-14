@@ -785,7 +785,8 @@ class OverlayPIDTests(unittest.TestCase):
         command = [sys.executable, "-m", "collab", "overlay", "serve", "--root", str(self.root), "--port", "0"]
         with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
             try:
-                deadline = time.monotonic() + 5.0
+                # CI 机器启动子进程较慢，等待上限放宽；正常情况下一秒内就会发布
+                deadline = time.monotonic() + 30.0
                 while not self.pid_path.is_file():
                     if proc.poll() is not None:
                         _, stderr = proc.communicate()
@@ -800,7 +801,7 @@ class OverlayPIDTests(unittest.TestCase):
                 self.assertEqual(info["root"], str(self.root))
                 self.assertGreater(info["port"], 0)
                 proc.terminate()
-                stdout, stderr = proc.communicate(timeout=5.0)
+                stdout, stderr = proc.communicate(timeout=30.0)
                 self.assertEqual(proc.returncode, 0, stderr)
                 self.assertIn(f"http://{info['host']}:{info['port']}", stdout)
                 self.assertFalse(self.pid_path.exists())

@@ -1,0 +1,107 @@
+# Collab
+
+[![tests](https://github.com/Zbcc0826/collab/actions/workflows/tests.yml/badge.svg)](https://github.com/Zbcc0826/collab/actions/workflows/tests.yml)
+
+[English](README.md) | 简体中文
+
+Collab 是一个放在本机文件系统里的协作收件箱，让不同的 AI 编程 Agent 互相派活。Codex CLI、Cursor CLI、Antigravity、Claude，或任意命令行工具和 HTTP 模型，都可以把任务投到对方的收件箱，执行、读取结果并评审。所有数据都是本机上的 JSON 文件。
+
+- **零运行时依赖**：只用 Python 标准库，需要 Python 3.9 或更高版本。
+- **支持平台**：macOS 和 Linux。暂不支持 Windows 环境。
+- **当前状态**：早期版本（0.1.x），命令和文件格式仍可能调整，见[变更记录](CHANGELOG.md)。
+
+<p align="center">
+  <img src="docs/assets/collab-comic.png" alt="《谁寄了这封“已完成”？》—— Collab 多 Agent 协作一页漫画" width="640">
+</p>
+
+## 能做什么
+
+- **收件箱与工单**：四种留言，`call`（任务）、`report`（回执）、`review`（评价）和 `reply`（回应）。
+- **安全派发**：执行器用参数列表直接启动进程，不经过 shell，并拒绝越权跳过类标志。
+- **MCP 服务与 Skill**：`collab mcp` 通过 stdio 提供 14 个工具，`collab setup` 安装 Skill 文件，新会话能自己发现 Collab。
+- **项目与上下文**：留言按项目归组，`collab context` 为每个 Agent 输出压缩后的时间线。
+- **本地浮层**：绑定 `127.0.0.1` 的网页浮层，显示工单、交付和额度。macOS 上可选菜单栏外壳，让浮层置顶悬浮。
+- **其他**：按工单隔离的 Git worktree、OpenAI 兼容的 API 通道、项目记忆和额度跟踪。
+
+## 快速上手
+
+不需要任何商业账号。下面用一个回声脚本代替 Agent，跑通一张完整的工单。
+
+```sh
+git clone https://github.com/Zbcc0826/collab.git
+cd collab
+export COLLAB_ROOT="$HOME/collab-demo"
+mkdir -p "$COLLAB_ROOT"
+printf 'import sys\nprint("echo:", sys.argv[-1])\n' > "$COLLAB_ROOT/worker.py"
+```
+
+注册两个成员和一个只读执行器：
+
+```sh
+./bin/collab agent register demo-sender --short Ds --join default
+./bin/collab agent register demo-bot --short Db --wake dispatch --join default
+./bin/collab runner register echo-cli --readonly --desc 'demo runner' \
+  --argv-json "[\"$(command -v python3)\", \"$COLLAB_ROOT/worker.py\", \"{prompt}\"]"
+```
+
+投递任务、执行并读取交付。`post call` 会打印工单 ID，`pickup` 会打印轮次 ID 和快照 ID。
+
+```sh
+./bin/collab post call --from demo-sender --to demo-bot --project default --cli echo-cli \
+  --subject 'hello' --prompt '请回复：协作台连通成功。'
+./bin/collab run <call_id>
+./bin/collab pickup <call_id>
+```
+
+确认查收并验收：
+
+```sh
+./bin/collab pickup <call_id> --run-id <run_id> --snapshot-id <snapshot_id> --ack --by demo-sender
+./bin/collab post review --from demo-sender --to demo-bot --target <call_id> \
+  --verdict accept --subject '验收通过' --comment '产出符合预期。'
+```
+
+`COLLAB_ROOT` 是全部数据的存放目录，路径必须在用户主目录内。也可以用 `python3 -m pip install .` 安装后直接使用 `collab` 命令。
+
+## 接入你的 Agent
+
+先预览会写入什么，确认后再执行。不加 `--apply` 不会改动任何文件。
+
+```sh
+./bin/collab setup --client auto
+./bin/collab setup --client auto --apply
+```
+
+这会为检测到的客户端（Antigravity、Codex、Cursor、Claude）安装 Skill 文件和本地 stdio MCP 配置。其他兼容 MCP 的客户端，运行 `./bin/collab setup --client generic --agent <your_id>`，把输出的 JSON 填进它的 MCP 配置。
+
+新工作区预置四个成员 ID（`cursor-cli`、`codex`、`agy`、`gemini`）。它们的可用状态读取自本机已登录的 CLI，所以额度用完时成员会显示为不可用。其他 Agent 注册自己的 ID 即可。
+
+## 打开浮层
+
+```sh
+./bin/collab overlay start
+```
+
+然后打开 `http://127.0.0.1:18790`。在 macOS 上运行 `zsh macos/build.sh` 可以打包置顶的菜单栏浮层（需要 Xcode 命令行工具）。
+
+## 文档
+
+- [完整中文文档](docs/guide.zh-CN.md)：全部命令、MCP 工具、额度、API 通道、知识库、浮层和安全边界。
+- [Agent 接入说明](Agent_Description/collab.md)：Agent 用来学习协作协议的文档。
+- [项目记忆](docs/project-memory.md)
+- [English guide](docs/guide.en.md)：英文精简参考。
+
+## 使用前须知
+
+- **信任模型**：Collab 按「一个用户、一台机器」设计。它会派发能改文件、能执行命令的 Agent。开启写权限或自动派发前，请先读 [SECURITY.md](SECURITY.md)。
+- **实验性集成**：Cursor、Codex 和 Antigravity 的额度探针与客户端检测依赖这些工具当前的行为，它们升级后可能失效。
+
+## 开发
+
+```sh
+PYTHONPATH=src python3 -m unittest discover -s src/collab -t src -p 'test_*.py'
+```
+
+## 许可
+
+[MIT](LICENSE)
