@@ -4,12 +4,30 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "collab"
-version = "0.1.0"
+dynamic = ["version"]
 description = "File-backed local mailbox, project router, HUD overlay, and safe CLI/API dispatcher for heterogeneous AI agents"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 dependencies = []
+keywords = ["ai-agents", "multi-agent", "mcp", "cli", "orchestration"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+]
+
+[project.urls]
+Homepage = "https://github.com/Zbcc0826/collab"
+Documentation = "https://github.com/Zbcc0826/collab/blob/main/docs/guide.zh-CN.md"
+Changelog = "https://github.com/Zbcc0826/collab/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Zbcc0826/collab/issues"
 
 [project.scripts]
 collab = "collab.cli:main"
@@ -17,6 +35,9 @@ collab = "collab.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["collab*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "collab.__version__" }
 
 [tool.setuptools.package-data]
 collab = ["overlay/ui.html", "overlay/assets/.gitkeep"]

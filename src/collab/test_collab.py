@@ -827,6 +827,26 @@ class SchemaTests(CollabCase):
                 cli.main(["list", "--status", "open"])
             self.assertEqual(cm.exception.code, 2)
 
+    def test_version_flag_matches_package_and_changelog(self) -> None:
+        # 版本号只在 collab.__version__ 定义；--version、打包元数据和变更记录都要与它一致
+        import collab
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
+            cli.main(["--version"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(buf.getvalue().strip(), f"collab {collab.__version__}")
+
+        repo = Path(__file__).resolve().parents[2]
+        pyproject = repo / "pyproject.toml"
+        if pyproject.is_file():
+            text = pyproject.read_text(encoding="utf-8")
+            self.assertIn('dynamic = ["version"]', text)
+            self.assertIn('version = { attr = "collab.__version__" }', text)
+        changelog = repo / "CHANGELOG.md"
+        if changelog.is_file():
+            self.assertIn(f"## [{collab.__version__}] - ", changelog.read_text(encoding="utf-8"))
+
 
 class RunnerTests(CollabCase):
     def _make_relay(self) -> Path:

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from collab import (
+    __version__,
     adapters,
     api_channel,
     availability,
@@ -1142,6 +1143,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="collab",
         description="协作台：在收件箱留言，让 Cursor、Codex、Antigravity 互相调用 CLI。",
     )
+    parser.add_argument("--version", action="version", version=f"collab {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     agent = sub.add_parser("agent").add_subparsers(dest="action", required=True)
