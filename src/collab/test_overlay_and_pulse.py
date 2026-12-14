@@ -1047,6 +1047,17 @@ assert.match(makeChannelAvatar(codex).children[0].src, /^\/assets\/codex\.png\?v
             },
         )
 
+    def test_ui_user_select_rules_carry_webkit_prefix(self) -> None:
+        # macOS 外壳的 WebKit 只认 -webkit-user-select；每条 user-select 都要带前缀，否则标题、按钮可被划选
+        ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")
+        style = ui_text.split("</style>", 1)[0]
+        bare = re.findall(r"(?<![-\w])user-select:(\w+)", style)
+        prefixed = re.findall(r"-webkit-user-select:(\w+);user-select:\1", style)
+        self.assertTrue(bare)
+        self.assertEqual(len(bare), len(prefixed))
+        self.assertIn("img,svg{-webkit-user-drag:none;user-drag:none}", style)
+        self.assertIn("input,textarea,[contenteditable]{-webkit-user-select:text;user-select:text}", style)
+
     def test_ui_double_click_title_toggles_collapse(self) -> None:
         # 双击标题发 toggleCollapse 给 macOS 外壳；mousedown 判双击，避免被 performDrag 吞掉
         ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")
