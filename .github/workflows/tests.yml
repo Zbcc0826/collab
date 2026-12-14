@@ -1,0 +1,46 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.9"
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: macos-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run unit tests
+        run: python -m unittest discover -s src/collab -t src -p 'test_*.py'
+        env:
+          PYTHONPATH: src
+      - name: Install package and smoke-test the CLI
+        run: |
+          python -m pip install --quiet .
+          export COLLAB_ROOT="$RUNNER_TEMP/collab-ws"
+          mkdir -p "$COLLAB_ROOT"
+          collab path
+          collab guide --json > /dev/null
+          collab agent list
