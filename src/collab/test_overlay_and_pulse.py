@@ -1047,6 +1047,16 @@ assert.match(makeChannelAvatar(codex).children[0].src, /^\/assets\/codex\.png\?v
             },
         )
 
+    def test_ui_double_click_title_toggles_collapse(self) -> None:
+        # 双击标题发 toggleCollapse 给 macOS 外壳；mousedown 判双击，避免被 performDrag 吞掉
+        ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")
+        self.assertIn("postMessage({ type: 'toggleCollapse' })", ui_text)
+        self.assertIn("if (e.detail >= 2 && e.target.closest('.brand')) {", ui_text)
+        self.assertIn("document.querySelector('.brand').addEventListener('dblclick', toggleCollapseFromTitle);", ui_text)
+        swift = (Path(overlay_data.__file__).resolve().parents[3] / "macos" / "Sources" / "main.swift")
+        if swift.is_file():
+            self.assertIn('case "toggleCollapse":', swift.read_text(encoding="utf-8"))
+
     def test_ui_all_projects_option_and_project_switch_pins_bottom(self) -> None:
         # 「全部项目」选项：请求不带 project 参数，服务端即返回所有项目的留言
         ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")

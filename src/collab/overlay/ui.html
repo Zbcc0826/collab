@@ -1655,9 +1655,9 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     }
     const brand = document.querySelector('.brand');
     if (brand) {
-      brand.title = latestCall
+      brand.title = (latestCall
         ? `最新工单：${latestCall.subject || latestCall.id}（${latestCall.state_label || latestSt || 'done'}）`
-        : 'COLLAB · 暂无工单';
+        : 'COLLAB · 暂无工单') + '\n双击收起/展开';
     }
 
     const visibleList = state.pickupFromFilter
@@ -2161,8 +2161,23 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       box.scrollLeft += e.deltaY;
     }
   }, { passive: false });
+  // 双击标题 COLLAB 让 macOS 外壳切换收起/展开。外壳的 performDrag 会接管鼠标事件，
+  // dblclick 不一定送达，所以在 mousedown 里按 e.detail 判双击，dblclick 只作兜底并按时间去重。
+  let lastCollapseToggle = 0;
+  const toggleCollapseFromTitle = () => {
+    const now = Date.now();
+    if (now - lastCollapseToggle < 500) return;
+    lastCollapseToggle = now;
+    window.webkit?.messageHandlers?.collabMac?.postMessage({ type: 'toggleCollapse' });
+  };
+  document.querySelector('.brand').addEventListener('dblclick', toggleCollapseFromTitle);
   const startOverlayDrag = e => {
     if (e.button !== 0 || e.target.closest('button, .ch-btn, #qpop, select, input, label, .proj-wrap')) return;
+    if (e.detail >= 2 && e.target.closest('.brand')) {
+      e.preventDefault();
+      toggleCollapseFromTitle();
+      return;
+    }
     window.webkit?.messageHandlers?.collabMac?.postMessage({ type: 'startDrag' });
   };
   $('topbar').addEventListener('mousedown', startOverlayDrag);
