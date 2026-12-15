@@ -10,6 +10,8 @@ All notable changes to Collab are recorded here. The format follows [Keep a Chan
 
 - macOS overlay: clicking an agent avatar on the collapsed pill now grows the window toward the expand direction and shows only the quota panel. Clicking outside it (including other apps), clicking the same avatar again, pressing Esc, or clicking × returns to the pill. 收起状态点头像：窗口朝展开方向长出，只显示用量窗；点窗外、再点同一头像、按 Esc 或点 × 收回胶囊。
 
+- Overlay: messages from before today now show the date next to the time (`12-14 13:32:41`; the year is added for earlier years). 今天之前的消息在时间前显示日期，跨年再加年份。
+
 ### Fixed
 
 - macOS overlay: expanding from the pill now lands on the newest message instead of the middle of the feed. 从胶囊展开后落到最新一条消息。

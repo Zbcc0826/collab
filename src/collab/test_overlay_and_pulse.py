@@ -1102,6 +1102,31 @@ assert.match(makeChannelAvatar(codex).children[0].src, /^\/assets\/codex\.png\?v
         self.assertIn("if (wasCollapsed && !flag) {", ui_text)
         self.assertIn("const toBottom = () => { const feed = $('feed'); feed.scrollTop = feed.scrollHeight; };", ui_text)
 
+    def test_ui_message_time_shows_date_before_today(self) -> None:
+        # 今天的消息只显示时间；自然日更早的加「月-日」，跨年再加年份
+        ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")
+        match = re.search(r"const rawTime = String\(m\.time \|\| m\.created_at\);\n(.*?)\n\s*const timeEl = ", ui_text, re.S)
+        self.assertIsNotNone(match)
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is required for this UI check")
+        script = (
+            "const assert = require('node:assert/strict');\n"
+            "function fmt(rawTime) {\n" + match.group(1) + "\n  return timeText;\n}\n"
+            "const now = new Date();\n"
+            "const noon = (y, mo, d) => new Date(y, mo, d, 12, 34, 56).toISOString();\n"
+            "const p2 = n => String(n).padStart(2, '0');\n"
+            "assert.equal(fmt(noon(now.getFullYear(), now.getMonth(), now.getDate())), '12:34:56');\n"
+            "const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);\n"
+            "const yText = fmt(noon(y.getFullYear(), y.getMonth(), y.getDate()));\n"
+            "assert.ok(yText.endsWith(`${p2(y.getMonth() + 1)}-${p2(y.getDate())} 12:34:56`), yText);\n"
+            "assert.equal(fmt(noon(now.getFullYear() - 2, 2, 5)), `${now.getFullYear() - 2}-03-05 12:34:56`);\n"
+            # 解析不了的时间串退回原来的截取方式
+            "assert.equal(fmt('garbageT09:08:07xyz'), '09:08:07');\n"
+        )
+        done = subprocess.run([node, "-"], input=script, capture_output=True, text=True, timeout=10)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_ui_all_projects_option_and_project_switch_pins_bottom(self) -> None:
         # 「全部项目」选项：请求不带 project 参数，服务端即返回所有项目的留言
         ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")

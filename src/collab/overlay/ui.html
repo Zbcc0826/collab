@@ -1811,7 +1811,26 @@ body.quota-panel > #modal .mbox{max-height:100%;box-shadow:inset 0 1px 0 rgba(25
         vis.title = '仅参与双方可见（缺少 visibility 的历史留言亦保守按此处理）';
         mh.append(vis);
       }
-      if (m.time || m.created_at) mh.append(el('span', 'm-time', String(m.time || m.created_at).replace(/^.*T/, '').slice(0, 8)));
+      if (m.time || m.created_at) {
+        // 今天的消息只显示时间；更早的消息加上日期（跨年再加年份），按本机时区的自然日判断。
+        // 逻辑内联在这里：测试会把 renderMessages 单独抽出来运行，不能依赖外部函数。
+        const rawTime = String(m.time || m.created_at);
+        let timeText = rawTime.replace(/^.*T/, '').slice(0, 8);
+        const at = new Date(rawTime);
+        if (!isNaN(at.getTime())) {
+          const p2 = n => String(n).padStart(2, '0');
+          const now = new Date();
+          timeText = `${p2(at.getHours())}:${p2(at.getMinutes())}:${p2(at.getSeconds())}`;
+          const sameDay = at.getFullYear() === now.getFullYear() && at.getMonth() === now.getMonth() && at.getDate() === now.getDate();
+          if (!sameDay) {
+            const md = `${p2(at.getMonth() + 1)}-${p2(at.getDate())}`;
+            timeText = `${at.getFullYear() === now.getFullYear() ? md : `${at.getFullYear()}-${md}`} ${timeText}`;
+          }
+        }
+        const timeEl = el('span', 'm-time', timeText);
+        timeEl.title = rawTime;
+        mh.append(timeEl);
+      }
       mc.append(mh);
 
       if (kind === 'call' && dState === 'awaiting_pickup') {
