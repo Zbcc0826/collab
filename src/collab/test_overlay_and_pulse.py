@@ -1127,6 +1127,15 @@ assert.match(makeChannelAvatar(codex).children[0].src, /^\/assets\/codex\.png\?v
         done = subprocess.run([node, "-"], input=script, capture_output=True, text=True, timeout=10)
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_ui_long_tags_truncate_inside_card(self) -> None:
+        # 窄窗口下长标签（如 Worktree 分支名）要在卡片内省略，不能撑出去；完整分支名在悬停提示里
+        ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")
+        tag_rule = re.search(r"^\.tag\{([^}]*)\}", ui_text, re.M)
+        self.assertIsNotNone(tag_rule)
+        for needle in ("max-width:100%", "min-width:0", "overflow:hidden", "text-overflow:ellipsis"):
+            self.assertIn(needle, tag_rule.group(1))
+        self.assertIn("badge.title = `分支: ${branch || '待创建'} | 基准: ", ui_text)
+
     def test_ui_all_projects_option_and_project_switch_pins_bottom(self) -> None:
         # 「全部项目」选项：请求不带 project 参数，服务端即返回所有项目的留言
         ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")

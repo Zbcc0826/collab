@@ -14,6 +14,7 @@ All notable changes to Collab are recorded here. The format follows [Keep a Chan
 
 ### Fixed
 
+- Overlay: long tags such as the worktree branch badge are now truncated inside the card at narrow widths; the full branch name is in the tooltip. 窄窗口下长标签（如 Worktree 分支标记）在卡片内省略，完整分支名见悬停提示。
 - macOS overlay: expanding from the pill now lands on the newest message instead of the middle of the feed. 从胶囊展开后落到最新一条消息。
 
 ## [0.1.0] - 2026-12-14
