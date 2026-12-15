@@ -388,6 +388,13 @@ body.desktop-mode.collapsed .ch-btn{width:26px;height:26px;border-radius:8px}
 body.desktop-mode.collapsed .ch-btn .ch-arcs{inset:1.5px;width:23px;height:23px}
 body.desktop-mode.collapsed .ch-btn .ch-av{width:15px;height:15px}
 body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
+/* 收起状态下的用量面板：胶囊留在窗口一角，用量窗占其余部分（方向类 qp-up / qp-right 由 macOS 外壳给出） */
+body.desktop-mode.collapsed.quota-panel #hud{position:absolute;width:310px;top:0;right:0}
+body.desktop-mode.collapsed.quota-panel.qp-up #hud{top:auto;bottom:10px}
+body.desktop-mode.collapsed.quota-panel.qp-right #hud{right:auto;left:0}
+body.quota-panel > #modal{inset:44px 0 0 0;padding:0;align-items:flex-start;background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none}
+body.quota-panel.qp-up > #modal{inset:0 0 54px 0;align-items:flex-end}
+body.quota-panel > #modal .mbox{max-height:100%;box-shadow:inset 0 1px 0 rgba(255,255,255,.08)}
 /* Modal */
 #modal{
   position:absolute;inset:0;z-index:60;display:none;align-items:center;justify-content:center;
@@ -510,9 +517,61 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
     requestAnimationFrame(updateChannelScrollHints);
   }
 
+  const macBridge = () => window.webkit?.messageHandlers?.collabMac;
+  // 收起状态下点头像：胶囊窗口放不下用量窗，先让外壳朝展开方向把窗口长出来，外壳回调后再打开
+  let pendingQuotaId = '';
+  // 用量弹窗当前聚焦的通道 id（「全部」为空串）
+  let quotaFocusId = '';
+  function openQuotaFromChannel(id) {
+    const body = document.body;
+    // 用量面板已开着：再点同一个头像是关闭，点别的头像是切换通道
+    if (body.classList.contains('quota-panel') && $('modal').classList.contains('open') && quotaFocusId === id) {
+      closeModal();
+      return;
+    }
+    if (!body.classList.contains('collapsed') || !macBridge() || body.classList.contains('quota-panel')) {
+      openQuotaModal(id);
+      return;
+    }
+    pendingQuotaId = id;
+    macBridge().postMessage({ type: 'quotaPanel', open: true });
+  }
+  // 外壳回调。phase: open 窗口即将长大；closing 窗口即将缩回（先藏弹窗，位置类保留以免胶囊跳动）；closed 已缩回
+  window.__collabSetQuotaPanel = (phase, up, right) => {
+    const body = document.body;
+    const modal = $('modal');
+    if (phase === 'open') {
+      body.classList.add('quota-panel');
+      body.classList.toggle('qp-up', Boolean(up));
+      body.classList.toggle('qp-right', Boolean(right));
+      // #hud 有 backdrop-filter 且收起时只有 38px 高，弹窗必须挪到 body 下才能占用窗口其余部分
+      body.append(modal);
+      openQuotaModal(pendingQuotaId);
+      return;
+    }
+    modal.classList.remove('open');
+    if (phase === 'closed') {
+      body.classList.remove('quota-panel', 'qp-up', 'qp-right');
+      $('hud').append(modal);
+    }
+  };
+  // 用量面板打开时，点在胶囊和用量窗以外的透明区域也算「点外面」
+  document.addEventListener('mousedown', e => {
+    if (document.body.classList.contains('quota-panel') && !e.target.closest('#hud, .mbox')) closeModal();
+  });
+
   window.__collabSetCollapsed = flag => {
+    const wasCollapsed = document.body.classList.contains('collapsed');
     document.body.classList.toggle('collapsed', Boolean(flag));
     syncResponsiveLayout();
+    // 收起时消息区是 display:none，滚动位置会丢；展开后落到最新一条。
+    // 布局和窗口尺寸可能还要一两帧才稳定，所以下一帧和稍后各补一次。
+    if (wasCollapsed && !flag) {
+      const toBottom = () => { const feed = $('feed'); feed.scrollTop = feed.scrollHeight; };
+      toBottom();
+      requestAnimationFrame(toBottom);
+      setTimeout(toBottom, 260);
+    }
   };
 
   const storeGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
@@ -841,7 +900,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
       }
       btn.addEventListener('mouseenter', () => showQPop(ch, btn));
       btn.addEventListener('mouseleave', scheduleHideQPop);
-      btn.addEventListener('click', () => { hideQPop(); openQuotaModal(ch.id); });
+      btn.addEventListener('click', () => { hideQPop(); openQuotaFromChannel(ch.id); });
       box.append(btn);
     }
     syncResponsiveLayout();
@@ -983,7 +1042,11 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   $('qpop').addEventListener('mouseleave', scheduleHideQPop);
 
   function openModal(title, node) { $('mtitle').textContent = title; $('mcontent').replaceChildren(node); $('modal').classList.add('open'); }
-  function closeModal() { $('modal').classList.remove('open'); }
+  // 收起状态下的用量面板处于打开中时，关闭弹窗要通知 macOS 外壳把窗口缩回胶囊
+  function closeModal() {
+    $('modal').classList.remove('open');
+    if (document.body.classList.contains('quota-panel')) macBridge()?.postMessage({ type: 'quotaPanel', open: false });
+  }
   $('mclose').addEventListener('click', closeModal);
   $('modal').addEventListener('click', e => { if (e.target === $('modal')) closeModal(); });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeModal(); $('fpop').classList.remove('open'); hideQPop(); } });
@@ -1151,6 +1214,7 @@ body.desktop-mode.collapsed .ch-btn.no-dual{display:none}
   function openQuotaModal(focusId = '') {
     const wrap = el('div');
     const target = focusId ? state.channels.find(c => c.id === focusId) : null;
+    quotaFocusId = target ? target.id : '';
     if (state.channels.length) {
       const tabs = el('div', 'qtabs');
       for (const ch of state.channels) {

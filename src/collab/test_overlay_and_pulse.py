@@ -1073,6 +1073,35 @@ assert.match(makeChannelAvatar(codex).children[0].src, /^\/assets\/codex\.png\?v
                            "let growUp = cur.midY < screenFrame.midY", "let nearBottom ="):
                 self.assertIn(needle, swift_text)
 
+    def test_ui_collapsed_avatar_click_opens_quota_panel_via_shell(self) -> None:
+        # 收起状态点头像：胶囊窗口放不下用量窗，由 macOS 外壳朝展开方向长出窗口后再打开；关闭时通知外壳缩回
+        ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")
+        self.assertIn("btn.addEventListener('click', () => { hideQPop(); openQuotaFromChannel(ch.id); });", ui_text)
+        self.assertIn("macBridge().postMessage({ type: 'quotaPanel', open: true });", ui_text)
+        self.assertIn("macBridge()?.postMessage({ type: 'quotaPanel', open: false });", ui_text)
+        self.assertIn("window.__collabSetQuotaPanel = (phase, up, right) => {", ui_text)
+        # 再点同一个头像关闭用量面板
+        self.assertIn("$('modal').classList.contains('open') && quotaFocusId === id) {", ui_text)
+        self.assertIn("quotaFocusId = target ? target.id : '';", ui_text)
+        # 点在胶囊和用量窗以外的透明区域也要关闭
+        self.assertIn("!e.target.closest('#hud, .mbox')) closeModal();", ui_text)
+        self.assertIn("body.desktop-mode.collapsed.quota-panel.qp-up #hud{top:auto;bottom:10px}", ui_text)
+        swift = (Path(overlay_data.__file__).resolve().parents[3] / "macos" / "Sources" / "main.swift")
+        if swift.is_file():
+            swift_text = swift.read_text(encoding="utf-8")
+            for needle in ('case "quotaPanel":', "func openQuotaPanel()", "func closeQuotaPanel()",
+                           "guard isCollapsed, !quotaPanelOpen else { return }",
+                           "NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown])",
+                           "__collabSetQuotaPanel('open', \\(growUp), \\(growRight))"):
+                self.assertIn(needle, swift_text)
+
+    def test_ui_expand_from_pill_scrolls_feed_to_latest(self) -> None:
+        # 收起时消息区不显示、滚动位置丢失；从胶囊展开后要落到最新一条
+        ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")
+        self.assertIn("const wasCollapsed = document.body.classList.contains('collapsed');", ui_text)
+        self.assertIn("if (wasCollapsed && !flag) {", ui_text)
+        self.assertIn("const toBottom = () => { const feed = $('feed'); feed.scrollTop = feed.scrollHeight; };", ui_text)
+
     def test_ui_all_projects_option_and_project_switch_pins_bottom(self) -> None:
         # 「全部项目」选项：请求不带 project 参数，服务端即返回所有项目的留言
         ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")

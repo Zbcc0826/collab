@@ -372,6 +372,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     // 最近一次展开前的胶囊位置，以及展开后的窗口位置。窗口没被挪动或改尺寸时，收起会精确回到这个胶囊位置。
     var pillFrameBeforeExpand: NSRect?
     var frameAfterExpand: NSRect?
+    // 收起状态下的用量面板：窗口从胶囊朝展开方向临时长出，只放用量窗；关闭后缩回胶囊。
+    let quotaPanelSize = NSSize(width: 380, height: 470)
+    var quotaPanelOpen = false
+    var quotaGrowUp = false
+    var quotaGrowRight = false
+    var pillFrameBeforeQuota: NSRect?
+    var frameAfterQuota: NSRect?
+    var outsideClickMonitor: Any?
     var currentOpacity: Double = 0.96
     var lockFD: Int32 = -1
     var reopenObserver: NSObjectProtocol?
@@ -471,6 +479,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // 页面重新加载后网页侧的用量面板状态已丢失，窗口也要缩回胶囊
+        closeQuotaPanel()
         syncCollapsedStateToWeb()
     }
 
@@ -498,6 +508,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
         case "toggleCollapse":
             toggleCollapse()
+        case "quotaPanel":
+            if (dict["open"] as? Bool) == true {
+                openQuotaPanel()
+            } else {
+                closeQuotaPanel()
+            }
         case "hide":
             panel.orderOut(nil)
             refreshMenuStates()
@@ -540,6 +556,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     /// 展开：从胶囊朝屏幕上空间更大的一侧长出（胶囊在下半屏就往上长，在左半屏就往右长）。
     /// 收起：窗口自展开后没动过就回到原胶囊位置；动过则贴到窗口离屏幕边最近的那个角，避免胶囊停在屏幕中间。
     @objc func toggleCollapse() {
+        // 用量面板开着时先缩回胶囊，后面的展开/收起计算都以胶囊位置为准
+        closeQuotaPanel()
         let cur = panel.frame
         let screenFrame = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -585,6 +603,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         syncCollapsedStateToWeb()
         refreshMenuStates()
+    }
+
+    /// 收起状态下打开用量面板：胶囊留在窗口一角，窗口朝展开会走的方向（空间更大的一侧）长出。
+    func openQuotaPanel() {
+        guard isCollapsed, !quotaPanelOpen else { return }
+        let cur = panel.frame
+        let screenFrame = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let w = min(max(quotaPanelSize.width, cur.width), screenFrame.width - 16)
+        let h = min(quotaPanelSize.height, screenFrame.height - 16)
+        let growRight = cur.midX < screenFrame.midX
+        let growUp = cur.midY < screenFrame.midY
+        let raw = NSRect(
+            x: growRight ? cur.minX : cur.maxX - w,
+            y: growUp ? cur.minY : cur.maxY - h,
+            width: w,
+            height: h
+        )
+        let next = clampToScreen(raw, screenFrame)
+        quotaPanelOpen = true
+        quotaGrowUp = growUp
+        quotaGrowRight = growRight
+        pillFrameBeforeQuota = cur
+        // 先让网页把胶囊钉到对应的角，再放大窗口，避免胶囊在放大瞬间被拉伸或跳动
+        webView.evaluateJavaScript(
+            "window.__collabSetQuotaPanel && window.__collabSetQuotaPanel('open', \(growUp), \(growRight));"
+        ) { [weak self] _, _ in
+            guard let self, self.quotaPanelOpen else { return }
+            self.panel.setFrame(next, display: true, animate: false)
+            self.frameAfterQuota = self.panel.frame
+            self.panel.invalidateShadow()
+        }
+        // 点到其他应用或桌面时关闭。全局监听只收到本应用以外的鼠标事件，窗口内的点击由网页处理。
+        if outsideClickMonitor == nil {
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                DispatchQueue.main.async { self?.closeQuotaPanel() }
+            }
+        }
+    }
+
+    /// 关闭用量面板并缩回胶囊。窗口没被拖动过就回到原胶囊位置，拖动过则取胶囊在当前窗口里所在的那个角。
+    func closeQuotaPanel() {
+        guard quotaPanelOpen else { return }
+        quotaPanelOpen = false
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+        let cur = panel.frame
+        var next = NSRect(
+            x: quotaGrowRight ? cur.minX : cur.maxX - pillSize.width,
+            y: quotaGrowUp ? cur.minY : cur.maxY - pillSize.height,
+            width: pillSize.width,
+            height: pillSize.height
+        )
+        if let pill = pillFrameBeforeQuota, let opened = frameAfterQuota,
+           abs(opened.minX - cur.minX) < 1, abs(opened.minY - cur.minY) < 1 {
+            next = NSRect(origin: pill.origin, size: pillSize)
+        }
+        pillFrameBeforeQuota = nil
+        frameAfterQuota = nil
+        webView.evaluateJavaScript("window.__collabSetQuotaPanel && window.__collabSetQuotaPanel('closing');", completionHandler: nil)
+        panel.setFrame(next, display: true, animate: false)
+        panel.invalidateShadow()
+        webView.evaluateJavaScript("window.__collabSetQuotaPanel && window.__collabSetQuotaPanel('closed');", completionHandler: nil)
     }
 
     func syncCollapsedStateToWeb() {
