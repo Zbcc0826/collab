@@ -46,6 +46,8 @@ def _parent_id(message: dict[str, Any]) -> str | None:
 
 
 def _latest_verdicts_by_call(messages: list[dict[str, Any]]) -> dict[str, str]:
+    from collab import decisions
+    rounds = decisions.by_run(messages)
     reviews = sorted(
         (m for m in messages if m.get("kind") == "review"),
         key=lambda m: (str(m.get("created_at") or ""), str(m.get("id") or "")),
@@ -58,6 +60,18 @@ def _latest_verdicts_by_call(messages: list[dict[str, Any]]) -> dict[str, str]:
             verdict = review.get("verdict")
             if isinstance(tid, str) and tid and verdict:
                 verdicts[tid] = str(verdict)
+    for msg in messages:
+        if msg.get("kind") != "call" or "plan" not in (msg.get("call") or {}):
+            continue
+        cid = msg["id"]
+        verdicts.pop(cid, None)
+        current = (schema.get_run_record(msg) or {}).get("run_id")
+        for run in schema.get_call_runs(msg):
+            rid = run.get("run_id")
+            review = rounds.get((cid, rid))
+            verdicts[f"{cid}/{rid}"] = review["review"]["verdict"] if review else ""
+            if review and current == rid:
+                verdicts[cid] = review["review"]["verdict"]
     return verdicts
 
 
@@ -69,7 +83,9 @@ def _latest_verdict_for(
         if kind == "call":
             return latest_verdicts.get(str(message.get("id") or ""))
         if kind == "report":
-            return latest_verdicts.get(_parent_id(message) or "")
+            cid = _parent_id(message) or ""
+            rid = (message.get("report") or {}).get("run_id")
+            return latest_verdicts.get(f"{cid}/{rid}", latest_verdicts.get(cid)) or None
     return None
 
 
@@ -374,7 +390,7 @@ def _loaded_row(
             item
             for item in (
                 _excerpt_file(root, call.get("input_path")),
-                _excerpt_file(root, call.get("output_path")),
+                _excerpt_file(root, schema.output_for_run(root, message)),
             )
             if item is not None
         ]

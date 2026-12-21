@@ -94,13 +94,11 @@ def _scan_inbox(
         if not folder.exists():
             continue
         try:
-            paths = sorted(folder.glob("*.json"))
+            paths = sorted(schema.registry.inbox_entries(folder))
         except OSError as exc:
             errors.append(f"无法读取收件箱 {folder}: {exc}")
             continue
         for path in paths:
-            if path.name.endswith(".tmp.json"):
-                continue
             rel = f"{ag}/{path.name}"
             try:
                 with schema.registry.public_file(path, "rb") as stream:

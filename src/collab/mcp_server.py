@@ -815,6 +815,8 @@ def _collect_related_feedback(
         blk = rep.get("report") if isinstance(rep.get("report"), dict) else {}
         if blk.get("target_id") != msg_id:
             continue
+        if "plan" in (message.get("call") or {}) and (rep.get("id") != report_id or blk.get("run_id") != run_id):
+            continue
         if run_id is not None and blk.get("run_id") not in (None, run_id) and rep.get("id") != report_id:
             continue
         matched_reports.append(rep)
@@ -833,6 +835,10 @@ def _collect_related_feedback(
     ]
     accepts = schema.initiator_accepts_by_call([message, *reviews_all]).get(msg_id, [])
     reviews_visible = [rev for rev in reviews_all if viewer is None or schema.can_read_message(rev, viewer)]
+    if "plan" in (message.get("call") or {}):
+        from collab import decisions
+        selected = decisions.by_run([message, *reviews_visible]).get((msg_id, run_id))
+        reviews_visible = [selected] if selected else []
     compact_reviews: list[dict[str, Any]] = []
     for rev in reviews_visible[-5:]:
         rblk = rev.get("review") or {}
@@ -863,6 +869,10 @@ def format_pickup_detail_text(detail: dict[str, Any]) -> str:
     ]
     if detail.get("report_summary"):
         lines.append(f"摘要: {detail['report_summary']}")
+    if detail.get("delivery"):
+        d = detail["delivery"]
+        lines.append(f"交付 {d['delivery_id']} · {len(d['files'])} 个文件 · 清单 {d['manifest_digest']}")
+        lines.append("本轮已独立留存。查收只标记已读，正式裁决由发起方在本机确认。")
     preview = detail.get("output_preview")
     if isinstance(preview, dict):
         if preview.get("available"):
@@ -989,6 +999,8 @@ def build_pickup_detail(
 
     detail: dict[str, Any] = {
         **brief,
+        **({"plan": (target_run or {}).get("plan") or call_block["plan"]} if "plan" in call_block else {}),
+        **({"delivery": target_run["delivery"]} if target_run and target_run.get("delivery") else {}),
         "acked": bool(brief.get("acked_at")) or brief["delivery_state"] == "picked_up",
         "input_excerpt": input_excerpt,
         "report_summary": report_summary,
@@ -1194,6 +1206,8 @@ class CollabMCPServer:
             "Specify dispatch_mode='manual' on collab_post_call when human pre-approval is required before execution "
             "(background watch --dispatch skips 'manual' calls). "
             "Omit cli to deliver an inbox-only task for the recipient to handle. "
+            "For scene projects use collab_guide(include_scenes=true). A locked agent may propose a scene intent. "
+            "Only a local owner can approve its execution or issue a formal verdict. Pickup is a receipt only. "
             "Project memory: query via collab_context include_memory/memory_search/memory_ref; "
             "locked-only writes via collab_memory_record / collab_memory_resolve; "
             "pass memory_refs on collab_post_call to snapshot decisions into managed input. "
@@ -1217,6 +1231,7 @@ class CollabMCPServer:
                             "description": "Include configured public API helper model aliases (secrets never included).",
                             "default": True,
                         },
+                        "include_scenes": {"type": "boolean", "default": False, "description": "Read local presets, project choices and tool readiness."},
                         "agent": {
                             "type": "string",
                             "description": "Optional caller agent id (must match --agent in locked mode; pass registered id in shared mode to include visible pending_pickups).",
@@ -1317,6 +1332,17 @@ class CollabMCPServer:
                     "properties": {
                         "to": {"type": "string"},
                         "cli": {"type": "string", "description": "Runnable channel. Omit cli or pass 'none' for inbox-only delivery."},
+                        "intent": {
+                            "type": "object", "additionalProperties": False, "required": ["action"],
+                            "description": "One local scene action. No paths, shell, model or automatic dispatch. Owner confirms execution on the host.",
+                            "properties": {
+                                "action": {"type": "string", "enum": ["media.probe", "video.render", "video.verify"]},
+                                "shot": {"type": "string", "enum": ["subject", "camera"]},
+                                "source": {"type": "object", "additionalProperties": False,
+                                           "properties": {k: {"type": "string"} for k in ("call_id", "run_id", "delivery_id", "manifest_digest")},
+                                           "required": ["call_id", "run_id", "delivery_id", "manifest_digest"]},
+                            },
+                        },
                         "subject": {"type": "string"},
                         "prompt": {"type": "string", "description": "Primary task instructions written to managed input.md."},
                         "body": {"type": "string", "description": "Optional supplementary notes."},
@@ -1358,7 +1384,7 @@ class CollabMCPServer:
             },
             {
                 "name": "collab_post_review",
-                "description": "Post a review verdict (accept, revise, or reject) targeting a completed/existing call ID.",
+                "description": "Post a review verdict on a legacy call. Final scene reviews require explicit local owner confirmation.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1752,6 +1778,14 @@ class CollabMCPServer:
                 "（依赖本机可信协作者；范围限默认项目 default，禁止 force 重跑、collab_cancel 与 pickup ack=true）",
             )
 
+        if _optional_bool(args, "include_scenes", default=False):
+            from collab import scenes
+            guide["scenes"] = scenes.catalog()
+            guide["scene_projects"] = {
+                row["id"]: row["scene"] for row in projects.list_projects(self.root)
+                if "scene" in row and row["id"] in (allowed_projects or set())
+            }
+            lines.append("用 intent 提议一项场景动作。执行和正式裁决均由本机用户核对。")
         if pickup_viewer is not None:
             views = collect_delivery_views(
                 self.root,
@@ -1940,7 +1974,7 @@ class CollabMCPServer:
         if include_output:
             out_path = None
             if message.get("kind") == "call" and isinstance(message.get("call"), dict):
-                out_path = message["call"].get("output_path")
+                out_path = schema.output_for_run(self.root, message)
             elif message.get("kind") == "report" and isinstance(message.get("report"), dict):
                 out_path = message["report"].get("output_path")
             if out_path is not None:
@@ -2031,6 +2065,12 @@ class CollabMCPServer:
             "timeout_sec": timeout_sec,
             "overwrite": _optional_bool(args, "overwrite", default=False),
         }
+        if "intent" in args:
+            if not is_locked:
+                raise PermissionError("申请场景动作需要锁定身份")
+            if "timeout_sec" not in args:
+                call_block.pop("timeout_sec")
+            call_block["intent"] = args["intent"]
         if _optional_bool(args, "worktree", default=False):
             call_block["worktree"] = True
         if "worktree_base" in args:
@@ -2061,7 +2101,8 @@ class CollabMCPServer:
         if project is not None:
             raw["project"] = project
 
-        self._ensure_recipient_available(to, force=force)
+        if "scene" not in resolved_project and "intent" not in args:
+            self._ensure_recipient_available(to, force=force)
         message = schema.post_message(self.root, raw)
         msg_path = str(schema.message_path(self.root, message))
         result = {
@@ -2168,7 +2209,8 @@ class CollabMCPServer:
         if message.get("stderr_tail") and detail.get("status") != "done":
             stderr_tail, _ = redact_multiline(str(message["stderr_tail"]), limit=2_000)
 
-        out_path = call_block.get("output_path") or detail.get("artifact_path")
+        out_path = (schema.output_for_run(self.root, message, detail.get("run_id")) if "plan" in call_block
+                    else call_block.get("output_path") or detail.get("artifact_path"))
         preview = detail.get("output_preview")
         next_action = "pickup" if detail.get("delivery_state") == "awaiting_pickup" else "none"
         data = {

@@ -505,13 +505,22 @@ def _path_mode(path):
         return 0
 
 
+def inbox_filename(name: str) -> bool:
+    """新式交付仍编码为 JSON，独立扩展名让只认识按单验收的旧客户端跳过整条线程。"""
+    return name.endswith((".json", ".collab2")) and not name.endswith(".tmp.json")
+
+
+def inbox_entries(folder: Path):
+    return (path for path in folder.iterdir() if inbox_filename(path.name))
+
+
 def _inbox_json_files(root):
     inbox = safe_path(root, "inbox")
     if not inbox.exists():
         return
     for folder in sorted(inbox.iterdir()):
         if stat.S_ISDIR(_path_mode(folder)):
-            yield from sorted(folder.glob("*.json"))
+            yield from sorted(inbox_entries(folder))
 
 
 def _cooldown_update(root, agent_id, new_id=None):

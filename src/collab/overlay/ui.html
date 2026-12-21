@@ -189,6 +189,58 @@ body:not(.collapsed) #hud.narrow-bar #topbar{padding:0 6px 0 9px;gap:3px}
 .checks label{font-size:11px;color:var(--fg2);display:inline-flex;align-items:center;gap:4px;cursor:pointer}
 .checks input{accent-color:var(--accent)}
 #pname,#pcwd{width:100%;margin-bottom:8px;border-radius:8px;border:1px solid var(--bd2);background:white;color:var(--fg);padding:7px 9px;font-size:12px}
+.scene-sec{margin:10px 0;padding-top:10px;border-top:1px solid var(--line)}
+.scene-stages{font-size:11px;color:var(--fg2);background:var(--quiet);border-radius:8px;padding:6px 9px;margin-top:6px;line-height:1.5;overflow-wrap:anywhere}
+.scene-note{font-size:11px;color:var(--fg3);margin-top:6px;line-height:1.5;overflow-wrap:anywhere}
+.scene-warn{font-size:11px;color:var(--amber);background:var(--pending);border-radius:8px;padding:6px 9px;margin-top:6px;line-height:1.5;overflow-wrap:anywhere}
+.scene-ok{font-size:11px;color:var(--green);background:var(--done);border-radius:8px;padding:6px 9px;margin-top:6px;line-height:1.5;overflow-wrap:anywhere}
+.scene-err-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--amber);background:var(--pending);border-radius:8px;padding:6px 9px;margin-top:6px;line-height:1.5}
+.scene-groups{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.scene-group{display:flex;align-items:flex-start;gap:8px;padding:7px 9px;border-radius:10px;background:white;border:1px solid var(--line);cursor:pointer}
+.scene-group:hover{border-color:var(--accent-line)}
+.scene-group input{margin-top:2px;flex:none;accent-color:var(--accent)}
+.scene-group-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.scene-group-hd{display:flex;align-items:center;flex-wrap:wrap;gap:5px;font-size:11.5px;font-weight:600;color:var(--fg)}
+.scene-group-desc,.scene-group-meta{font-size:11px;color:var(--fg2);line-height:1.45;overflow-wrap:anywhere}
+.scene-group-meta{color:var(--fg3)}
+#scene-bar{display:flex;align-items:center;gap:8px;flex:none;margin:3px 12px 0;padding:4px 0;color:var(--fg2)}
+#scene-bar[hidden],body.collapsed #scene-bar,.scene-sheet [hidden]{display:none}
+#scene-bar strong{font-size:12px}
+#scene-summary{font-size:11px;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--fg3)}
+.scene-sheet{min-width:0;display:flex;flex-direction:column;gap:9px}
+.scene-sheet .qcard,.scene-sheet .fl,.scene-sheet .scene-note,.scene-sheet .m-acts{margin:0}
+.scene-sheet h3{font-size:14px;font-weight:650;margin-bottom:3px}
+.scene-sheet h4{font-size:12px;font-weight:600;margin:3px 0 -4px}
+.scene-field{min-width:0;display:grid;gap:4px}
+.scene-field :is(input,select,textarea){display:block;width:100%;min-width:0;max-width:100%;border:1px solid var(--bd);border-radius:9px;background:white;padding:7px;color:var(--fg);font:inherit}
+.scene-field textarea{resize:vertical}
+.scene-field select{appearance:none;-webkit-appearance:none;min-height:33px;padding-right:27px;background:linear-gradient(45deg,transparent 50%,var(--fg3) 50%) right 15px center/5px 5px no-repeat,linear-gradient(135deg,var(--fg3) 50%,transparent 50%) right 10px center/5px 5px no-repeat,white}
+.scene-sheet .m-acts{gap:6px}
+.scene-sheet .cbtn,#scene-bar .cbtn{min-height:28px;text-decoration:none;cursor:pointer;display:inline-flex;align-items:center}
+.scene-sheet .cbtn:disabled{cursor:default;color:var(--fg3)}
+.scene-pair{display:grid;gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.scene-kv,.scene-check{display:flex;align-items:center;gap:6px}
+.scene-kv{justify-content:space-between;font-variant-numeric:tabular-nums;font-size:11px}
+.scene-check input{accent-color:var(--accent)}
+.scene-list{padding:8px 10px;border-radius:9px;background:#fff;box-shadow:inset 0 0 0 1px var(--line)}
+.scene-list summary{font-size:12px;color:var(--accent);cursor:pointer;font-weight:550}
+.scene-list[open] summary{margin-bottom:6px}
+.scene-list .scene-kv{margin-top:5px}
+.scene-hash{display:block;font:10px/1.5 var(--mono);overflow-wrap:anywhere;color:var(--fg3)}
+.scene-pass{color:var(--green);flex:none}
+.scene-movie{display:block;width:100%;max-height:36vh;aspect-ratio:16/9;border-radius:10px;background:#142944;object-fit:contain}
+.frame-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.frame-pair figure{margin:0}
+.frame-pair figcaption{font-size:11px;color:var(--fg2);margin-bottom:4px}
+.frame-pair img{display:block;width:100%;aspect-ratio:16/9;border-radius:7px;background:#142944}
+.sample-tabs{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px}
+.scene-sheet .sample-tabs .cbtn{justify-content:center;min-width:0;padding:3px 0;font-size:11px;font-variant-numeric:tabular-nums}
+.sample-tabs .cbtn[aria-pressed="true"]{background:var(--accent);color:#fff}
+.frame-table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:11px;text-align:right}
+.frame-table :is(th,td){border-bottom:1px solid var(--line);padding:3px}
+.frame-table :first-child{text-align:left}
+.form-error{color:var(--red);font-size:11px;margin:6px 0;line-height:1.45;overflow-wrap:anywhere;-webkit-user-select:text;user-select:text}
+.form-error:empty{display:none}
 .ibtn,.mclose{
   position:relative;flex:none;width:26px;height:26px;border-radius:8px;border:0;background:transparent;
   color:var(--fg2);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:17px;line-height:1;
@@ -441,6 +493,7 @@ button:enabled:active{transform:scale(.96)}
     <button id="all-usage" disabled aria-label="全部通道用量"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.6" aria-hidden="true"><path d="M3 13V9m5 4V3m5 10V6"/></svg>用量</button>
   </div>
   <div id="fpop"></div>
+  <div id="scene-bar" hidden><strong id="scene-title"></strong><span id="scene-summary"></span><button type="button" id="scene-post" class="cbtn run-primary">派单</button></div>
   <div id="pickup-bar"></div>
   <div id="sync-error" class="qp-err" role="status" hidden>消息同步失败，正在重试</div>
   <main id="feed" aria-busy="true"><div class="empty">加载中…</div></main>
@@ -565,6 +618,7 @@ button:enabled:active{transform:scale(.96)}
     channels: [], recipients: new Set(), confirmMap: new Map(),
     qHover: null, qTimer: null, project: storeGet('collab-project') || 'default',
     viewer: storeGet('collab-viewer') || '', projects: [], agents: [],
+    scenes: { presets: [], groups: [] }, scenesLoaded: false, scenesLoading: false, scenesError: '',
     pickupCountsByFrom: {}, deliveryCounts: {}, recentDeliveries: [], recentExpanded: false,
     openThreads: new Set(), miniItems: [], miniLabel: '', miniTimer: null,
     allMessages: [], projSig: '', pinBottom: false, msgSeq: 0, pulseSeq: 0, refreshing: false, refreshQueued: false, pollTimer: null
@@ -1075,6 +1129,7 @@ button:enabled:active{transform:scale(.96)}
   }
   function closeModal() {
     if (!$('modal').classList.contains('open')) return;
+    $('mcontent').querySelector('video')?.pause();
     $('modal').classList.remove('open');
     if (document.body.classList.contains('quota-panel')) macBridge()?.postMessage({ type: 'quotaPanel', open: false });
     modalTrigger?.();
@@ -1453,9 +1508,473 @@ button:enabled:active{transform:scale(.96)}
     }
   }
 
+  const sceneActions = {
+    'manual':'人工单', 'video.render':'合成样片', 'media.probe':'查视频参数', 'video.verify':'独立复验'
+  };
+  const stepLabels = {
+    compose:'读取时间轴', encode:'CPU 编码', probe:'检查参数', decode:'完整解码', compare:'逐帧对照',
+    check_manifest:'核对清单', rebuild_in_memory:'临时重建，不另存成片', sample_frames:'保存 7 组对照图'
+  };
+  const verdictLabels = {accept:'已通过',revise:'需修改',reject:'已拒绝'};
+  const watchedDeliveries = new Set();
+  const shotLabel = shot => shot === 'camera' ? '镜头平移' : '主体横移';
+  const sizeLabel = n => n < 1024 ? n + ' B' : n < 1048576 ? (n/1024).toFixed(1)+' KiB' : (n/1048576).toFixed(2)+' MiB';
+  function sceneButton(label, fn, cls = '') {
+    const b = el('button', 'cbtn ' + cls, label);
+    b.type = 'button';
+    b.addEventListener('click', fn);
+    return b;
+  }
+  function field(parent, title, control) {
+    const label = el('label', 'scene-field');
+    label.append(el('span', 'fl', title), control);
+    parent.append(label);
+    return control;
+  }
+  function choices(items, initial) {
+    const select = el('select');
+    for (const [value, name] of items) {
+      const opt = el('option','', name);
+      opt.value = value;
+      select.append(opt);
+    }
+    if (initial != null) select.value = initial;
+    return select;
+  }
+  async function sceneRequest(url, body) {
+    const resp = await fetch(url, body ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {});
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || '请刷新后重试');
+    return data;
+  }
+  function refFor(msg, run) {
+    return {call_id:msg.id,run_id:run.run_id,delivery_id:run.delivery_id,manifest_digest:run.manifest_digest};
+  }
+  function shortRef(ref) {
+    return '轮次 ' + ref.run_id.slice(-8) + ' · 交付 ' + ref.delivery_id.slice(-8);
+  }
+  function fileList(files) {
+    const list = el('details','scene-list');
+    list.append(el('summary','',files.length + ' 个文件 · ' + sizeLabel(files.reduce((n,f)=>n+f.bytes,0))));
+    for (const file of files) {
+      const line = el('div','scene-kv');
+      const name = el('span','',file.name);
+      line.append(name,el('span','',sizeLabel(file.bytes)));
+      list.append(line,el('code','scene-hash',file.sha256));
+    }
+    return list;
+  }
+  function openScenePlan(msg) {
+    const p = msg.plan;
+    const wrap = el('div','scene-sheet');
+    const title = sceneActions[p.action] + (p.shot ? ' · '+shotLabel(p.shot) : '');
+    const info = el('div','qcard');
+    info.append(el('h3','',title),el('div','scene-note',msg.from+' → '+msg.to+' · 本机 CPU · 不联网 · 无外部费用'));
+    if (p.source) info.append(el('div','scene-note',shortRef(p.source)));
+    info.append(el('p','scene-stages',p.steps.map(k=>stepLabels[k]||k).join(' → ')));
+    wrap.append(info,el('h4','','本轮输入'),fileList(p.inputs),el('h4','','预期交付'),
+      el('p','',p.outputs.join(' · ')));
+    const lock = el('details','scene-list');
+    lock.append(el('summary','', '版本与权限 · '+p.action),
+      el('p','', (p.scene.preset==='blank'?'空白':'视频')+' v'+p.scene.preset_version+' · 项目配置 '+p.scene.config_rev),
+      el('p','', '任务说明摘要'),el('code','scene-hash',p.request_sha256),
+      el('p','', '计划摘要'),el('code','scene-hash',p.plan_id));
+    for (const [name,sha] of Object.entries(p.tools)) lock.append(el('p','',name),el('code','scene-hash',sha));
+    wrap.append(lock);
+    const error = el('p','form-error');
+    error.setAttribute('role','alert');
+    const row = el('div','m-acts');
+    const prev = msg.run_id || null;
+    const start = sceneButton(prev?'确认新开一轮':'确认并执行',async()=>{
+      if (start.disabled) return;
+      start.disabled=true;
+      error.textContent='';
+      try {
+        const data = {id:msg.id,approve_plan:p.plan_id};
+        if (prev) Object.assign(data,{force:true,expected_run_id:prev});
+        await sceneRequest('/api/run',data);
+        if (wrap.isConnected) closeModal();
+        await fetchMessages();
+      } catch (e) {
+        error.textContent=e.message;
+        start.disabled=false;
+      }
+    },'run-primary');
+    row.append(start,sceneButton('稍后执行',closeModal));
+    if (prev) {
+      const last=msg.runs?.find(r=>r.run_id===prev);
+      if(last?.plan_id && last.plan_id!==p.plan_id) {
+        const change=last.shot!==p.shot && p.shot ? shotLabel(last.shot)+' → '+shotLabel(p.shot) : '请重新核对输入与版本';
+        wrap.append(el('p','scene-warn','计划 '+last.revision+' → '+p.revision+' · '+change));
+      }
+      wrap.append(el('p','scene-note','上一轮 '+prev.slice(-8)+' 的文件和裁决会保留。'));
+      if(p.shot) {
+        const next=p.shot==='subject'?'camera':'subject';
+        const edit=sceneButton('改用'+shotLabel(next)+'，重新核对',async()=>{
+          edit.disabled=true; start.disabled=true;
+          try {
+            const data=await sceneRequest('/api/scene-revise',{id:msg.id,expected_run_id:prev,previous_plan:p.plan_id,shot:next});
+            if(wrap.isConnected) openScenePlan({...msg,plan:data.plan});
+            await fetchMessages();
+          } catch(e) {error.textContent=e.message;edit.disabled=false;start.disabled=false;}
+        });
+        row.append(edit);
+      }
+    }
+    wrap.append(error,row);
+    openModal('核对本轮 · '+msg.subject,wrap);
+    $('mcontent').scrollTop=0;
+  }
+
+  function openSceneCall(project, sourceMsg=null, sourceRun=null) {
+    const box = el('div','scene-sheet');
+    const enabled = new Set(project.scene.enabled_groups);
+    const agents = state.agents.filter(a=>a.enabled && project.collaborators.includes(a.id)).map(a=>[a.id,a.name||a.id]);
+    const pair = el('div','scene-pair');
+    const from = field(pair,'发起与验收',choices(agents,sourceMsg?.from || state.viewer || agents[0]?.[0]));
+    const to = field(pair,'协作者',choices(agents,sourceMsg?.to || agents.find(a=>a[0]!==from.value)?.[0] || from.value));
+    const items = [['manual','人工单 · 只投递收件箱']];
+    for (const [g,key] of [['render','video.render'],['probe','media.probe'],['verify','video.verify']]) {
+      if (enabled.has(g)) items.push([key,sceneActions[key]]);
+    }
+    const kind = field(box,'本轮任务',choices(items,sourceMsg?'video.verify':(items[1]?.[0]||'manual')));
+    const input = el('div');
+    const subject = el('input');
+    subject.maxLength=160;
+    subject.placeholder='一句话描述预期成果';
+    const brief = el('textarea');
+    brief.rows=2;
+    brief.maxLength=1000;
+    brief.placeholder='预期成果、检查方法和注意事项';
+    box.append(input,pair);
+    field(box,'标题',subject);
+    field(box,'任务与验收要求',brief);
+    const warning = el('div','form-error');
+    warning.setAttribute('role','alert');
+    const acts = el('div','m-acts');
+    const file = el('input');
+    file.type='file';
+    file.accept='video/mp4,.mp4';
+    const sources = [];
+    for (const msg of state.allMessages || []) {
+      if (msg.project!==project.id || msg.plan?.action!=='video.render') continue;
+      (msg.runs||[]).forEach((run,i)=>{
+        if (run.delivery_id) sources.push([refFor(msg,run), msg.subject+' · 第 '+(i+1)+' 轮 · '+run.run_id.slice(-8)]);
+      });
+    }
+    if (sourceMsg && !sources.some(s=>s[0].delivery_id===sourceRun.delivery_id)) {
+      sources.push([refFor(sourceMsg,sourceRun),sourceMsg.subject+' · '+sourceRun.run_id.slice(-8)]);
+    }
+    const shot = choices([['subject','固定镜头 · 主体横移'],['camera','固定主体 · 镜头平移']]);
+    let source;
+    const submit = sceneButton('投递并核对',async()=>{
+      if (submit.disabled) return;
+      submit.disabled=true;
+      warning.textContent='';
+      try {
+        if (!from.value || !to.value || !kind.value) throw new Error('请核对参与者和任务类型');
+        const data={project:project.id,config_rev:project.scene.config_rev,from:from.value,to:to.value,
+                    subject:subject.value.trim(),body:brief.value.trim()};
+        if (!data.subject || !data.body) throw new Error('请填写标题和验收要求');
+        if (kind.value!=='manual') {
+          data.intent={action:kind.value};
+          if (kind.value==='video.render') data.intent.shot=shot.value;
+          else if (source.value==='file') {
+            const selected=file.files?.[0];
+            if (!selected || !selected.size || selected.size>8388608) throw new Error('请选择一份不超过 8 MiB 的 MP4');
+            data.media_base64=await new Promise((resolve,reject)=>{
+              const reader=new FileReader();
+              reader.onload=()=>resolve(String(reader.result).split(',')[1]);
+              reader.onerror=()=>reject(new Error('这个文件无法读取'));
+              reader.readAsDataURL(selected);
+            });
+          } else {
+            const entry = sources.find(s=>s[0].delivery_id===source.value);
+            if (!entry) throw new Error('请先在本项目交付一条样片');
+            data.intent.source=entry[0];
+          }
+        }
+        const saved=await sceneRequest('/api/scene-call',data);
+        state.pinBottom=true;
+        if (box.isConnected) {
+          if (saved.plan) openScenePlan({...data,id:saved.id,plan:saved.plan});
+          else closeModal();
+        }
+        await fetchMessages();
+      } catch(e) {
+        warning.textContent=e.message;
+        submit.disabled=false;
+      }
+    },'run-primary');
+    acts.append(submit,sceneButton('取消',closeModal));
+    box.append(el('p','scene-note','仅双方可见 · 媒体仅在本机处理，投递后需另行确认执行。'),warning,acts);
+    function render() {
+      input.replaceChildren();
+      warning.textContent='';
+      const k=kind.value;
+      const groupId={'video.render':'render','video.verify':'verify','media.probe':'probe'}[k];
+      const group = state.scenes.groups.find(g=>g.id===groupId);
+      const blocked=k!=='manual' && (!group || state.scenesError || !['可用','ready','ok','available'].includes(group.status));
+      submit.disabled=Boolean(blocked);
+      submit.textContent=k==='manual'?'投递人工单':'投递并核对';
+      if (k==='manual') {
+        input.append(el('p','scene-note','交给协作者人工处理，不启动工具或模型。'));
+        subject.value=''; brief.value='';
+      } else if (k==='video.render') {
+        field(input,'镜头',shot);
+        subject.value='5 秒横移样片';
+        brief.value='1280 × 720，24 fps，无音轨。核对首尾停留和中段匀速横移。';
+      } else {
+        const opts=sources.map(([ref,title])=>[ref.delivery_id,title]).reverse();
+        if(k==='media.probe') opts.push(['file','选择本机 MP4 · 最多 8 MiB']);
+        source=field(input,'来源',choices(opts,sourceRun?.delivery_id));
+        const fileField=el('div');
+        input.append(fileField);
+        function updateSource() {
+          fileField.replaceChildren();
+          if (source.value==='file') field(fileField,'仅导入本机工作区',file);
+          if (!source.value) fileField.append(el('p','scene-warn','本项目还没有成片，请先合成一份样片。'));
+          submit.disabled=Boolean(blocked)||!source.value;
+        }
+        source.addEventListener('change',updateSource);
+        updateSource();
+        subject.value=sceneActions[k]+(sourceMsg?' · '+sourceMsg.subject:'');
+        brief.value=k==='media.probe'?'只读取媒体参数，核对编码、时长和分辨率。':'从交付包独立复建，核对 120 帧时间戳、主体与背景位置。';
+      }
+      if (k!=='manual') input.append(el('p',blocked?'scene-warn':'scene-note',
+        blocked?(state.scenesError || !group ? '工具状态不可用，请刷新后重试。仍可投递人工单。' : group.reason) : group.description));
+    }
+    kind.addEventListener('change',render);
+    render();
+    openModal('派单 · '+project.name,box);
+    $('mcontent').scrollTop=0;
+  }
+
+
+  function frameViewer(pictures,samples) {
+    const box=el('div','scene-sheet');
+    const pair=el('div','frame-pair');
+    const tabs=el('div','sample-tabs');
+    tabs.setAttribute('role','group');
+    tabs.setAttribute('aria-label','切换对照帧');
+    const status=el('div','scene-note');
+    status.setAttribute('aria-live','polite');
+    const images=['原片','独立复建'].map(label=>{
+      const holder=el('figure'), image=el('img');
+      holder.append(el('figcaption','',label),image);
+      pair.append(holder);
+      return image;
+    });
+    function select(i) {
+      const p=pictures[i], s=samples[i];
+      images[0].src='data:image/png;base64,'+p.original;
+      images[1].src='data:image/png;base64,'+p.rebuilt;
+      images[0].alt='原片第 '+p.frame+' 帧，主体横坐标 '+s.original.subject_x;
+      images[1].alt='复建第 '+p.frame+' 帧，主体横坐标 '+s.rebuilt.subject_x;
+      buttons.forEach((b,j)=>b.setAttribute('aria-pressed',String(j===i)));
+      status.textContent='第 '+p.frame+' 帧 · '+(s.original.pts_us/1000000).toFixed(3)+' 秒 · 位置偏差 '+s.delta_px+' px';
+    }
+    const buttons=pictures.map((p,i)=>{
+      const b=sceneButton(String(p.frame),()=>select(i));
+      b.setAttribute('aria-label','对照第 '+p.frame+' 帧');
+      tabs.append(b);
+      return b;
+    });
+    select(0);
+    box.append(pair,tabs,status);
+    return box;
+  }
+  function frameTable(samples) {
+    const box=el('details','scene-list');
+    box.append(el('summary','','7 个对照帧 · 横坐标（像素）'));
+    const table=el('table','frame-table');
+    const compare=Boolean(samples[0]?.rebuilt);
+    function line(tag,values) {
+      const row=el('tr');
+      for (const text of values) row.append(el(tag,'',String(text)));
+      table.append(row);
+    }
+    line('th',compare?['帧','主体 / 复建','背景 / 复建','偏差']:['帧','时间（秒）','主体','背景标记']);
+    for(const s of samples) {
+      const o=s.original||s, r=s.rebuilt;
+      line('td',compare?[s.frame,o.subject_x+' / '+r.subject_x,o.landmark_x+' / '+r.landmark_x,s.delta_px]
+        :[s.frame,(s.pts_us/1000000).toFixed(3),s.subject_x,s.landmark_x]);
+    }
+    box.append(table);
+    return box;
+  }
+  async function openSceneDelivery(msg, selected) {
+    const ref=refFor(msg,selected);
+    const query=new URLSearchParams(ref);
+    const wrap=el('div','scene-sheet');
+    const index=msg.runs.findIndex(r=>r.run_id===ref.run_id);
+    if(msg.runs.length>1) {
+      const runs=choices(msg.runs.map((r,i)=>[r.run_id,'第 '+(i+1)+' 轮 · '+(verdictLabels[r.verdict]||r.delivery_label||r.state_label)]).reverse(),selected.run_id);
+      field(wrap,'查看轮次',runs);
+      runs.addEventListener('change',()=>openDeliveryDrawer(msg,runs.value));
+    }
+    const main=el('div','scene-sheet','正在核对交付清单…');
+    wrap.append(main);
+    openModal('第 '+(index+1)+' 轮 · '+msg.subject,wrap);
+    $('mcontent').scrollTop=0;
+    const error=el('p','form-error');
+    error.setAttribute('role','alert');
+    const reload=()=>openSceneDelivery(msg,selected);
+    let info;
+    try {
+      info=await sceneRequest('/api/scene-detail?'+query);
+    } catch(e) {
+      main.replaceChildren(el('p','scene-warn',e.message),sceneButton('刷新此轮',reload));
+      return;
+    }
+    if(!wrap.isConnected) return;
+    main.replaceChildren();
+    const movie=info.plan.action==='video.render';
+    if(movie) main.append(el('h4','',shotLabel(info.plan.shot)+' · 5 秒 · 720p · 24 fps'));
+    const key=ref.delivery_id+':'+ref.manifest_digest;
+    const played=el('input');
+    played.type='checkbox';
+    const playLabel=el('label','scene-check');
+    playLabel.append(played,document.createTextNode(' 已完整播放，画面与运动符合要求'));
+    const summary=el('div','scene-kv');
+    summary.append(el('span','',shortRef(ref)),el('strong',info.integrity?'scene-pass':'',info.integrity?'文件一致':'核对失败'));
+    main.append(summary);
+    const gate=el('p','scene-note');
+    gate.setAttribute('role','status');
+    const accept=sceneButton('通过本轮',()=>prepare('accept'),'run-primary');
+    const actions=el('div','m-acts');
+    const check=sceneButton('标记已查收',async()=>{
+      check.disabled=true;
+      error.textContent='';
+      try {
+        await sceneRequest('/api/followup',{id:msg.id,run_id:selected.run_id,snapshot_id:selected.snapshot_id});
+        info.acked=true; update();
+        await fetchMessages();
+      } catch(e) {check.disabled=false;error.textContent=e.message;}
+    });
+    function update() {
+      check.disabled=info.acked;
+      check.textContent=info.acked?'已查收':'标记已查收';
+      let reason=info.blocked;
+      if(!reason && !info.acked) reason='请先查收这轮交付';
+      if(!reason && movie && !watchedDeliveries.has(key)) reason='请从头连续播放本轮成片';
+      if(!reason && movie && !played.checked) reason='请确认画面和运动符合要求';
+      gate.textContent=reason||'本轮证据齐全，可以提交验收意见。';
+      accept.disabled=Boolean(reason)||!info.integrity;
+    }
+    if(movie && info.integrity) {
+      const video=el('video','scene-movie');
+      video.controls=true;
+      video.playsInline=true;
+      // 只对用户主动打开的本机 5 秒基准片预读，切换对照帧时让播放缓冲先就绪。
+      video.preload='auto';
+      if (info.pictures?.length) video.poster='data:image/png;base64,'+info.pictures[0].original;
+      video.setAttribute('aria-label',shotLabel(info.plan.shot)+' · 5 秒样片');
+      video.src='/api/scene-file?'+query+'&slot=movie';
+      let continuous=false;
+      video.addEventListener('play',()=>{if(video.currentTime<0.2) continuous=true;});
+      video.addEventListener('seeking',()=>{continuous=video.currentTime<0.2;});
+      video.addEventListener('ended',()=>{
+        if(continuous && video.currentTime>=4.95) {
+          watchedDeliveries.add(key); played.disabled=false; update();
+        } else gate.textContent='请从头连续播放，跳转后需要重新播放一次。';
+      });
+      video.addEventListener('error',()=>{error.textContent='无法播放，请重新核对文件或下载交付包在本机检查。';});
+      played.disabled=!watchedDeliveries.has(key);
+      played.addEventListener('change',update);
+      main.append(video);
+      if (!info.decision) main.append(playLabel);
+    }
+    if(info.streams) {
+      for(const s of info.streams) main.append(el('p','scene-stages',[s.codec_type,s.codec_name,
+        s.width?s.width+' × '+s.height:'',s.duration?Number(s.duration).toFixed(2)+' 秒':''].filter(Boolean).join(' · ')));
+    }
+    if(info.samples) {
+      if (info.pictures) main.append(frameViewer(info.pictures,info.samples));
+      if (info.max_delta_px!=null) main.append(el('p','scene-ok','120 帧独立复验通过 · 最大偏差 '+info.max_delta_px+' px'));
+      main.append(frameTable(info.samples));
+      if (info.verified) main.append(el('div','scene-note','复验报告 · '+shortRef(info.verified)));
+    }
+    if(!info.integrity) main.append(el('p','scene-warn',info.blocked));
+    if(info.integrity) {
+      const files=fileList(info.manifest.files);
+      files.append(el('p','','清单摘要'),el('code','scene-hash',ref.manifest_digest));
+      main.append(files);
+      const zip=el('a','cbtn','下载交付包');
+      zip.href='/api/scene-file?'+query+'&slot=bundle';
+      zip.download=ref.delivery_id+'.zip';
+      actions.append(zip);
+    }
+    actions.append(check);
+    if(movie && info.integrity && !info.verified) {
+      const project=state.projects.find(p=>p.id===msg.project);
+      if(project?.scene?.enabled_groups?.includes('verify')) {
+        actions.append(sceneButton('复验这版',()=>openSceneCall(project,msg,selected),'run-primary'));
+      } else {
+        main.append(el('p','scene-warn','请项目负责人启用独立复验工具组。'));
+      }
+    }
+    actions.append(sceneButton('刷新',reload));
+    main.append(actions);
+    if(info.decision) {
+      const decision=info.decision;
+      main.append(el('h4','',verdictLabels[decision.verdict]+' · '+msg.from),el('p','',decision.comment),error);
+      return;
+    }
+    const comment=el('textarea');
+    comment.rows=2;
+    comment.placeholder='修改或拒绝时，写下原因和期望的结果';
+    comment.maxLength=1000;
+    field(main,'验收意见 · 发给 '+msg.to,comment);
+    const verdicts=el('div','m-acts');
+    verdicts.append(accept,sceneButton('要求修改',()=>prepare('revise')),sceneButton('拒绝',()=>prepare('reject'),'danger'));
+    const confirm=el('div','scene-sheet');
+    function prepare(verdict) {
+      error.textContent='';
+      const text=comment.value.trim();
+      if(!text && verdict!=='accept') {error.textContent='请先填写原因';comment.focus();return;}
+      const name={accept:'通过',revise:'要求修改',reject:'拒绝'}[verdict];
+      const send=sceneButton('确认'+name,async()=>{
+        if(send.disabled) return;
+        if(verdict==='accept' && accept.disabled) {error.textContent='请先完成验收检查';return;}
+        send.disabled=true;
+        try {
+          await sceneRequest('/api/scene-review',{reference:ref,verdict,comment:text||'核对通过',confirm:true,
+            approval:info.approval,played:movie && watchedDeliveries.has(key) && played.checked});
+          await fetchMessages();
+          const fresh=state.allMessages.find(m=>m.id===msg.id)||msg;
+          if(wrap.isConnected && $('modal').classList.contains('open')) openDeliveryDrawer(fresh,selected.run_id);
+        } catch(e) {error.textContent=e.message;confirm.replaceChildren(sceneButton('重新核对此轮',reload));}
+      },verdict==='reject'?'confirm':'run-primary');
+      const cancel=sceneButton('返回',()=>{confirm.replaceChildren();verdicts.hidden=false;comment.disabled=false;});
+      const buttons=el('div','m-acts');
+      buttons.append(send,cancel);
+      comment.disabled=true;
+      verdicts.hidden=true;
+      confirm.replaceChildren(el('p','scene-warn','将以 '+msg.from+' 的身份对第 '+(index+1)+' 轮提交「'+name+'」。本轮只能裁决一次。'),buttons);
+      send.focus();
+    }
+    main.append(gate,verdicts,confirm,error);
+    update();
+  }
+
+
   function openDeliveryDrawer(msg, initialRunId = null) {
+    msg=state.allMessages?.find(m=>m.id===msg.id) || msg;
     const runs = Array.isArray(msg?.runs) && msg.runs.length ? msg.runs : [msg];
     let selectedRun = (initialRunId && runs.find(r => r.run_id === initialRunId)) || runs[runs.length - 1];
+    if (msg.plan && selectedRun.delivery_id) return openSceneDelivery(msg,selectedRun);
+    if (msg.plan && ['running','starting','cancelling'].includes(selectedRun.status)) {
+      const box=el('div','scene-sheet');
+      box.dataset.waitingCall=msg.id;
+      box.dataset.waitingRun=selectedRun.run_id;
+      box.append(el('h3','',selectedRun.status==='cancelling'?'正在中止':'正在本机执行'),
+        el('p','',sceneActions[msg.plan.action]+' · '+selectedRun.run_id.slice(-8)),
+        el('p','scene-note','完成后会在这里显示本轮结果。关闭窗口不会中止执行。'),
+        sceneButton('刷新进度',()=>fetchMessages()));
+      openModal('本轮进度 · '+msg.subject,box);
+      return;
+    }
     const deliveryLabel = r => {
       if (r.delivery_state === 'awaiting_pickup' && (r.superseded || r.run_id !== msg.run_id)) return '历史轮次';
       return r.delivery_label || r.status || msg.state_label || '-';
@@ -1468,7 +1987,7 @@ button:enabled:active{transform:scale(.96)}
           const dLabel = deliveryLabel(r);
           const tab = el('button', `qtab${r.run_id === selectedRun.run_id ? ' on' : ''}`, `${String(r.run_id || '').slice(-8)} · ${dLabel}`);
           tab.type = 'button';
-          tab.addEventListener('click', () => { selectedRun = r; renderBody(); });
+          tab.addEventListener('click', () => { if(msg.plan && r.delivery_id) return openSceneDelivery(msg,r); selectedRun = r; renderBody(); });
           tabs.append(tab);
         }
         wrap.append(tabs);
@@ -1925,16 +2444,17 @@ button:enabled:active{transform:scale(.96)}
         if (m.target_accepted_partial) mh.append(el('span', 'tag st-partial', '部分完成 · 已 accept'));
         if (!parent || parent.linked.length) mh.append(el('span', 'tag sid', `#${m.target_short_id || m.short_id || String(m.id || '').slice(-8)}`));
       } else {
-        if (dState !== 'running_async' || st !== 'running') {
+        if ((!m.plan || !['awaiting_pickup','picked_up'].includes(dState)) && (dState !== 'running_async' || st !== 'running')) {
           mh.append(el('span', `tag st-${st}${m.accepted_partial ? ' st-partial' : (m.is_timeout ? ' st-timeout' : '')}`, m.state_label || st));
         }
         if (dState === 'running_async') {
           const elap = elapsedLabel(m.started_at);
           mh.append(el('span', 'tag dlv-running', elap ? `后台运行中 · ${elap}` : '后台运行中'));
         } else if (dState === 'awaiting_pickup') {
-          mh.append(el('span', 'tag dlv-pickup', `待 ${m.from} 查收 · ${m.state_label || st}`));
+          mh.append(el('span', 'tag dlv-pickup', m.plan && st==='done' ? '待查收' : `待 ${m.from} 查收 · ${m.state_label || st}`));
         } else if (dState === 'picked_up') {
-          mh.append(el('span', 'tag dlv-acked', '已查收'));
+          const decision=m.plan && m.runs?.at(-1)?.verdict;
+          mh.append(el('span', 'tag '+(decision && decision!=='accept'?'st-error':'dlv-acked'),decision?verdictLabels[decision]:'已查收'));
         }
         if (m.dispatch_mode === 'manual' && st === 'pending') {
           mh.append(el('span', 'tag manual-tag', m.cli ? '手动 · 待推进' : '收件箱 · 待处理'));
@@ -2009,6 +2529,7 @@ button:enabled:active{transform:scale(.96)}
         const calls = [m, ...linked];
         const rounds = calls.reduce((total, call) => total + Math.max(1, call.runs?.length || 0), 0);
         const parts = ['Call'];
+        if (m.plan) parts.push('本机');
         if (rounds > 1) parts.push(rounds + ' 轮');
         if (replies) parts.push(replies + ' 条回复');
         const line = el('div', 'call-line');
@@ -2052,13 +2573,18 @@ button:enabled:active{transform:scale(.96)}
         showThread = () => disclose(state.openThreads.has(key));
       }
 
-      if (kind === 'call' && dState === 'awaiting_pickup') {
+      if (kind === 'call' && m.plan) {
+        const last=(m.runs||[]).at(-1);
+        const text=[sceneActions[m.plan.action],m.plan.shot?shotLabel(m.plan.shot):'', '本机',last?verdictLabels[last.verdict]:'待核对'].filter(Boolean).join(' · ');
+        details.append(el('div','scene-note',text));
+      }
+      if (kind === 'call' && !m.plan && dState === 'awaiting_pickup') {
         details.append(el('div', 'pickup-hint', '请切回发起方 ' + m.from + ' 的锁定会话，用 collab_pickup 读完并核对成果。读取后仍为「待查收」，核对无误后再用 ack=True 标记「已查收」。'));
       }
       if (kind === 'call' && Array.isArray(m.runs) && m.runs.length > 1) {
         const rounds = el('div', 'run-list');
         m.runs.forEach((run, index) => {
-          const label = run.is_timeout ? '超时' : run.state_label || run.status;
+          const label = run.verdict ? verdictLabels[run.verdict] : run.is_timeout ? '超时' : run.state_label || run.status;
           const btn = el('button', run.is_timeout ? 'cbtn timeout' : 'cbtn', '第 ' + (index + 1) + ' 轮 · ' + label);
           btn.type = 'button';
           btn.addEventListener('click', () => openDeliveryDrawer(m, run.run_id));
@@ -2095,7 +2621,9 @@ button:enabled:active{transform:scale(.96)}
           bDlv.addEventListener('click', () => openDeliveryDrawer(m, m.run_id || null));
           acts.append(bDlv);
         }
-        if (m.kind === 'call' && typeof m.cli === 'string' && m.cli.trim()) {
+        if (m.plan && ['pending','open','done','error'].includes(st)) {
+          acts.append(sceneButton(m.run_id?'核对重跑':'核对执行',()=>openScenePlan(m),m.run_id?'':'run-primary'));
+        } else if (m.kind === 'call' && typeof m.cli === 'string' && m.cli.trim()) {
           runError = addRunAction(acts, m, st, activeRunId);
         }
       }
@@ -2173,8 +2701,19 @@ button:enabled:active{transform:scale(.96)}
     if (current) state.project = current.id;
     const members = all ? currentProjectMembers() : (current ? current.collaborators || [] : []);
     const projName = all ? '全部项目' : (current ? (current.name || current.id) : state.project);
+    const curScene = !all ? normalizeProjectScene(current?.scene) : null;
+    const sceneLabel = curScene ? (state.scenes.presets.find(p => p.id === curScene.preset)?.label || curScene.preset) : '';
+    const sceneBar=$('scene-bar');
+    if (sceneBar) {
+      sceneBar.hidden=!curScene;
+      if (curScene) {
+        $('scene-title').textContent=sceneLabel;
+        $('scene-summary').textContent=curScene.enabled_groups.length?'本机 · '+curScene.enabled_groups.length+' 个候选工具组':'人工协作 · 未选工具组';
+        $('scene-post').onclick=()=>openSceneCall(current);
+      }
+    }
     if (wrap) {
-      wrap.title = all ? '全部项目（汇总所有项目的留言）' : `项目：${projName}`;
+      wrap.title = all ? '全部项目（汇总所有项目的留言）' : `项目：${projName}${sceneLabel ? ` · 场景：${sceneLabel}` : ''}`;
       wrap.classList.toggle('custom-proj', !all && state.project !== 'default');
       wrap.classList.toggle('all-proj', all);
     }
@@ -2208,7 +2747,87 @@ button:enabled:active{transform:scale(.96)}
     if ($('fpop').classList.contains('open')) renderFilterPop();
   }
 
-  async function fetchProjects() {
+  function normScenesPayload(data) {
+    if (!data || data.ok === false) return null;
+    const rawPresets = Array.isArray(data.presets) ? data.presets : [];
+    const rawGroups = Array.isArray(data.groups) ? data.groups : [];
+    const presets = [];
+    for (const p of rawPresets) {
+      if (!p || typeof p.id !== 'string' || !p.id.trim()) continue;
+      presets.push({
+        id: p.id.trim(),
+        label: String(p.label || p.id.trim()),
+        version: Number.isFinite(Number(p.version)) ? Number(p.version) : 1,
+        stages: Array.isArray(p.stages) ? p.stages.map(s => String(s)).filter(Boolean) : [],
+        default_groups: Array.isArray(p.default_groups) ? [...new Set(p.default_groups.map(g => String(g)).filter(Boolean))] : [],
+      });
+    }
+    const groups = [];
+    for (const g of rawGroups) {
+      if (!g || typeof g.id !== 'string' || !g.id.trim()) continue;
+      groups.push({
+        id: g.id.trim(),
+        label: String(g.label || g.id.trim()),
+        description: String(g.description || ''),
+        requirement: String(g.requirement || ''),
+        status: String(g.status || ''),
+        reason: String(g.reason || ''),
+      });
+    }
+    return { presets, groups };
+  }
+
+  function normalizeProjectScene(raw) {
+    if (!raw || typeof raw !== 'object' || !raw.preset) return null;
+    return {
+      preset: String(raw.preset),
+      preset_version: Number.isFinite(Number(raw.preset_version)) ? Number(raw.preset_version) : 1,
+      enabled_groups: Array.isArray(raw.enabled_groups) ? [...new Set(raw.enabled_groups.map(String).filter(Boolean))] : [],
+      config_rev: Number.isFinite(Number(raw.config_rev)) ? Number(raw.config_rev) : 0,
+    };
+  }
+
+  function sameGroupSet(a, b) {
+    const sa = new Set(Array.isArray(a) ? a.map(String) : []);
+    const sb = new Set(Array.isArray(b) ? b.map(String) : []);
+    if (sa.size !== sb.size) return false;
+    for (const item of sa) {
+      if (!sb.has(item)) return false;
+    }
+    return true;
+  }
+
+  function sceneGroupStatusBadge(status) {
+    const raw = String(status || '').trim();
+    if (!raw) return null;
+    const lower = raw.toLowerCase();
+    if (['可用','ready', 'available', 'ok', 'enabled'].includes(lower)) return { cls: 'st-done', text: '可用' };
+    if (['未安装','环境不支持','需授权','人工操作'].includes(raw)) return { cls: 'st-pending', text: raw };
+    if (['degraded', 'limited', 'partial', 'warning'].includes(lower)) return { cls: 'st-pending', text: '受限' };
+    if (['unavailable', 'missing', 'disabled', 'error', 'unconfigured'].includes(lower)) return { cls: 'st-error', text: '未就绪' };
+    return { cls: '', text: raw };
+  }
+
+  async function fetchScenes() {
+    state.scenesLoading = true;
+    try {
+      const r = await fetch('/api/scenes');
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const data = await r.json();
+      const parsed = normScenesPayload(data);
+      if (!parsed) throw new Error(data?.error || '场景配置不可用');
+      state.scenes = parsed;
+      state.scenesLoaded = true;
+      state.scenesError = '';
+      fillProjectControls();
+    } catch (err) {
+      state.scenesError = err?.message ? `场景目录加载失败（${err.message}）` : '场景目录加载失败';
+    } finally {
+      state.scenesLoading = false;
+    }
+  }
+
+  async function fetchProjects(refreshTools=false) {
     try {
       const r = await fetch('/api/projects');
       if (!r.ok) throw new Error(r.status);
@@ -2217,7 +2836,218 @@ button:enabled:active{transform:scale(.96)}
       state.agents = Array.isArray(data.agents) ? data.agents : [];
       if (!isAllProjects() && !state.projects.some(p => p.id === state.project)) state.project = 'default';
       fillProjectControls();
+      const active=state.projects.find(p=>p.id===state.project);
+      if (active?.scene?.enabled_groups?.length && !state.scenesLoading &&
+          (refreshTools || (!state.scenesLoaded && !state.scenesError))) await fetchScenes();
     } catch {}
+  }
+
+  function createSceneEditor({ existingScene, isEditMode }) {
+    const root = el('div', 'scene-sec');
+    let selectedPreset = existingScene ? existingScene.preset : '';
+    const draftGroups = new Map();
+    const touchedPresets = new Set();
+    if (existingScene) {
+      draftGroups.set(existingScene.preset, [...existingScene.enabled_groups]);
+    }
+
+    function ensurePresetDraft(presetId) {
+      if (!presetId) return [];
+      if (!draftGroups.has(presetId)) {
+        const preset = state.scenes.presets.find(p => p.id === presetId);
+        draftGroups.set(presetId, preset ? [...preset.default_groups] : []);
+      }
+      return draftGroups.get(presetId);
+    }
+
+    function getCatalogPresets() {
+      const presets = [...state.scenes.presets];
+      if (existingScene && !presets.some(p => p.id === existingScene.preset)) {
+        const fallbackLabel = existingScene.preset === 'video' ? '视频' : existingScene.preset === 'blank' ? '空白' : existingScene.preset;
+        presets.unshift({
+          id: existingScene.preset,
+          label: fallbackLabel,
+          version: existingScene.preset_version,
+          stages: [],
+          default_groups: [...existingScene.enabled_groups],
+        });
+      }
+      return presets;
+    }
+
+    function getDisplayGroups(presetId) {
+      const groups = [...state.scenes.groups];
+      const curSelected = ensurePresetDraft(presetId);
+      for (const gid of curSelected) {
+        if (!groups.some(g => g.id === gid)) {
+          groups.push({
+            id: gid,
+            label: gid,
+            description: '当前项目已配置该候选工具组（暂未获取目录说明）',
+            requirement: '',
+            status: '',
+            reason: '',
+          });
+        }
+      }
+      return groups;
+    }
+
+    function render(focusTarget = null) {
+      const activePresetAttr = document.activeElement && root.contains(document.activeElement)
+        ? document.activeElement.dataset?.preset ?? null
+        : null;
+      const activeGroupAttr = document.activeElement && root.contains(document.activeElement)
+        ? document.activeElement.dataset?.group ?? null
+        : null;
+      root.replaceChildren();
+
+      const modeGroup = el('div', 'fg');
+      modeGroup.append(el('div', 'fl', existingScene ? '项目场景（已启用，不可移除）' : '项目场景'));
+      const pills = el('div', 'pills');
+      const addPresetPill = (id, label) => {
+        const active = selectedPreset === id;
+        const btn = el('button', `pill${active ? ' on' : ''}`, label);
+        btn.type = 'button';
+        btn.dataset.preset = id;
+        btn.setAttribute('aria-pressed', String(active));
+        btn.addEventListener('click', () => {
+          selectedPreset = id;
+          if (id) ensurePresetDraft(id);
+          render({ preset: id });
+        });
+        pills.append(btn);
+      };
+      if (!existingScene) {
+        addPresetPill('', '通用项目（不启用场景）');
+      }
+      for (const preset of getCatalogPresets()) {
+        addPresetPill(preset.id, preset.label);
+      }
+      modeGroup.append(pills);
+
+      if (state.scenesLoading && !state.scenesLoaded) {
+        modeGroup.append(el('div', 'scene-note', '正在加载场景与工具组目录…'));
+      } else if (state.scenesError) {
+        const errRow = el('div', 'scene-err-row');
+        errRow.append(el('span', '', `${state.scenesError}，不影响通用项目与基本设置`));
+        const retry = el('button', 'cbtn', '重试');
+        retry.type = 'button';
+        retry.addEventListener('click', async () => {
+          retry.disabled = true;
+          retry.textContent = '加载中…';
+          await fetchScenes();
+          refreshFromCatalog({ preset: selectedPreset });
+        });
+        errRow.append(retry);
+        modeGroup.append(errRow);
+      }
+      root.append(modeGroup);
+
+      if (!selectedPreset) {
+        root.append(el('div', 'scene-note', '保持原通用协作模式，不启用场景阶段与工具组边界。'));
+        return;
+      }
+
+      if (existingScene) {
+        root.append(el('div', 'scene-note', `配置第 ${existingScene.config_rev} 版。可换预设或工具组，启用后不能切回通用项目。`));
+      } else if (isEditMode) {
+        root.append(el('div', 'scene-warn', '启用后不能切回通用项目。新单只能选受限动作或人工协作，历史工单仍可按原方式运行。'));
+      }
+
+      const activePreset = getCatalogPresets().find(p => p.id === selectedPreset);
+      if (activePreset && activePreset.stages.length) {
+        root.append(el('div', 'scene-stages', activePreset.stages.join(' → ')));
+      }
+
+      const groupSec = el('div', 'fg');
+      groupSec.append(el('div', 'fl', '候选工具组'));
+      groupSec.append(el('div', 'scene-note', '执行前逐单授权。取消勾选只影响新计划，已有交付会保留。'));
+
+      const selectedList = ensurePresetDraft(selectedPreset);
+      const selectedSet = new Set(selectedList);
+      const blankHint = el('div', 'scene-ok', '空白场景可直接派人工单，无需勾选工具。');
+      blankHint.hidden = !(selectedPreset === 'blank' && selectedSet.size === 0);
+      groupSec.append(blankHint);
+
+      const displayGroups = getDisplayGroups(selectedPreset);
+      if (displayGroups.length) {
+        const listEl = el('div', 'scene-groups');
+        for (const g of displayGroups) {
+          const item = document.createElement('label');
+          item.className = 'scene-group';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = selectedSet.has(g.id);
+          cb.dataset.group = g.id;
+          cb.addEventListener('change', () => {
+            touchedPresets.add(selectedPreset);
+            const cur = new Set(ensurePresetDraft(selectedPreset));
+            if (cb.checked) cur.add(g.id);
+            else cur.delete(g.id);
+            draftGroups.set(selectedPreset, [...cur]);
+            blankHint.hidden = !(selectedPreset === 'blank' && cur.size === 0);
+          });
+
+          const body = el('div', 'scene-group-body');
+          const hd = el('div', 'scene-group-hd');
+          hd.append(el('span', '', g.label));
+          const badge = sceneGroupStatusBadge(g.status);
+          if (badge) hd.append(el('span', `tag${badge.cls ? ' ' + badge.cls : ''}`, badge.text));
+          body.append(hd);
+          if (g.description) body.append(el('div', 'scene-group-desc', g.description));
+          if (g.requirement) body.append(el('div', 'scene-group-meta', g.requirement));
+          if (g.reason && g.status!=='可用') body.append(el('div', 'scene-group-meta', g.reason));
+          item.append(cb, body);
+          listEl.append(item);
+        }
+        groupSec.append(listEl);
+      } else {
+        groupSec.append(el('div', 'scene-note', '暂无可选工具组。'));
+      }
+      root.append(groupSec);
+
+      const targetPreset = focusTarget?.preset ?? activePresetAttr;
+      const targetGroup = focusTarget?.group ?? activeGroupAttr;
+      if (targetPreset !== null && targetPreset !== undefined) {
+        const btn = [...root.querySelectorAll('button[data-preset]')].find(b => b.dataset.preset === targetPreset);
+        btn?.focus({ preventScroll: true });
+      } else if (targetGroup !== null && targetGroup !== undefined) {
+        const cb = [...root.querySelectorAll('input[data-group]')].find(i => i.dataset.group === targetGroup);
+        cb?.focus({ preventScroll: true });
+      }
+    }
+
+    function refreshFromCatalog(focusTarget = null) {
+      for (const preset of state.scenes.presets) {
+        if (!touchedPresets.has(preset.id) && (!existingScene || existingScene.preset !== preset.id)) {
+          draftGroups.set(preset.id, [...preset.default_groups]);
+        }
+      }
+      render(focusTarget);
+    }
+
+    function getScenePayload() {
+      if (!selectedPreset) return undefined;
+      const rawSelected = ensurePresetDraft(selectedPreset);
+      const catalogIds = state.scenes.groups.map(g => g.id);
+      const selectedSet = new Set(rawSelected);
+      const ordered = [
+        ...catalogIds.filter(id => selectedSet.has(id)),
+        ...rawSelected.filter(id => !catalogIds.includes(id)),
+      ];
+      const uniqueGroups = [...new Set(ordered)];
+      if (!existingScene) {
+        return { preset: selectedPreset, enabled_groups: uniqueGroups, config_rev: 0 };
+      }
+      if (selectedPreset !== existingScene.preset || !sameGroupSet(uniqueGroups, existingScene.enabled_groups)) {
+        return { preset: selectedPreset, enabled_groups: uniqueGroups, config_rev: existingScene.config_rev };
+      }
+      return undefined;
+    }
+
+    render();
+    return { root, refreshFromCatalog, getScenePayload };
   }
 
   function openCreateProject() {
@@ -2240,14 +3070,27 @@ button:enabled:active{transform:scale(.96)}
       picks.push(cb);
     }
     box.append(checks);
-    const err = el('div', 'lane-h', '');
-    const save = el('button', 'cbtn', '创建');
+
+    const sceneEditor = createSceneEditor({ existingScene: null, isEditMode: false });
+    box.append(sceneEditor.root);
+
+    const err = el('div', 'form-error', '');
+    err.setAttribute('role', 'alert');
+    const acts = el('div', 'm-acts');
+    const save = el('button', 'cbtn run-primary', '创建');
+    save.type = 'button';
     save.addEventListener('click', async () => {
+      if (save.disabled) return;
+      save.disabled = true;
+      err.textContent = '';
       const collaborators = picks.filter(cb => cb.checked).map(cb => cb.dataset.id);
+      const body = { name: name.value, collaborators };
+      const scenePayload = sceneEditor.getScenePayload();
+      if (scenePayload) body.scene = scenePayload;
       try {
-        const r = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: name.value, collaborators }) });
+        const r = await fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
         const data = await r.json();
-        if (!r.ok || !data.ok) { err.textContent = data.error || '创建失败'; return; }
+        if (!r.ok || !data.ok) { err.textContent = data.error || '创建失败'; save.disabled = false; return; }
         state.project = data.project.id;
         state.viewer = '';
         state.projSig = '';
@@ -2257,11 +3100,16 @@ button:enabled:active{transform:scale(.96)}
         closeModal();
         await fetchProjects();
         fetchMessages();
-      } catch { err.textContent = '创建失败'; }
+      } catch {
+        err.textContent = '创建失败';
+        save.disabled = false;
+      }
     });
-    box.append(err, save);
+    acts.append(save);
+    box.append(err, acts);
     openModal('新建项目', box);
     name.focus();
+    fetchScenes().then(() => { if (box.isConnected) sceneEditor.refreshFromCatalog(); });
   }
 
   function openEditProject() {
@@ -2295,31 +3143,45 @@ button:enabled:active{transform:scale(.96)}
     }
     box.append(checks);
 
-    const err = el('div', 'lane-h', '');
+    const existingScene = normalizeProjectScene(cur.scene);
+    const sceneEditor = createSceneEditor({ existingScene, isEditMode: true });
+    box.append(sceneEditor.root);
+
+    const err = el('div', 'form-error', '');
+    err.setAttribute('role', 'alert');
     const row = el('div', 'm-acts');
-    const save = el('button', 'cbtn', '保存');
+    const save = el('button', 'cbtn run-primary', '保存');
     save.type = 'button';
     save.addEventListener('click', async () => {
+      if (save.disabled) return;
+      save.disabled = true;
+      err.textContent = '';
       const collaborators = picks.filter(cb => cb.checked).map(cb => cb.dataset.id);
+      const body = {
+        id: cur.id,
+        name: name.value,
+        cwd: cwdIn.value.trim() || null,
+        collaborators,
+      };
+      const scenePayload = sceneEditor.getScenePayload();
+      if (scenePayload) body.scene = scenePayload;
       try {
         const r = await fetch('/api/projects/update', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            id: cur.id,
-            name: name.value,
-            cwd: cwdIn.value.trim() || null,
-            collaborators,
-          }),
+          body: JSON.stringify(body),
         });
         const data = await r.json();
-        if (!r.ok || !data.ok) { err.textContent = data.error || '保存失败'; return; }
+        if (!r.ok || !data.ok) { err.textContent = data.error || '保存失败'; save.disabled = false; return; }
         state.projSig = '';
         closeModal();
         await fetchProjects();
         fetchMessages();
         fetchPulse();
-      } catch { err.textContent = '保存失败'; }
+      } catch {
+        err.textContent = '保存失败';
+        save.disabled = false;
+      }
     });
     row.append(save);
 
@@ -2327,6 +3189,9 @@ button:enabled:active{transform:scale(.96)}
       const arch = el('button', 'cbtn danger', '归档项目');
       arch.type = 'button';
       arch.addEventListener('click', async () => {
+        if (arch.disabled) return;
+        arch.disabled = true;
+        err.textContent = '';
         try {
           const r = await fetch('/api/projects/update', {
             method: 'POST',
@@ -2334,7 +3199,7 @@ button:enabled:active{transform:scale(.96)}
             body: JSON.stringify({ id: cur.id, archived: true }),
           });
           const data = await r.json();
-          if (!r.ok || !data.ok) { err.textContent = data.error || '归档失败'; return; }
+          if (!r.ok || !data.ok) { err.textContent = data.error || '归档失败'; arch.disabled = false; return; }
           state.project = 'default';
           state.viewer = '';
           state.projSig = '';
@@ -2345,13 +3210,17 @@ button:enabled:active{transform:scale(.96)}
           await fetchProjects();
           fetchMessages();
           fetchPulse();
-        } catch { err.textContent = '归档失败'; }
+        } catch {
+          err.textContent = '归档失败';
+          arch.disabled = false;
+        }
       });
       row.append(arch);
     }
     box.append(err, row);
     openModal(`管理项目 · ${cur.id}`, box);
     name.focus();
+    fetchScenes().then(() => { if (box.isConnected) sceneEditor.refreshFromCatalog(); });
   }
 
   async function fetchMessages() {
@@ -2389,6 +3258,12 @@ button:enabled:active{transform:scale(.96)}
       state.pinBottom = false;
       const restore = $('feed').contains(document.activeElement) ? rememberFocus() : null;
       renderMessages(list, { scrollToBottom: pin });
+      const waiting=$('modal').classList.contains('open') && $('mcontent').querySelector('[data-waiting-call]');
+      if(waiting) {
+        const msg=list.find(m=>m.id===waiting.dataset.waitingCall);
+        const run=msg?.runs?.find(r=>r.run_id===waiting.dataset.waitingRun);
+        if(run && ['done','cancelled','error'].includes(run.status)) openDeliveryDrawer(msg,run.run_id);
+      }
       restore?.();
       $('feed').removeAttribute('aria-busy');
       $('sync-error').hidden = true;
@@ -2452,7 +3327,7 @@ button:enabled:active{transform:scale(.96)}
       resetAvatarCache();
     }
     try {
-      await fetchProjects();
+      await fetchProjects(manual);
       await Promise.all([fetchMessages(), fetchQuota(), fetchPulse()]);
     } finally {
       if (manual) setTimeout(() => $('btn-refresh').classList.remove('spin'), 320);

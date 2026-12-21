@@ -6,9 +6,9 @@ English | [简体中文](README.zh-CN.md)
 
 Collab is a local, file-backed mailbox that lets different AI coding agents hand work to each other. Codex CLI, Cursor CLI, Antigravity, Claude, or any CLI or HTTP model can post a task to another agent's inbox, run it, read the result, and review it. Everything lives in plain JSON files on your machine.
 
-- **Zero runtime dependencies.** Pure Python standard library, Python 3.9 or later.
-- **Platforms.** macOS and Linux. Windows is not supported yet.
-- **Status.** Early release (0.1.x). Commands and file formats may still change; see the [changelog](CHANGELOG.md).
+- **Core mailbox** uses Python 3.9 or later and the standard library on macOS and Linux.
+- **Development preview** includes [local scenes and per-run review (Chinese)](docs/local-scenes.zh-CN.md). Blank projects can use manual tasks. Optional CPU video workflows need local FFmpeg, ffprobe and process isolation. Try them in a separate workspace.
+- **Releases** are listed in the [changelog](CHANGELOG.md).
 
 <p align="center">
   <img src="docs/assets/collab-comic.png" alt="A one-page comic about agents collaborating through Collab" width="640">

@@ -5,6 +5,12 @@ cd "${0:A:h}"
 APP="build/CollabOverlay.app"
 TMP_APP="build/.CollabOverlay.app.tmp"
 BUNDLE_ID="${COLLAB_BUNDLE_ID:-io.github.collab.overlay}"
+if [[ -n "${COLLAB_PREVIEW_PORT:-}" ]]; then
+  [[ "$COLLAB_PREVIEW_PORT" == <1024-65535> && "$COLLAB_PREVIEW_PORT" != 18790 ]] || { echo "预览版需使用独立的本机端口"; exit 1; }
+  BUNDLE_ID="io.github.collab.overlay.preview"
+  APP="build/Collab Preview.app"
+  TMP_APP="build/.CollabPreview.app.tmp"
+fi
 command -v swiftc >/dev/null || { echo "需要先安装 Xcode 命令行工具：xcode-select --install"; exit 1; }
 
 VERSION="$(PYTHONPATH=../src python3 -B -S -c 'from collab import __version__; print(__version__)')"
@@ -37,6 +43,14 @@ cat > "$TMP_APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
+if [[ -n "${COLLAB_PREVIEW_PORT:-}" ]]; then
+  INFO="$TMP_APP/Contents/Info.plist"
+  /usr/bin/plutil -insert CollabPreviewPort -integer "$COLLAB_PREVIEW_PORT" "$INFO"
+  /usr/bin/plutil -insert CFBundleDisplayName -string "Collab 1.0 · 本机预览" "$INFO"
+  if [[ -n "${COLLAB_MEDIA_BIN:-}" ]]; then
+    /usr/bin/plutil -insert CollabMediaBin -string "$COLLAB_MEDIA_BIN" "$INFO"
+  fi
+fi
 codesign --force --sign - "$TMP_APP"
 rm -rf "$APP"
 mv "$TMP_APP" "$APP"

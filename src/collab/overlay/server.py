@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 from collab import mail, projects, pulse, registry, runners, schema
 from collab.overlay import data as overlay_data
+from collab.overlay import scene_api
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18790
@@ -174,6 +175,7 @@ def make_handler_class(
     quiet: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
     """构造绑定指定协作工作区的请求处理器。"""
+    approvals = scene_api.Approvals()
 
     class OverlayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -202,6 +204,7 @@ def make_handler_class(
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
@@ -231,7 +234,8 @@ def make_handler_class(
                     or not sizes[0].isascii() or not sizes[0].isdigit()):
                 raise ValueError("无效的请求长度")
             size = int(sizes[0])
-            if size > 8192:
+            limit = 4 * ((scene_api.MAX_UPLOAD + 2) // 3) + 8192 if self.path == "/api/scene-call" else 8192
+            if size > limit:
                 raise OverflowError("请求过大")
             raw = self.rfile.read(size)
             if len(raw) != size:
@@ -264,6 +268,7 @@ def make_handler_class(
                     force=force,
                     expected_run_id=expected_run_id,
                     require_expected_run_id=force,
+                    **({"approve_plan": body["approve_plan"]} if "approve_plan" in body else {}),
                 )
             except runners.RunConflict as exc:
                 self._send_json(409, {"ok": False, "error": str(exc), "error_code": exc.code, "run_id": exc.run_id})
@@ -351,11 +356,26 @@ def make_handler_class(
 
         def do_POST(self) -> None:
             path = urlparse(self.path or "/").path
-            if path not in ("/api/run", "/api/cancel", "/api/followup", "/api/projects", "/api/projects/update"):
+            if path not in ("/api/run", "/api/cancel", "/api/followup", "/api/projects", "/api/projects/update",
+                            "/api/scene-call", "/api/scene-review", "/api/scene-revise"):
                 self._send_json(404, {"ok": False, "error": "未知路径"})
                 return
             try:
                 body = self._read_json_body()
+                if path == "/api/scene-call":
+                    self._send_json(200, scene_api.post(root, body))
+                    return
+                if path == "/api/scene-review":
+                    self._send_json(200, scene_api.review(root, body, approvals))
+                    return
+                if path == "/api/scene-revise":
+                    from collab import plans
+                    if set(body) != {"id", "expected_run_id", "previous_plan", "shot"}:
+                        raise ValueError("请指定上一轮、计划和新镜头")
+                    plan = plans.revise(root, body["id"], body["expected_run_id"], body["previous_plan"],
+                                        {"action": "video.render", "shot": body["shot"]})
+                    self._send_json(200, {"ok": True, "plan": plan})
+                    return
                 if path == "/api/run":
                     self._run_call(body)
                     return
@@ -375,13 +395,16 @@ def make_handler_class(
                         kwargs["cwd"] = body["cwd"]
                     if "archived" in body:
                         kwargs["archived"] = body["archived"]
+                    if "scene" in body:
+                        kwargs["scene"] = body["scene"]
                     project = projects.update_project(root, body.get("id") or "", **kwargs)
                     self._send_json(200, {"ok": True, "project": project})
                     return
                 collaborators = body.get("collaborators")
                 if collaborators is not None and not isinstance(collaborators, list):
                     raise ValueError("协作者必须是数组")
-                project = projects.create_project(root, body.get("name"), collaborators, cwd=body.get("cwd"))
+                options = {"scene": body["scene"]} if "scene" in body else {}
+                project = projects.create_project(root, body.get("name"), collaborators, cwd=body.get("cwd"), **options)
                 self._send_json(200, {"ok": True, "project": project})
             except PermissionError as exc:
                 self._send_json(403, {"ok": False, "error": str(exc)})
@@ -390,14 +413,17 @@ def make_handler_class(
             except OverflowError as exc:
                 self._send_json(413, {"ok": False, "error": str(exc)})
             except (ValueError, RecursionError, json.JSONDecodeError) as exc:
-                if path in ("/api/projects", "/api/projects/update") and isinstance(exc, ValueError):
+                if (path in ("/api/projects", "/api/projects/update") or path.startswith("/api/scene-")) and isinstance(exc, ValueError):
                     self._send_json(400, {"ok": False, "error": str(exc)})
                 else:
                     self._send_json(400, {"ok": False, "error": "请求处理失败"})
             except RuntimeError:
                 self._send_json(409, {"ok": False, "error": "请求处理失败"})
-            except OSError:
-                self._send_json(500, {"ok": False, "error": "请求处理失败"})
+            except OSError as exc:
+                if path.startswith("/api/scene-") and isinstance(exc, FileNotFoundError) and exc.filename is None:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                else:
+                    self._send_json(500, {"ok": False, "error": "请求处理失败"})
 
         def do_GET(self) -> None:
             port = self.server.server_address[1]
@@ -433,6 +459,25 @@ def make_handler_class(
                         self._send_json(status_code, {"ok": False, "error": str(result)})
                     return
 
+                if path in ("/api/scene-detail", "/api/scene-file"):
+                    ref = {k: first(k) for k in ("call_id", "run_id", "delivery_id", "manifest_digest")}
+                    try:
+                        if path == "/api/scene-detail":
+                            self._send_json(200, scene_api.detail(root, ref, approvals))
+                        else:
+                            scene_api.serve_file(self, root, ref, first("slot") or "")
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                    except (ValueError, FileNotFoundError) as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    except PermissionError:
+                        self._send_json(403, {"ok": False, "error": "无权查看交付"})
+                    return
+
+                if path == "/api/scenes":
+                    from collab import scenes
+                    self._send_json(200, scenes.catalog())
+                    return
                 if path == "/api/projects":
                     include_archived = (first("include_archived") or "").strip() in ("1", "true", "yes")
                     rows = projects.list_projects(root, include_archived=include_archived)

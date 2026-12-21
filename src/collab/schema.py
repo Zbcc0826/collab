@@ -6,6 +6,7 @@ call / review / reply 里，只有与 kind 对应的那一块可以出现。
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -14,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
-from collab import adapters, projects, registry
+from collab import adapters, decisions, projects, registry, scenes
 
 # run 可以实际拉起的 CLI。gemini 只收留言，不在这里执行。
 RUNNABLE_CLIS = adapters.BUILTIN_CLIS
@@ -398,6 +399,21 @@ def get_run_record(message: dict[str, Any], run_id: str | None = None) -> dict[s
     return runs[-1]
 
 
+def output_for_run(root: Path, message: dict[str, Any], run_id: str | None = None) -> str | None:
+    """受限工单只读取所选轮的文本，尚未产出或失败时不能借用前一轮结果。"""
+    call = message.get("call") or {}
+    if "plan" not in call:
+        return call.get("output_path")
+    run = get_run_record(message, run_id)
+    if not run or not run.get("artifact_available") or not run.get("artifact_path"):
+        return None
+    expected = Path("projects", projects._validate_project_id(projects.project_of(message)), "artifacts",
+                    _check_id(message["id"]), "runs", validate_run_id(run["run_id"]), "output.txt")
+    if run["artifact_path"] != str(expected):
+        raise ValueError("本轮文本路径无效")
+    return str(root / expected)
+
+
 def get_latest_managed_run(message: dict[str, Any]) -> dict[str, Any] | None:
     return next((run for run in reversed(get_call_runs(message)) if run.get("managed")), None)
 
@@ -424,6 +440,9 @@ def initiator_accepts_by_call(messages: list[dict[str, Any]]) -> dict[str, list[
             continue
         target_id = review.get("target_id")
         call = calls.get(target_id) if isinstance(target_id, str) else None
+        if call and "plan" in (call.get("call") or {}):
+            # 新单查收与正式裁决完全独立，不让旧的按单验收投影到新一轮。
+            continue
         if call and call.get("from") and message.get("from") == call["from"] and (
             projects.project_of(message) == projects.project_of(call)
         ):
@@ -471,6 +490,8 @@ def project_delivery_state(
         return "none"
     if run_status in TERMINAL_STATUSES:
         acked = target.get("acked_at")
+        if "plan" in (message.get("call") or {}):
+            return "picked_up" if acked else "awaiting_pickup"
         if not acked and runs and target.get("run_id") == runs[-1].get("run_id"):
             acked = message.get("followup_acked_at")
         if acked or any(_accept_covers_run(message, target, review) for review in accept_reviews):
@@ -492,6 +513,7 @@ def validate_review(raw: Any) -> dict[str, Any]:
         "output_path": _optional_path(raw.get("output_path"), "output_path"),
         "verdict": verdict,
         "comment": _require_text(raw.get("comment"), "comment", COMMENT_MAX),
+        **decisions.reference(raw),
     }
 
 
@@ -625,10 +647,13 @@ def validate_envelope(raw: Any, agents=None) -> dict[str, Any]:
 
 def _prepare_message(
     raw: dict[str, Any], root: Path, *, new: bool,
+    imported: dict[str, bytes] | None = None, owner_decision: bool = False, played: bool = False,
+    runner_report: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, Path | None, Path | None]:
     """组装留言，并返回待生成的附件及待查收或结单的工单路径。"""
     agents = registry.read(root)
-    message = validate_envelope(raw, agents)
+    stored_v2 = not new and isinstance(raw, dict) and raw.get("v") == 2
+    message = validate_envelope(dict(raw, v=1) if stored_v2 else raw, agents)
     if new and any(not agents[message[k]]["enabled"] for k in ("from", "to")):
         raise ValueError("Agent 已停用")
     if new and RUN_FIELDS.intersection(raw):
@@ -674,6 +699,23 @@ def _prepare_message(
 
         call_copy = dict(raw_call)
         call_copy.pop("prompt", None)
+        if new:
+            if message["id"] in (".", ".."):
+                raise ValueError("无效的工单 id")
+            if "plan" in raw_call or raw_call.get("cli") == scenes.SCENE_CLI:
+                raise ValueError("不能提交已有计划，请用 intent 申请单一动作")
+            if "scene" in project and raw_call.get("cli") not in (None, "", "none"):
+                raise ValueError("场景项目只接受人工收件箱或受限动作，不派发通用 CLI")
+            if "intent" in raw_call:
+                if "scene" not in project:
+                    raise ValueError("请先为项目配置场景")
+                if (set(raw_call) - {"intent", "prompt", "cli", "overwrite", "dispatch_mode"}
+                        or raw_call.get("overwrite") not in (False, None)
+                        or raw_call.get("dispatch_mode") not in (None, "manual")):
+                    raise ValueError("受限动作禁止指定执行参数、路径或自动派发")
+                call_copy.pop("intent")
+        elif raw_call.get("cli") == scenes.SCENE_CLI:
+            call_copy.update(cli=None, sandbox=None)
         need_managed_in = new and explicit_in in (None, "")
         need_managed_out = new and explicit_out in (None, "")
         if need_managed_in or need_managed_out:
@@ -697,9 +739,20 @@ def _prepare_message(
             root=root,
             allow_missing_input=(not new) or (pending_artifact is not None and pending_artifact["input_path"] is not None),
             allow_missing_output_parent=need_managed_out,
-            default_cwd=project.get("cwd"),
+            default_cwd=None if "intent" in raw_call else project.get("cwd"),
             validate_git_repo=new,
         )
+        if new and "intent" in raw_call:
+            from collab import plans
+            if raw.get("visibility") is None:
+                raw = dict(raw, visibility="participants")
+            _resolve_visibility(message, raw, root, None, new)
+            plan, inputs = plans.freeze(root, message, project, raw_call["intent"], imported,
+                                        request_digest=hashlib.sha256(pending_artifact["input_text"].encode()).hexdigest())
+            message["call"].update(cli=scenes.SCENE_CLI, plan=plan)
+            pending_artifact["inputs"] = inputs
+        elif not new and "plan" in raw_call:
+            message["call"].update(cli=scenes.SCENE_CLI, plan=raw_call["plan"])
         message["status"] = "open" if new else raw.get("status", "open")
         if not new:
             message.update({k: raw[k] for k in RUN_FIELDS if k in raw})
@@ -720,7 +773,37 @@ def _prepare_message(
         message["review"] = review
         message["relates_to"] = message["relates_to"] or review["target_id"]
         _resolve_project(message, raw, root, target, new)
-        if new and review["verdict"] == "accept" and message["from"] == target.get("from"):
+        if "plan" in call:
+            run = decisions.resolve(target, message)
+            if new:
+                if not owner_decision:
+                    raise ValueError("此轮需要发起方在本机明确确认裁决，不能通过普通留言或 MCP 代批")
+                if message["relates_to"] != target["id"] or any(
+                    raw["review"].get(k) for k in ("request_path", "output_path")
+                ):
+                    raise ValueError("逐轮评价必须引用原工单与本轮文件")
+                related = list_messages(root, kind="review", project=message["project"])
+                if (target["id"], run["run_id"]) in decisions.by_run([target, *related]):
+                    raise ValueError("此轮已有裁决，修改后请显式启动新一轮")
+                from collab import plans
+                review["output_path"] = str(root / "projects" / message["project"] / "artifacts"
+                                            / target["id"] / "runs" / run["run_id"] / "delivery" / "manifest.json")
+                if review["verdict"] == "accept":
+                    if not run.get("acked_at"):
+                        raise ValueError("请先查收该轮交付，再执行正式验收")
+                    proof = plans.check_acceptance(root, target, run, played=played)
+                    review["evidence"] = proof
+                    message["accepted_run_ids"] = [run["run_id"]]
+                review["confirmed_at"] = now_iso()
+            else:
+                for key in ("confirmed_at", "evidence"):
+                    if key in raw["review"]:
+                        review[key] = raw["review"][key]
+                if "accepted_run_ids" in raw:
+                    message["accepted_run_ids"] = raw["accepted_run_ids"]
+        elif "run_id" in review:
+            raise ValueError("旧式工单没有可定位的文件交付")
+        elif new and review["verdict"] == "accept" and message["from"] == target.get("from"):
             # 同一秒内完成的后续重跑也不能继承本次验收。
             message["accepted_run_ids"] = [
                 run["run_id"] for run in get_call_runs(target)
@@ -757,12 +840,22 @@ def _prepare_message(
             if target.get("status") in TERMINAL_STATUSES:
                 raise ValueError(f"目标纯收件箱工单已处于终态（{target.get('status')}），不能重复手动回执")
             manual_report_target = target_path
-        if not report["output_path"]:
+        if "plan" in call and new:
+            if not runner_report or not report.get("run_id"):
+                raise ValueError("受限任务的回执由执行器按轮次生成，请在验收意见里补充说明")
+            run = get_run_record(target, report["run_id"])
+            if not run or run.get("status") != report["status"] or not run.get("managed"):
+                raise ValueError("回执与目标轮次不匹配")
+            report["output_path"] = output_for_run(root, target, report["run_id"]) or ""
+        elif "plan" not in call and not report["output_path"]:
             report["output_path"] = call.get("output_path") or ""
         message["report"] = report
         message["relates_to"] = message["relates_to"] or report["target_id"]
         _resolve_project(message, raw, root, target, new)
     _resolve_visibility(message, raw, root, target, new)
+    # 只有服务端能升级信封。旧客户端按 *.json 扫描并在通过时改写所有轮次的查收。
+    if stored_v2 or "plan" in message.get("call", {}) or (target and target.get("v") == 2):
+        message["v"] = 2
     return message, pending_artifact, accept_target, manual_report_target
 
 
@@ -880,7 +973,8 @@ def _resolve_project(
 
 def message_path(root: Path, message: dict[str, Any]) -> Path:
     """收件人 inbox 里的留言文件。"""
-    return inbox_dir(root, message["to"]) / f"{message['id']}.json"
+    extension = ".collab2" if message.get("v") == 2 else ".json"
+    return inbox_dir(root, message["to"]) / (message["id"] + extension)
 
 
 def write_message(path: Path, message: dict[str, Any]) -> None:
@@ -899,7 +993,7 @@ def load_message(path: Path) -> dict[str, Any]:
 
 
 def iter_message_files(root: Path) -> list[Path]:
-    """三个收件箱里的 json，不含临时文件。"""
+    """扫描所有注册收件人的两代留言，不含临时文件。"""
     found: list[Path] = []
     inbox = root / "inbox"
     if not inbox.is_dir():
@@ -908,10 +1002,7 @@ def iter_message_files(root: Path) -> list[Path]:
         folder = inbox / agent
         if not folder.is_dir():
             continue
-        for path in folder.glob("*.json"):
-            if path.name.endswith(".tmp.json"):
-                continue
-            found.append(path)
+        found.extend(registry.inbox_entries(folder))
     return found
 
 
@@ -1009,11 +1100,15 @@ def _write_managed_text(target: Path, text: str) -> None:
             raise
 
 
-def post_message(root: Path, raw: dict[str, Any]) -> dict[str, Any]:
+def post_message(root: Path, raw: dict[str, Any], *, imported: dict[str, bytes] | None = None,
+                 owner_decision: bool = False, played: bool = False, runner_report: bool = False) -> dict[str, Any]:
     """校验并写入收件人的 inbox；若省略了任务/产出路径则原子落盘到项目托管附件目录。"""
     with registry.transaction(root):
         ensure_inboxes(root)
-        message, pending, accept_target, manual_report_target = _prepare_message(raw, root, new=True)
+        message, pending, accept_target, manual_report_target = _prepare_message(
+            raw, root, new=True, imported=imported, owner_decision=owner_decision, played=played,
+            runner_report=runner_report,
+        )
         path = message_path(root, message)
         if path.exists() or any(item.stem == message["id"] for item in iter_message_files(root)):
             raise ValueError(f"留言 id 已存在：{message['id']}")
@@ -1022,15 +1117,22 @@ def post_message(root: Path, raw: dict[str, Any]) -> dict[str, Any]:
         if pending is not None:
             artifact_dir: Path = pending["dir"]
             existed_dir = artifact_dir.exists()
+            if "inputs" in pending and existed_dir:
+                raise ValueError("已有同名输入目录，禁止复用")
             with registry.directory_fd(artifact_dir, create=True):
                 pass
             if not existed_dir:
                 created_dir = artifact_dir
-            if pending["input_path"] is not None and pending["input_text"] is not None:
+        try:
+            if pending is not None and pending["input_path"] is not None and pending["input_text"] is not None:
                 _write_managed_text(pending["input_path"], pending["input_text"])
                 created_input = pending["input_path"]
-        try:
-            write_message(path, message)
+            if pending is not None and "inputs" in pending:
+                from collab import plans
+                with plans.staged_inputs(root, message, pending["inputs"]):
+                    write_message(path, message)
+            else:
+                write_message(path, message)
         except BaseException:
             if created_input is not None:
                 try:
@@ -1038,6 +1140,11 @@ def post_message(root: Path, raw: dict[str, Any]) -> dict[str, Any]:
                 except OSError:
                     pass
             if created_dir is not None:
+                if pending is not None and "inputs" in pending:
+                    try:
+                        (created_dir / "inputs").rmdir()
+                    except OSError:
+                        pass
                 try:
                     created_dir.rmdir()
                 except OSError:

@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from collab import registry
+from collab import registry, scenes
 
 # 项目注册表文件名。放在协作目录根下，不另起一套收件箱。
 FILENAME = "projects.json"
@@ -161,6 +161,7 @@ def _project_dict(row: dict[str, Any]) -> dict[str, Any]:
         "created_at": row.get("created_at") or "",
         "cwd": raw_cwd if isinstance(raw_cwd, str) and raw_cwd.strip() else None,
         "archived": bool(row.get("archived", False)),
+        **({"scene": scenes.checked(row["scene"])} if "scene" in row else {}),
     }
 
 
@@ -226,6 +227,7 @@ def create_project(
     collaborators: list[str] | None = None,
     *,
     cwd: str | None = None,
+    scene: Any = _UNSET,
 ) -> dict[str, Any]:
     """新建项目。collaborators 省略时拉入当前全部已启用智能体。"""
     title = _normalize_title(name)
@@ -243,6 +245,8 @@ def create_project(
         }
         if cwd_norm is not None:
             created["cwd"] = cwd_norm
+        if scene is not _UNSET:
+            created["scene"] = scenes.change(scene)
         data["projects"].append(created)
         _save(root, data)
         return _project_dict(created)
@@ -256,6 +260,7 @@ def update_project(
     collaborators: Any = _UNSET,
     cwd: Any = _UNSET,
     archived: Any = _UNSET,
+    scene: Any = _UNSET,
 ) -> dict[str, Any]:
     """在单次事务内更新项目名称、协作者名单、默认 cwd 或归档状态。"""
     if not isinstance(project_id, str) or not _ID_RE.fullmatch(project_id):
@@ -278,6 +283,8 @@ def update_project(
                 break
         if target is None:
             raise ValueError(f"找不到项目 {project_id}")
+        if scene is not _UNSET:
+            target["scene"] = scenes.change(scene, target.get("scene"))
         if title is not _UNSET:
             target["name"] = title
         if members is not _UNSET:
@@ -408,6 +415,8 @@ def _check_workspace_rows(data: Any, agent_ids: set[str] | None, errors: list[st
                 raise ValueError("archived 必须是布尔值")
             if pid == DEFAULT_ID and row.get("archived"):
                 raise ValueError("默认项目不能归档")
+            if "scene" in row:
+                scenes.checked(row["scene"])
             members = row.get("collaborators")
             if not isinstance(members, list) or any(not isinstance(member, str) for member in members):
                 raise ValueError("collaborators 必须是字符串数组")
@@ -551,7 +560,7 @@ def _load_project_meta_lockfree(root: Path, project_id: str) -> dict[str, Any]:
 
 
 def _scan_project_messages_lockfree(root: Path, project_id: str) -> list[dict[str, Any]]:
-    """无锁通过 O_NOFOLLOW 目录 fd 链扫描 inbox/*/*.json，过滤并排序属于目标项目的留言。"""
+    """无锁通过 O_NOFOLLOW 目录 fd 链扫描两代收件箱文件，过滤并排序属于目标项目的留言。"""
     from collab import runners, schema
 
     no_follow = getattr(os, "O_NOFOLLOW", 0)
@@ -569,7 +578,7 @@ def _scan_project_messages_lockfree(root: Path, project_id: str) -> list[dict[st
                     continue
                 try:
                     msg_names = sorted(
-                        name for name in os.listdir(sub_fd) if name.endswith(".json") and not name.endswith(".tmp.json")
+                        name for name in os.listdir(sub_fd) if registry.inbox_filename(name)
                     )
                     for fname in msg_names:
                         try:
@@ -633,6 +642,8 @@ def render_project_summary_md(
 
     by_id = {str(m["id"]): m for m in messages if m.get("id")}
     accept_reviews = schema.initiator_accepts_by_call(messages)
+    from collab import decisions
+    by_round = decisions.by_run(messages)
     reviews_by_call: dict[str, list[dict[str, Any]]] = {}
     replies_by_review: dict[str, list[dict[str, Any]]] = {}
     for m in messages:
@@ -668,6 +679,9 @@ def render_project_summary_md(
         managed_runs = [r for r in runs if r.get("managed")]
 
         revs = reviews_by_call.get(cid, [])
+        if "plan" in call_blk:
+            latest_review = by_round.get((cid, (schema.get_run_record(m) or {}).get("run_id")))
+            revs = [latest_review] if latest_review else []
         revs.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("id") or "")))
         latest_verdict = str((revs[-1].get("review") or {}).get("verdict") or "") if revs else None
         rep_cnt = sum(len(replies_by_review.get(str(rv.get("id") or ""), [])) for rv in revs)
@@ -679,6 +693,8 @@ def render_project_summary_md(
 
         if st in (None, "", "open", "pending") and dmode == "manual":
             action = f"运行：`collab run {cid}`" if call_blk.get("cli") else "由收件人处理"
+            if "plan" in call_blk:
+                action = f"本机确认：`collab scene inspect {cid}`"
             wt_tag = _worktree_tag(m.get("worktree"), private=private, enabled=wt_enabled)
             manual_lines.append(f"- `[{privacy_label}手动·待推进]` `{cid}` ({frm} -> {to}) {subj}{wt_tag} | {action}")
 
@@ -688,7 +704,11 @@ def render_project_summary_md(
                 is_latest = run is managed_runs[-1]
                 dstate = schema.project_delivery_state(m, run, accept_reviews=accept_reviews.get(cid, ()))
                 rst = str(run.get("status") or st)
-                status_tag = _tag(rst, run.get("exit_code"))
+                if "plan" in call_blk:
+                    decision = by_round.get((cid, rid))
+                    status_tag = rst + (" · " + decision["review"]["verdict"] if decision else "")
+                else:
+                    status_tag = _tag(rst, run.get("exit_code"))
                 snap = str(run.get("snapshot_id") or "-")
                 rsummary = "" if private else runners._redact_summary(str(run.get("summary") or ""))
                 fin = str(run.get("finished_at") or m.get("finished_at") or m.get("created_at") or "")

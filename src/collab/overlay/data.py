@@ -169,6 +169,8 @@ def build_messages_payload(
         all_msgs = [item for item in all_msgs if projects.project_of(item) == project]
     by_id = {m["id"]: m for m in all_msgs}
     latest_verdicts = mail._latest_verdicts_by_call(all_msgs)
+    from collab import decisions
+    round_reviews = decisions.by_run(all_msgs)
     accept_reviews = schema.initiator_accepts_by_call(all_msgs)
     matching_ids = {
         item["id"] for item in all_msgs
@@ -202,6 +204,8 @@ def build_messages_payload(
     recent_deliveries_rows: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
 
     def _compact_run(msg: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
+        delivery = run.get("delivery")
+        review = round_reviews.get((msg["id"], run.get("run_id")))
         dstate = schema.project_delivery_state(msg, run, accept_reviews=accept_reviews.get(msg["id"], ()))
         r_started = run.get("started_at") or msg.get("started_at")
         r_finished = run.get("finished_at") or msg.get("finished_at")
@@ -241,6 +245,10 @@ def build_messages_payload(
             "acked_at": acked_at,
             "acked_by": acked_by,
             "worktree": _compact_worktree(run.get("worktree")),
+            **({"delivery_id": delivery["delivery_id"], "manifest_digest": delivery["manifest_digest"],
+                "verdict": review["review"]["verdict"] if review else None} if delivery else {}),
+            **({"revision": run["plan"].get("revision", 1), "shot": run["plan"].get("shot"),
+                "plan_id": run["plan"]["plan_id"]} if run.get("plan") else {}),
         }
 
     for m in all_msgs:
@@ -270,7 +278,7 @@ def build_messages_payload(
                     "to": m["to"],
                     "cli": cblk.get("cli") or "",
                     "superseded": not is_latest,
-                    "followup_activity": act,
+                    "followup_activity": dict(act, latest_verdict=cr.get("verdict")) if "plan" in cblk else act,
                     **cr,
                 }
                 fin = str(cr.get("finished_at") or m.get("created_at") or "")
@@ -360,6 +368,8 @@ def build_messages_payload(
             entry["state"] = state
             entry["raw_status"] = item.get("status")
             entry["cli"] = call_block.get("cli") or ""
+            if "plan" in call_block:
+                entry["plan"] = call_block["plan"]
             entry["model"] = call_block.get("model")
             entry["mode"] = call_block.get("mode")
             entry["sandbox"] = call_block.get("sandbox")
@@ -368,10 +378,9 @@ def build_messages_payload(
             entry["duration_sec"] = duration_sec
             entry["exit_code"] = item.get("exit_code") if isinstance(item.get("exit_code"), int) else None
             entry["has_input"] = bool(call_block.get("input_path"))
-            entry["has_output"] = bool(call_block.get("output_path"))
-            entry["output_exists"] = bool(
-                call_block.get("output_path") and Path(str(call_block["output_path"])).is_file()
-            )
+            output_path = schema.output_for_run(root, item)
+            entry["has_output"] = bool(output_path)
+            entry["output_exists"] = bool(output_path and Path(output_path).is_file())
             entry["has_error_tail"] = bool(item.get("stderr_tail"))
             entry["tokens_used"] = _parse_codex_tokens(item.get("stderr_tail"))
             entry["dispatch_mode"] = schema.normalize_dispatch_mode(call_block.get("dispatch_mode"))
@@ -422,6 +431,8 @@ def build_messages_payload(
             tid = rev.get("target_id") or ""
             target = by_id.get(tid)
             entry["verdict"] = rev.get("verdict") or ""
+            if "run_id" in rev:
+                entry["run_id"] = rev["run_id"]
             entry["comment"] = rev.get("comment") or ""
             entry["target_id"] = tid
             entry["target_short_id"] = tid[-8:] if tid else ""
@@ -451,10 +462,11 @@ def build_messages_payload(
             dur_val = rep.get("duration_sec")
             entry["duration_sec"] = dur_val if isinstance(dur_val, int) and not isinstance(dur_val, bool) else None
             act = followup_activity.get(tid, {"reviews": 0, "replies": 0, "latest_verdict": None})
-            comp = schema.project_completion_state(rep_status, act.get("latest_verdict"))
+            verdict = mail._latest_verdict_for(item, latest_verdicts)
+            comp = schema.project_completion_state(rep_status, verdict)
             entry["is_timeout"] = schema.is_timeout_error(rep_status, entry["exit_code"])
             entry["completion_state"] = comp
-            entry["target_latest_verdict"] = act.get("latest_verdict")
+            entry["target_latest_verdict"] = verdict
             entry["target_accepted_partial"] = comp == "partial"
             entry["state_label"] = (
                 _error_state_label(entry["exit_code"], entry["duration_sec"])
@@ -666,7 +678,7 @@ def read_safe_preview(
         # 历史未托管工单无 runs 清单时兼容回退到 output
         slot = "output"
 
-    raw_path = call_block.get("input_path" if slot == "input" else "output_path")
+    raw_path = call_block.get("input_path") if slot == "input" else schema.output_for_run(root, message, run_id)
     if not isinstance(raw_path, str) or not raw_path.strip():
         return {"ok": False, "available": False, "reason": "路径未记录", "text": ""}
     # 只有任务文件放宽到用户主目录；产出仍然只读协作目录内的文件

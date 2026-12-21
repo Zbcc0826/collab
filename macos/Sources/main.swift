@@ -1,15 +1,17 @@
 import AppKit
 import Foundation
 import WebKit
+import UniformTypeIdentifiers
 
-let appBundleID = ProcessInfo.processInfo.environment["COLLAB_BUNDLE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+let previewPort = Bundle.main.object(forInfoDictionaryKey: "CollabPreviewPort") as? Int
+let appBundleID = (previewPort == nil ? ProcessInfo.processInfo.environment["COLLAB_BUNDLE_ID"] : nil)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     ?? Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     ?? "io.github.collab.overlay"
-let launchAgentLabel = ProcessInfo.processInfo.environment["COLLAB_LAUNCH_LABEL"]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+let launchAgentLabel = (previewPort == nil ? ProcessInfo.processInfo.environment["COLLAB_LAUNCH_LABEL"] : nil)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     ?? appBundleID
-let defaultPort = Int(ProcessInfo.processInfo.environment["COLLAB_OVERLAY_PORT"] ?? "") ?? 18790
+let defaultPort = previewPort ?? Int(ProcessInfo.processInfo.environment["COLLAB_OVERLAY_PORT"] ?? "") ?? 18790
 let workspaceRoot: String = {
-    if let envRoot = ProcessInfo.processInfo.environment["COLLAB_ROOT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+    if previewPort == nil, let envRoot = ProcessInfo.processInfo.environment["COLLAB_ROOT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
        !envRoot.isEmpty {
         return envRoot
     }
@@ -18,6 +20,9 @@ let workspaceRoot: String = {
     let grandParent = parent.deletingLastPathComponent()
     if bundleURL.pathExtension == "app", parent.lastPathComponent == "build", grandParent.lastPathComponent == "macos" {
         return grandParent.deletingLastPathComponent().path
+    }
+    if previewPort != nil {
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/collab/preview").path
     }
     return FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".local/share/collab/workspace")
@@ -252,6 +257,7 @@ final class CollabBackend {
     private var consecutiveCrashCount = 0
     private var waiters: [() -> Void] = []
     var onRecovered: (() -> Void)?
+    var onUnavailable: (() -> Void)?
     let port: Int
 
     init(port: Int) {
@@ -306,7 +312,7 @@ final class CollabBackend {
                 DispatchQueue.main.async { completion(false) }
                 return
             }
-            var ok = true
+            var ok = false
             if let data,
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let srvWs = obj["workspace"] as? String {
@@ -337,6 +343,15 @@ final class CollabBackend {
         proc.currentDirectoryURL = URL(fileURLWithPath: workspaceRoot)
         var env = ProcessInfo.processInfo.environment
         env["COLLAB_ROOT"] = workspaceRoot
+        if previewPort != nil {
+            env["COLLAB_OVERLAY_PORT"] = String(port)
+            env["COLLAB_CODEX_SESSIONS_DIR"] = (workspaceRoot as NSString).appendingPathComponent(".preview-sessions")
+            env["COLLAB_CODEX_PROBE"] = "0"
+            env["COLLAB_AGY_LIVE_QUOTA_DISABLE"] = "1"
+            if let mediaBin = Bundle.main.object(forInfoDictionaryKey: "CollabMediaBin") as? String {
+                env["COLLAB_MEDIA_BIN"] = mediaBin
+            }
+        }
         let stdPrefix = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.local/bin:/opt/homebrew/bin:/usr/local/bin"
         if let curPath = env["PATH"], !curPath.isEmpty {
             env["PATH"] = "\(stdPrefix):\(curPath)"
@@ -390,7 +405,10 @@ final class CollabBackend {
                 self.consecutiveCrashCount = 0
                 self.finishEnsure()
             } else if retries <= 0 {
-                self.finishEnsure()
+                // 不把占用同端口的其他工作区载入本窗口。
+                self.ensureAttempt = nil
+                self.waiters.removeAll()
+                self.onUnavailable?()
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
                     self?.waitUntilAlive(retries: retries - 1, attempt: attempt)
@@ -413,7 +431,7 @@ final class CollabBackend {
 
 // MARK: - AppDelegate
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var showHideItem: NSMenuItem!
     var collapseItem: NSMenuItem!
@@ -463,6 +481,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
         backend.onRecovered = { [weak self] in
             self?.loadOverlayURL()
+        }
+        backend.onUnavailable = { [weak self] in
+            self?.webView.loadHTMLString(
+                "<p style='font:14px -apple-system;padding:18px;color:#344e69'>未连上当前工作区，请检查本机端口，再从菜单栏重新加载。</p>",
+                baseURL: nil)
         }
 
         reopenObserver = DistributedNotificationCenter.default().addObserver(
@@ -529,6 +552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         webView = OverlayWebView(frame: NSRect(origin: .zero, size: initialRect.size), configuration: cfg)
         webView.autoresizingMask = [.width, .height]
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
 
         panel.gripRect = { [weak self] in
@@ -546,6 +570,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     func loadOverlayURL() {
         guard let url = URL(string: "http://127.0.0.1:\(defaultPort)/?desktop=1") else { return }
         webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10))
+    }
+
+    private func localOverlayURL(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        return url.scheme == "http" && url.host == "127.0.0.1" && url.port == defaultPort
+    }
+
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        guard frame.isMainFrame, localOverlayURL(frame.request.url) else { completionHandler(nil); return }
+        let chooser = NSOpenPanel()
+        chooser.allowedContentTypes = [.mpeg4Movie]
+        chooser.allowsMultipleSelection = false
+        chooser.canChooseDirectories = false
+        chooser.message = "选择仅在本机读取参数的 MP4，最大 8 MiB"
+        chooser.beginSheetModal(for: panel) { result in
+            completionHandler(result == .OK ? chooser.urls : nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if action.request.url?.absoluteString == "about:blank" { decisionHandler(.allow); return }
+        guard let url = action.request.url, localOverlayURL(url) else { decisionHandler(.cancel); return }
+        if action.shouldPerformDownload {
+            decisionHandler(url.path == "/api/scene-file" ? .download : .cancel)
+        } else {
+            decisionHandler(url.path == "/" || url.path == "/index.html" ? .allow : .cancel)
+        }
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        guard localOverlayURL(response.url), response.url?.path == "/api/scene-file",
+              response.mimeType == "application/zip",
+              suggestedFilename.range(of: #"^dlv_[0-9a-f]{32}\.zip$"#, options: .regularExpression) != nil
+        else { completionHandler(nil); return }
+        let chooser = NSSavePanel()
+        chooser.allowedContentTypes = [.zip]
+        chooser.nameFieldStringValue = suggestedFilename
+        chooser.message = "将本轮交付包存为新文件"
+        chooser.beginSheetModal(for: panel) { result in
+            guard result == .OK, let url = chooser.url else { completionHandler(nil); return }
+            guard !FileManager.default.fileExists(atPath: url.path) else {
+                completionHandler(nil)
+                let alert = NSAlert()
+                alert.messageText = "文件已存在，请换一个名称重新下载。"
+                alert.beginSheetModal(for: self.panel)
+                return
+            }
+            completionHandler(url)
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -861,7 +941,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let menu = NSMenu()
         menu.delegate = self
 
-        let header = NSMenuItem(title: "Collab 协作台浮层", action: nil, keyEquivalent: "")
+        let header = NSMenuItem(title: previewPort == nil ? "Collab 协作台浮层" : "Collab 1.0 · 本机预览",
+                                action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         menu.addItem(.separator())
@@ -870,6 +951,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         collapseItem = addItem("折叠为悬浮胶囊", #selector(toggleCollapse), menu)
         alwaysOnTopItem = addItem("始终置顶（跨桌面）", #selector(toggleAlwaysOnTop), menu)
         launchAtLoginItem = addItem("开机自启", #selector(toggleLaunchAtLogin), menu)
+        launchAtLoginItem.isHidden = previewPort != nil
         menu.addItem(.separator())
 
         let opRoot = NSMenuItem(title: "窗口透明度", action: nil, keyEquivalent: "")

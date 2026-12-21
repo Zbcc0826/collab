@@ -6,9 +6,9 @@
 
 Collab 是一个放在本机文件系统里的协作收件箱，让不同的 AI 编程 Agent 互相派活。Codex CLI、Cursor CLI、Antigravity、Claude，或任意命令行工具和 HTTP 模型，都可以把任务投到对方的收件箱，执行、读取结果并评审。所有数据都是本机上的 JSON 文件。
 
-- **零运行时依赖**：只用 Python 标准库，需要 Python 3.9 或更高版本。
-- **支持平台**：macOS 和 Linux。暂不支持 Windows 环境。
-- **当前状态**：早期版本（0.1.x），命令和文件格式仍可能调整，见[变更记录](CHANGELOG.md)。
+- **基础协作**使用 Python 3.9 或更高版本的标准库，支持 macOS 和 Linux。
+- **开发预览**提供[本机场景和逐轮验收](docs/local-scenes.zh-CN.md)。空白项目可以直接派人工单，视频项目可选接入本机 FFmpeg 与 ffprobe。建议用独立工作区试用。
+- **当前发布版本**和变动见[变更记录](CHANGELOG.md)。
 
 <p align="center">
   <img src="docs/assets/collab-comic.png" alt="《谁寄了这封“已完成”？》—— Collab 多 Agent 协作一页漫画" width="640">

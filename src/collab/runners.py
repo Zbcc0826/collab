@@ -1133,6 +1133,9 @@ def execute_call(
     sleeper: Sleeper = time.sleep,
 ) -> tuple[int, str, str]:
     """执行 call，返回退出码、标准输出和标准错误。"""
+    from collab import scenes
+    if "plan" in call or "intent" in call or call.get("cli") == scenes.SCENE_CLI:
+        raise ValueError("受限动作不可通过通用执行器运行")
     cli = call.get("cli")
     if cli is None:
         raise ValueError(_NO_RUNNER_ERROR)
@@ -1548,7 +1551,11 @@ def _deliver_report_safe(
             "project": proj_id,
             "report": report_payload,
         }
-        posted = schema.post_message(root, raw_report)
+        if "plan" in call_block:
+            report_payload["output_path"] = ""
+            posted = schema.post_message(root, raw_report, runner_report=True)
+        else:
+            posted = schema.post_message(root, raw_report)
         return str(posted["id"]), "delivered"
     except Exception:
         return None, "failed"
@@ -1564,6 +1571,7 @@ def _trim_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if excess > 0 and not (
             row.get("status") in ("starting", "running", "cancelling")
             or isinstance(row.get("worktree"), dict)
+            or isinstance(row.get("delivery"), dict)
             or (
                 row.get("managed")
                 and row.get("status") in schema.TERMINAL_STATUSES
@@ -1636,6 +1644,7 @@ def preclaim_run(
     starting_ttl_sec: float = DEFAULT_STARTING_TTL_SEC,
     mode: str = "detached_worker",
     require_expected_run_id: bool = False,
+    approve_plan: str | None = None,
 ) -> dict[str, Any]:
     """在 .state.lock 内为本轮写入带期限的 starting 占位；registry/availability 检查严格在锁外完成。"""
     if idempotency_key is not None:
@@ -1646,6 +1655,16 @@ def preclaim_run(
         expected_run_id = schema.validate_run_id(expected_run_id)
 
     path, observed = schema.find_message(root, message_id)
+    scene_call = "plan" in (observed.get("call") or {})
+    if scene_call:
+        from collab import plans
+        managed = True
+        require_expected_run_id = True
+        replay = observed.get("idempotency_keys") or {}
+        if not (idempotency_key and isinstance(replay, dict) and isinstance(replay.get(idempotency_key), str)):
+            plans.preflight(root, observed, approve_plan)
+    elif approve_plan is not None:
+        raise ValueError("不能用场景计划授权其他工单")
     if observed.get("kind") == "call" and isinstance(observed.get("call"), dict):
         obs_call = observed["call"]
         if obs_call.get("cli") is None:
@@ -1657,6 +1676,7 @@ def preclaim_run(
     avail: dict[str, Any] | None = None
     if (
         not force
+        and not scene_call
         and observed.get("kind") == "call"
         and observed.get("status") not in ("starting", "running", "cancelling", "cancelled")
     ):
@@ -1683,8 +1703,14 @@ def preclaim_run(
                     "message": dict(msg),
                 }
 
+        if scene_call and (not approve_plan or approve_plan != call.get("plan", {}).get("plan_id")):
+            raise RunConflict("执行计划已变更，请重新核对")
         if reject_manual and schema.normalize_dispatch_mode(call.get("dispatch_mode")) == "manual":
             raise ManualDispatchError()
+        if call != observed.get("call") or proj_id != projects.project_of(observed):
+            raise RunConflict("工单已变更，请重新核对")
+        if scene_call and msg.get("runs") and (not force or not expected_run_id):
+            raise RunConflict("场景重跑需显式确认并指定上一轮 expected_run_id")
 
         schema.require_under_home(Path(call["input_path"]))
         output = schema.require_under_home(Path(call["output_path"]))
@@ -1745,6 +1771,7 @@ def preclaim_run(
                 "run_id": run_id,
                 "mode": mode,
                 "managed": bool(managed),
+                **({"approved_plan": approve_plan, "approved_at": now_local, "plan": call["plan"]} if scene_call else {}),
                 "status": "starting",
                 "created_at": now_local,
                 "started_at": None,
@@ -1776,7 +1803,7 @@ def preclaim_run(
             raw_idem = msg.get("idempotency_keys")
             idem_map = dict(raw_idem) if isinstance(raw_idem, dict) else {}
             idem_map[idempotency_key] = run_id
-            while len(idem_map) > MAX_IDEMPOTENCY_KEYS:
+            while not scene_call and len(idem_map) > MAX_IDEMPOTENCY_KEYS:
                 oldest_key = next(iter(idem_map))
                 idem_map.pop(oldest_key, None)
             msg["idempotency_keys"] = idem_map
@@ -1858,6 +1885,7 @@ def run_saved(
     managed: bool = False,
     reject_manual: bool = False,
     require_expected_run_id: bool = False,
+    approve_plan: str | None = None,
 ) -> dict[str, Any]:
     """执行一条已投递的 call（统一预占位 -> 认领 -> 不可变产物与终态提交），并回写状态。"""
     from collab import worktrees
@@ -1873,6 +1901,7 @@ def run_saved(
             reject_manual=reject_manual,
             mode="foreground",
             require_expected_run_id=require_expected_run_id,
+            approve_plan=approve_plan,
         )
         if claimed["reused"]:
             return claimed["message"]
@@ -1915,6 +1944,9 @@ def run_saved(
         wt_meta = None
         try:
             exec_call = call
+            scene_files = None
+            if "plan" in call and call.get("worktree"):
+                raise ValueError("场景计划不允许创建工作树")
             if call.get("worktree"):
                 wt_meta = worktrees.create_worktree(
                     root, proj_id, message_id, claim_run_id, Path(call["cwd"]), base_ref=call.get("worktree_base"),
@@ -1927,16 +1959,15 @@ def run_saved(
                     detail=f"branch={wt_meta['branch']} path={wt_meta['path']}",
                 )
                 exec_call = dict(call, cwd=wt_meta["effective_cwd"])
-            code, stdout, stderr = execute_call(
-                exec_call,
-                root=root,
-                runner=runner,
-                api_complete=api_complete,
-                plan_complete=plan_complete,
-                clock=clock,
-                sleeper=sleeper,
-                run_state=run,
-            )
+            if "plan" in call:
+                from collab import plans
+                stdout, scene_files = plans.execute(root, msg, claim_run_id, run.active)
+                code, stderr = 0, ""
+            else:
+                code, stdout, stderr = execute_call(
+                    exec_call, root=root, runner=runner, api_complete=api_complete, plan_complete=plan_complete,
+                    clock=clock, sleeper=sleeper, run_state=run,
+                )
             if wt_meta is not None:
                 with suppress(Exception):
                     wt_meta = worktrees.inspect_worktree(wt_meta)
@@ -1962,7 +1993,15 @@ def run_saved(
                     if wt_meta is not None:
                         _sync_run_worktree(msg, claim_run_id, wt_meta)
                     if msg["status"] == "running":
-                        output.write_text(text, encoding="utf-8")
+                        if scene_files is None:
+                            output.write_text(text, encoding="utf-8")
+                        else:
+                            from collab import deliveries
+                            # 先在状态锁内确认本轮仍有效，再发布。中止或迟到的结果不能进入交付。
+                            artifact_info["delivery"] = deliveries.publish(
+                                root, proj_id, message_id, claim_run_id, call["plan"]["plan_id"], scene_files,
+                            )
+                            _atomic_write_rel_bytes(root, rel_dir[:-2], "output.txt", text.encode())
                         finished_at = schema.now_iso()
                         msg.update(
                             status=candidate_status,
@@ -2094,7 +2133,7 @@ def run_saved(
                 code=type(exc).__name__,
                 detail=str(exc),
             )
-            if final_status == "error" and target_agent:
+            if final_status == "error" and target_agent and "plan" not in call:
                 availability.record_quota_error_if_detected(root, target_agent, stderr=str(exc))
             if not no_feedback and final_err_msg is not None and final_status in schema.REPORT_STATUSES:
                 report_id, delivery_state = _deliver_report_safe(
@@ -2174,6 +2213,7 @@ def start_detached_run(
     idempotency_key: str | None = None,
     no_feedback: bool = False,
     require_expected_run_id: bool = False,
+    approve_plan: str | None = None,
     handshake_timeout_sec: float = DEFAULT_HANDSHAKE_TIMEOUT_SEC,
     starting_ttl_sec: float = DEFAULT_STARTING_TTL_SEC,
     clock: Clock = time.monotonic,
@@ -2192,6 +2232,7 @@ def start_detached_run(
         starting_ttl_sec=starting_ttl_sec,
         mode="detached_worker",
         require_expected_run_id=require_expected_run_id,
+        approve_plan=approve_plan,
     )
     run_id = str(claimed["run_id"])
     path: Path = claimed["path"]

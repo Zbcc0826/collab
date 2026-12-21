@@ -6,6 +6,13 @@ All notable changes to Collab are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Local preview / 本机预览
+
+- An opt-in video or blank preset controls which tools appear when posting a task. Each action needs a separate local confirmation. Existing projects keep their previous behavior.
+- 可选视频和空白预设。逐单核对输入、执行步骤和工具版本。支持媒体探测、CPU 样片合成、独立复建和同帧审片。
+- Attach each manifest and verdict to one run. An earlier report, a receipt or a retry cannot approve a newer delivery. See the [preview guide](docs/local-scenes.zh-CN.md) for workspace compatibility.
+- 文件按轮次保存，查收和通过分开记录。旧客户端跳过新式工单及其回执、验收和回应。
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
