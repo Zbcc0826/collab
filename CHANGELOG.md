@@ -6,16 +6,28 @@ All notable changes to Collab are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
+### Added
+
+- **Call threads** group reports, reviews, replies and linked follow-up calls. Expand a Call to inspect past runs and their deliveries, including retries after timeouts. Threads stay open as the feed refreshes.
+- **Call 分组**默认折叠。点击 Call 可查看回执、评审、回复和明确关联的后续工单，也可以逐轮查看超时重跑的交付结果。刷新时保留展开状态。
+
 ### Changed
 
-- macOS overlay: clicking an agent avatar on the collapsed pill now grows the window toward the expand direction and shows only the quota panel. Clicking outside it (including other apps), clicking the same avatar again, pressing Esc, or clicking × returns to the pill. 收起状态点头像：窗口朝展开方向长出，只显示用量窗；点窗外、再点同一头像、按 Esc 或点 × 收回胶囊。
-
-- Overlay: messages from before today now show the date next to the time (`12-14 13:32:41`; the year is added for earlier years). 今天之前的消息在时间前显示日期，跨年再加年份。
+- The macOS pill rotates status counts every five seconds. Scroll across the pill to reach every agent, then click an avatar to open its quota panel without expanding the feed. Press Esc or click outside to return.
+- macOS 胶囊每 5 秒轮换任务状态。横向滚动可查看全部通道，点击头像可单独打开用量窗，按 Esc 或点击窗外即可收回。
+- The HUD uses a lighter layout with clearer status labels. Stale quotas use amber bars. Older messages show the date alongside the time.
+- 浮窗更新了浅色布局和状态标签。过期额度条改为琥珀色，今天以前的消息显示日期。
+- The CLI, MCP server, Python package and macOS build now share one version number.
+- 命令行、MCP 服务、Python 包和 macOS 构建统一使用同一版本号。
 
 ### Fixed
 
-- Overlay: long tags such as the worktree branch badge are now truncated inside the card at narrow widths; the full branch name is in the tooltip. 窄窗口下长标签（如 Worktree 分支标记）在卡片内省略，完整分支名见悬停提示。
-- macOS overlay: expanding from the pill now lands on the newest message instead of the middle of the feed. 从胶囊展开后落到最新一条消息。
+- Keep the title within reach when dragging the macOS window across screen edges. Expanding the pill returns to the latest activity.
+- 修复 macOS 浮窗拖拽时标题栏可能移出屏幕的问题。从胶囊展开后定位到最近的活动。
+- Preserve horizontal scroll position on refresh and keep long tags inside narrow cards. Hover over a clipped branch name to read it in full.
+- 刷新时保留头像栏的横向滚动位置。窄窗里的长标签不再撑出卡片，悬停可查看完整分支名。
 
 ## [0.1.0] - 2026-12-14
 
@@ -53,5 +65,6 @@ First tagged release. 首个带版本标签的发布。
 - CLI messages and the HUD are in Chinese only.
 - Integrations with Cursor, Codex, and Antigravity are experimental.
 
-[Unreleased]: https://github.com/Zbcc0826/collab/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Zbcc0826/collab/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Zbcc0826/collab/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Zbcc0826/collab/releases/tag/v0.1.0

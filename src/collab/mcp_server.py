@@ -26,10 +26,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from collab import adapters, availability, helper_models, mail, projects, registry, runners, schema
+from collab import __version__, adapters, availability, helper_models, mail, projects, registry, runners, schema
 
 SERVER_NAME = "collab"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = __version__
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MAX_RPC_BYTES = 2 * 1024 * 1024

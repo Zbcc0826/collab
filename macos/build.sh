@@ -7,6 +7,8 @@ TMP_APP="build/.CollabOverlay.app.tmp"
 BUNDLE_ID="${COLLAB_BUNDLE_ID:-io.github.collab.overlay}"
 command -v swiftc >/dev/null || { echo "需要先安装 Xcode 命令行工具：xcode-select --install"; exit 1; }
 
+VERSION="$(PYTHONPATH=../src python3 -B -S -c 'from collab import __version__; print(__version__)')"
+
 mkdir -p build
 rm -rf "$TMP_APP"
 mkdir -p "$TMP_APP/Contents/MacOS" "$TMP_APP/Contents/Resources"
@@ -25,7 +27,8 @@ cat > "$TMP_APP/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>CollabOverlay</string>
   <key>CFBundleExecutable</key><string>CollabOverlay</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+  <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSAppTransportSecurity</key><dict>

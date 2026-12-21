@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
-from collab import adapters, cli, helper_models, mail, mcp_server, projects, registry, runners, schema
+from collab import __version__, adapters, cli, helper_models, mail, mcp_server, projects, registry, runners, schema
 from collab._test_http import loopback_http
 
 
@@ -105,6 +105,7 @@ class McpServerTests(unittest.TestCase):
         assert init_res is not None
         self.assertEqual(init_res["result"]["protocolVersion"], "2025-06-18")
         self.assertEqual(init_res["result"]["serverInfo"]["name"], "collab")
+        self.assertEqual(init_res["result"]["serverInfo"]["version"], __version__)
         self.assertIn("agy", init_res["result"]["instructions"])
         self.assertIn(str(self.root.resolve()), init_res["result"]["instructions"])
 
