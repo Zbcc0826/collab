@@ -12,6 +12,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -1059,19 +1060,59 @@ assert.match(makeChannelAvatar(codex).children[0].src, /^\/assets\/codex\.png\?v
         self.assertIn("input,textarea,[contenteditable]{-webkit-user-select:text;user-select:text}", style)
 
     def test_ui_double_click_title_toggles_collapse(self) -> None:
-        # 双击标题发 toggleCollapse 给 macOS 外壳；mousedown 判双击，避免被 performDrag 吞掉
+        # 等双击完成再收起，第二次按下时仍允许拖拽
         ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")
         self.assertIn("postMessage({ type: 'toggleCollapse' })", ui_text)
-        self.assertIn("if (e.detail >= 2 && e.target.closest('.brand')) {", ui_text)
+        self.assertNotIn("e.detail >= 2", ui_text)
+        self.assertIn("type: 'startDrag', x: e.clientX, y: e.clientY", ui_text)
         self.assertIn("document.querySelector('.brand').addEventListener('dblclick', toggleCollapseFromTitle);", ui_text)
         swift = (Path(overlay_data.__file__).resolve().parents[3] / "macos" / "Sources" / "main.swift")
         if swift.is_file():
             swift_text = swift.read_text(encoding="utf-8")
             self.assertIn('case "toggleCollapse":', swift_text)
+            self.assertNotIn('panel.performDrag(with:', swift_text)
+            self.assertIn('if panel.canToggleFromTitle', swift_text)
             # 展开记下胶囊原位、朝空间大的一侧长；收起时窗口未动就回原位，动过就贴最近的屏幕角
             for needle in ("pillFrameBeforeExpand = cur", "frameAfterExpand = panel.frame",
                            "let growUp = cur.midY < screenFrame.midY", "let nearBottom ="):
                 self.assertIn(needle, swift_text)
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swift"), "requires macOS Swift")
+    def test_mac_drag_keeps_the_title_reachable(self) -> None:
+        swift = Path(__file__).resolve().parents[2] / "macos" / "Sources" / "main.swift"
+        source = swift.read_text(encoding="utf-8")
+        drag = source[source.index("struct OverlayDrag {"):source.index("final class FloatingOverlayPanel")]
+        # 负坐标副屏，同时覆盖展开、胶囊，以及胶囊在用量窗右下角的情况。
+        script = "import AppKit\n" + drag + """
+let screen = NSRect(x: -1440, y: 24, width: 1440, height: 800)
+let start = NSPoint(x: -400, y: 600)
+let origin = NSPoint(x: -450, y: 100)
+for grip in [NSRect(x: 0, y: 582, width: 430, height: 38),
+             NSRect(x: 0, y: 10, width: 310, height: 38),
+             NSRect(x: 70, y: 10, width: 310, height: 38)] {
+    var drag = OverlayDrag(start: start, origin: origin)
+    func move(_ x: CGFloat, _ y: CGFloat) -> NSPoint? {
+        drag.update(to: NSPoint(x: start.x + x, y: start.y + y), grip: grip, screen: screen)
+    }
+    precondition(move(50, 50) == nil)
+    drag.enabled = true
+    precondition(move(2, 2) == nil)
+    precondition(move(10, -5) == NSPoint(x: -440, y: 95))
+    for dx in [-3000.0, 3000.0] {
+        for dy in [-2000.0, 2000.0] {
+            let pos = move(dx, dy)!
+            let title = NSRect(x: pos.x + grip.minX, y: pos.y + grip.minY, width: 96, height: 38)
+            precondition(screen.contains(title))
+        }
+    }
+    precondition(move(0, 0) == origin)
+}
+"""
+        with tempfile.TemporaryDirectory() as cache:
+            result = subprocess.run(
+                ["swift", "-module-cache-path", cache, "-"], input=script, capture_output=True, text=True, timeout=120
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_ui_collapsed_avatar_click_opens_quota_panel_via_shell(self) -> None:
         # 收起状态点头像：胶囊窗口放不下用量窗，由 macOS 外壳朝展开方向长出窗口后再打开；关闭时通知外壳缩回

@@ -171,9 +171,71 @@ final class LaunchAtLoginManager {
 
 // MARK: - Floating NSPanel & WKWebView
 
+// WebKit 只判断按下的位置能否拖动。位移始终相对同一次原生按下事件，
+// 不在异步回调中猜测当前事件，也不让鼠标跟踪循环吞掉抬起事件。
+struct OverlayDrag {
+    let start: NSPoint
+    let origin: NSPoint
+    var enabled = false
+    var moved = false
+
+    mutating func update(to point: NSPoint, grip: NSRect, screen: NSRect) -> NSPoint? {
+        guard enabled else { return nil }
+        let dx = point.x - start.x, dy = point.y - start.y
+        guard moved || hypot(dx, dy) >= 4 else { return nil }
+        moved = true
+        // 允许窗口部分跨屏，但始终留出可抓取的标题区域。用量窗打开时胶囊可能位于底角。
+        let width = min(96, grip.width)
+        return NSPoint(
+            x: min(max(origin.x + dx, screen.minX - grip.minX), screen.maxX - width - grip.minX),
+            y: min(max(origin.y + dy, screen.minY - grip.minY), screen.maxY - grip.maxY)
+        )
+    }
+}
+
 final class FloatingOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    var gripRect: () -> NSRect = { .zero }
+    private var drag: OverlayDrag?
+    private var lastWasDrag = false
+    private(set) var canToggleFromTitle = true
+
+    func enableDrag(x: Double, y: Double) {
+        guard let down = drag else { return }
+        // 丢弃已经松开或属于其他位置的迟到消息。网页坐标从左上角起算。
+        guard abs(down.start.x - down.origin.x - x) < 2,
+              abs(frame.height - (down.start.y - down.origin.y) - y) < 2 else { return }
+        drag?.enabled = true
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            canToggleFromTitle = !lastWasDrag || event.clickCount == 1
+            lastWasDrag = false
+            drag = OverlayDrag(start: convertPoint(toScreen: event.locationInWindow), origin: frame.origin)
+        case .leftMouseDragged, .leftMouseUp:
+            if let down = drag, down.enabled {
+                let point = convertPoint(toScreen: event.locationInWindow)
+                let grip = gripRect()
+                // 跨屏时跟随标题所在的屏幕，避免鼠标先过边界就把整个窗口拉过去。
+                let title = NSPoint(x: point.x - (down.start.x - down.origin.x) + grip.minX + 48,
+                                    y: point.y - (down.start.y - down.origin.y) + grip.midY)
+                let target = NSScreen.screens.first { $0.frame.contains(title) } ?? screen ?? NSScreen.main
+                if let visible = target?.visibleFrame,
+                   let next = drag?.update(to: point, grip: grip, screen: visible) {
+                    lastWasDrag = true
+                    canToggleFromTitle = false
+                    if frame.origin != next { setFrameOrigin(next) }
+                }
+            }
+            if event.type == .leftMouseUp { drag = nil }
+        default: break
+        }
+        super.sendEvent(event)
+    }
 }
 
 final class OverlayWebView: WKWebView {
@@ -469,6 +531,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         webView.navigationDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
 
+        panel.gripRect = { [weak self] in
+            guard let self else { return .zero }
+            let size = self.panel.frame.size
+            let width = self.quotaPanelOpen ? self.pillSize.width : size.width
+            let x = self.quotaPanelOpen && !self.quotaGrowRight ? size.width - width : 0
+            let top = self.quotaPanelOpen && self.quotaGrowUp ? self.pillSize.height : size.height
+            return NSRect(x: x, y: top - 38, width: width, height: 38)
+        }
         panel.contentView = webView
         panel.orderFront(nil)
     }
@@ -503,11 +573,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
         switch type {
         case "startDrag":
-            if let event = NSApp.currentEvent {
-                panel.performDrag(with: event)
+            if let x = dict["x"] as? Double, let y = dict["y"] as? Double {
+                panel.enableDrag(x: x, y: y)
             }
         case "toggleCollapse":
-            toggleCollapse()
+            if panel.canToggleFromTitle { toggleCollapse() }
         case "quotaPanel":
             if (dict["open"] as? Bool) == true {
                 openQuotaPanel()
@@ -582,7 +652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             next = clampToScreen(next, screenFrame)
             pillFrameBeforeExpand = nil
             frameAfterExpand = nil
-            panel.setFrame(next, display: true, animate: true)
+            panel.setFrame(next, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         } else {
             isCollapsed = false
             let w = min(max(expandedSize.width, 360), screenFrame.width - 16)
@@ -597,7 +667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             )
             let next = clampToScreen(raw, screenFrame)
             pillFrameBeforeExpand = cur
-            panel.setFrame(next, display: true, animate: true)
+            panel.setFrame(next, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
             // 取窗口实际落定的位置（最小尺寸等约束可能微调 next），用于收起时判断窗口是否被动过
             frameAfterExpand = panel.frame
         }

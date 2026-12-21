@@ -144,7 +144,7 @@ class OverlayRunScriptTests(unittest.TestCase):
         checked = subprocess.run([node, "--check", "-"], input=script, capture_output=True, text=True, timeout=10)
         self.assertEqual(checked.returncode, 0, checked.stderr)
         functions = "\n".join(re.search(rf"^  function {name}\(.*?^  }}", script, re.M | re.S)[0] for name in (
-            "addRunAction", "renderMessages",
+            "addRunAction", "groupMessages", "matchesFilter", "showMiniStatus", "renderMessages",
         ))
         harness = r"""
 const assert = require('node:assert/strict');
@@ -155,6 +155,7 @@ function el(tag, className, textContent) {
     replaceChildren() { this.children = []; },
     addEventListener(event, callback) { this[event] = callback; },
     setAttribute() {},
+    getBoundingClientRect() { return {top: 0, bottom: 0}; },
     get childElementCount() { return this.children.length; },
   };
 }
@@ -165,13 +166,16 @@ const document = { querySelector: () => null };
 const makeAvatar = () => el('div');
 const elapsedLabel = () => '';
 const runActions = new Map(), cancelErrors = new Map(), cancelRequests = new Set();
-const state = { recipients: new Set(), confirmMap: new Map() };
+const state = { openThreads: new Set(), recipients: new Set(), confirmMap: new Map() };
 let message;
 function draw(overrides = {}) {
   message = { kind: 'call', id: 'call', cli: 'codex', status: 'pending', ...overrides };
   renderMessages([message]);
 }
-const card = () => feed.children[0].children[1];
+const card = () => {
+  const content = feed.children[0].children[1];
+  return content.children.find(el => el.className === 'thread-body') || content;
+};
 const actions = () => card().children.find(node => node.className === 'm-acts').children;
 const run = () => actions().find(node => node.className.split(' ').includes('run'));
 const error = () => card().children.find(node => node.className === 'run-error').textContent;
@@ -203,6 +207,48 @@ async function fetchMessages() {
 }
 
 async function check() {
+  // Replies can precede the call in the viewer's lane, and reviews have replies of their own.
+  const root = {kind: 'call', project: 'a', id: 'a', subject: 'same', state: 'error',
+    created_at: '2026-01-01T10:00:00Z', runs: [{run_id:'first'}, {run_id:'second'}]};
+  const other = {...root, id:'b', state:'done', created_at:'2026-01-01T10:01:00Z'};
+  const report = {kind:'report', project:'a', id:'c', target_id:'a', created_at:'2026-01-01T10:02:00Z'};
+  const review = {...report, kind:'review', id:'d', created_at:'2026-01-01T10:03:00Z'};
+  const reply = {...review, kind:'reply', id:'e', target_id:'d', created_at:'2026-01-01T10:04:00Z'};
+  const retry = {...root, id:'f', relates_to:'c', runs:[], state:'running', created_at:'2026-01-01T10:05:00Z'};
+  const list = [reply, report, other, review, root, retry];
+  const groups = groupMessages(list);
+  assert.deepEqual(groups.map(g => g.root.id), ['b', 'a']);
+  assert.deepEqual(groups[1].children.map(m => m.id), ['c','d','e','f']);
+  assert.equal(groupMessages([root, {...report, project:'b'}]).length, 2);
+  assert.equal(groupMessages([report])[0].root, report);
+  assert.equal(groupMessages([{...root, relates_to:'b'}, {...other, relates_to:'a'}]).length, 2);
+  renderMessages(list);
+  const toggle = () => feed.children.at(-1).children[1].children.find(n => n.className === 'call-line').children[0];
+  const panel = () => feed.children.at(-1).children[1].children.find(n => n.className === 'thread-body');
+  assert.equal(toggle().textContent, 'Call · 3 轮 · 3 条回复');
+  assert.equal(panel().hidden, true);
+  toggle().click();
+  assert.equal(panel().hidden, false);
+  assert.equal(panel().children.filter(n => n.tag === 'article').length, 4);
+  assert.equal(nodes['mini-summary'].textContent, '运行 1');
+  showMiniStatus(true);
+  renderMessages(list);
+  assert.equal(nodes['mini-summary'].textContent, '完成 1');
+  assert.equal(panel().hidden, false);
+  showMiniStatus(true);
+  assert.equal(nodes['mini-summary'].textContent, '出错 1');
+  state.filters = {status: 'running'};
+  renderMessages(list);
+  assert.equal(feed.children.length, 1);
+  assert.equal(panel().children.filter(n => n.tag === 'article').length, 4);
+  toggle().click();
+  assert.equal(panel().hidden, true);
+  state.filters = {kind: 'report'};
+  renderMessages(list);
+  assert.equal(feed.children.length, 1);
+  assert.match(feed.children[0].className, /kind-report/);
+  state.filters = {};
+
   for (const status of ['pending', '', 'open']) {
     draw({ status });
     assert.equal(run().textContent, '执行');
@@ -276,3 +322,38 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
 """
         executed = subprocess.run([node, "-"], input=functions + harness, capture_output=True, text=True, timeout=10)
         self.assertEqual(executed.returncode, 0, executed.stderr)
+
+    def test_collapsed_channels_scroll_both_ways(self) -> None:
+        html = server.UI_HTML_PATH.read_text(encoding="utf-8")
+        self.assertNotRegex(html, r"\.collapsed [^{]*\.no-dual\s*\{[^}]*display:\s*none")
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("Node.js is required for overlay script tests")
+        start = html.index("  $('hud').addEventListener('wheel'")
+        end = html.index("  $('channels').addEventListener('keydown'", start)
+        harness = r"""
+const assert = require('node:assert/strict');
+let collapsed = true;
+const document = {body:{classList:{contains: () => collapsed}}};
+const box = {scrollWidth:240, clientWidth:150, scrollLeft:0};
+const hud = {addEventListener(type, fn) { this[type] = fn; }};
+const $ = id => id === 'hud' ? hud : box;
+function scroll(region, deltaX, deltaY, deltaMode = 0) {
+  let handled = false;
+  const target = {closest: selector => selector.includes(region)};
+  hud.wheel({target, deltaX, deltaY, deltaMode, preventDefault() { handled = true; }});
+  return [handled, box.scrollLeft];
+}
+"""
+        checks = r"""
+assert.deepEqual(scroll('#channels', 45, 1), [true, 45]);
+assert.deepEqual(scroll('#channels', -10, 0), [true, 35]);
+assert.deepEqual(scroll('#topbar', 0, -1, 1), [true, 19]);
+assert.deepEqual(scroll('#modal', 0, 50), [false, 19]);
+collapsed = false;
+assert.deepEqual(scroll('#feed', 0, -50), [false, 19]);
+assert.deepEqual(scroll('#channels', 0, -19), [true, 0]);
+"""
+        result = subprocess.run([node, "-"], input=harness + html[start:end] + checks,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)

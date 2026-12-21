@@ -301,7 +301,7 @@ class PickupScriptTests(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
         functions = "\n".join(re.search(rf"^  function {name}\(.*?^  }}", script, re.M | re.S)[0] for name in (
-            "renderMessages", "renderPickupBar", "fillQPop",
+            "groupMessages", "matchesFilter", "showMiniStatus", "renderMessages", "renderPickupBar", "fillQPop",
         ))
         harness = r"""
 const assert = require('node:assert/strict');
@@ -327,7 +327,7 @@ const elapsedLabel = () => '';
 function updateFilterBtn() {}
 function hideQPop() {}
 const state = {
-  recipients: new Set(), pickupCountsByFrom: {agy: 2}, pickupFromFilter: '',
+  openThreads: new Set(), recipients: new Set(), pickupCountsByFrom: {agy: 2}, pickupFromFilter: '',
   viewer: 'codex', confirmMap: new Map(),
 };
 const pending = {kind: 'call', from: 'agy', status: 'done', delivery_state: 'awaiting_pickup'};
