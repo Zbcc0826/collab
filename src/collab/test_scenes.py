@@ -132,6 +132,12 @@ class SceneTests(SceneCase):
         self.assertEqual(schema.message_path(self.root, ordinary).suffix, ".json")
         rows = schema.list_messages(self.root, project="studio")
         self.assertEqual(len(rows), 5)
+        hud = data.build_messages_payload(self.root, project="studio")
+        self.assertEqual(hud["pickup_counts_by_from"], {"agy": 1})
+        self.assertEqual(hud["pending_pickups"][0]["round_number"], 1)
+        self.assertEqual(hud["pending_pickups"][0]["run_id"], before["runs"][0]["run_id"])
+        queue = mcp_server.collect_delivery_views(self.root, caller="agy", is_locked=True)
+        self.assertEqual([row["run_id"] for row in queue["pending_pickups"]], [before["runs"][0]["run_id"]])
         for m in rows:
             if m["id"] == ordinary["id"]:
                 continue

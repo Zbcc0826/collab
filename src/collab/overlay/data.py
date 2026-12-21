@@ -265,7 +265,7 @@ def build_messages_payload(
         managed_runs = [r for r in runs if r.get("managed")]
         act = followup_activity.get(m["id"], {"reviews": 0, "replies": 0, "latest_verdict": None})
         if managed_runs:
-            for r in managed_runs:
+            for index, r in enumerate(managed_runs, 1):
                 cr = _compact_run(m, r)
                 dstate = cr["delivery_state"]
                 is_latest = r is managed_runs[-1]
@@ -277,13 +277,14 @@ def build_messages_payload(
                     "from": m["from"],
                     "to": m["to"],
                     "cli": cblk.get("cli") or "",
-                    "superseded": not is_latest,
+                    "superseded": not is_latest and "plan" not in cblk,
+                    **({"round_number": index} if "plan" in cblk else {}),
                     "followup_activity": dict(act, latest_verdict=cr.get("verdict")) if "plan" in cblk else act,
                     **cr,
                 }
                 fin = str(cr.get("finished_at") or m.get("created_at") or "")
                 key = (fin, m["id"], str(cr.get("run_id") or ""))
-                if is_latest and dstate == "awaiting_pickup" and m["id"] in matching_ids:
+                if (is_latest or "plan" in cblk) and dstate == "awaiting_pickup" and m["id"] in matching_ids:
                     pickup_counts_by_from[m["from"]] = pickup_counts_by_from.get(m["from"], 0) + 1
                     pending_pickups_rows.append((key, brief))
                 elif dstate in ("running_async", "picked_up"):
@@ -404,6 +405,8 @@ def build_messages_payload(
             entry["run_id"] = latest_run["run_id"] if latest_run else None
             entry["snapshot_id"] = latest_run["snapshot_id"] if latest_run else None
             entry["delivery_state"] = latest_run["delivery_state"] if latest_run else "none"
+            if "plan" in call_block:
+                entry["pending_count"] = sum(r["delivery_state"] == "awaiting_pickup" for r in compact_runs)
             entry["delivery_label"] = latest_run["delivery_label"] if latest_run else ""
             entry["acked_at"] = latest_run["acked_at"] if latest_run else item.get("followup_acked_at")
             entry["acked_by"] = latest_run["acked_by"] if latest_run else item.get("followup_acked_by")

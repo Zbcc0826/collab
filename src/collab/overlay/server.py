@@ -206,8 +206,10 @@ def make_handler_class(
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
+            # 关闭浮窗或切换页面时，客户端可能已丢弃在途的轮询，不能再发送第二次响应。
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.end_headers()
+                self.wfile.write(body)
 
         def _send_json(self, code: int, obj: dict[str, Any]) -> None:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")

@@ -727,7 +727,7 @@ def collect_delivery_views(
                         msg_id,
                         str(run.get("run_id") or ""),
                     )
-                    if is_latest and state == "awaiting_pickup":
+                    if (is_latest or "plan" in (msg.get("call") or {})) and state == "awaiting_pickup":
                         pending_rows.append((key, brief))
                     recent_rows.append((key, brief))
                 elif is_latest and state == "running_async":

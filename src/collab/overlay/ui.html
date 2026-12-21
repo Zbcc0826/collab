@@ -1144,7 +1144,7 @@ button:enabled:active{transform:scale(.96)}
       hideQPop();
     }
     if (e.key !== 'Tab' || !$('modal').classList.contains('open')) return;
-    const buttons = [...$('modal').querySelectorAll('button:enabled,input:enabled,select:enabled,textarea:enabled,[tabindex="0"]')].filter(b => b.getClientRects().length);
+    const buttons = [...$('modal').querySelectorAll('button:enabled,input:enabled,select:enabled,textarea:enabled,a[href],summary,video[controls],[tabindex="0"]')].filter(b => b.getClientRects().length);
     const start = buttons[0], end = buttons[buttons.length - 1];
     if (document.activeElement === (e.shiftKey ? start : end) || !$('modal').contains(document.activeElement)) {
       e.preventDefault();
@@ -2149,6 +2149,7 @@ button:enabled:active{transform:scale(.96)}
       let dTag = d.status || '终态';
       if (d.delivery_state === 'picked_up') dTag = '已查收';
       else if (d.delivery_state === 'awaiting_pickup') dTag = d.superseded ? '历史轮次' : `待${d.from}查收`;
+      if (d.round_number) dTag='第 '+d.round_number+' 轮 · '+(verdictLabels[d.verdict]||dTag);
       const act = d.followup_activity || {};
       const actTxt = (act.reviews || act.replies) ? ` · 评${act.reviews || 0}/回${act.replies || 0}` : '';
       row.append(el('span', 'rbar-meta', `[${dTag}] ${d.from} → ${d.to} · ${d.subject || d.short_id}${actTxt}`));
@@ -2277,7 +2278,12 @@ button:enabled:active{transform:scale(.96)}
           return roots.get(start) || start;
         }
         trail.add(m);
-        const parent = byId.get(m.target_id || m.relates_to);
+        let parent = byId.get(m.target_id || m.relates_to);
+        if (!m.target_id && !m.relates_to && m.plan?.action==='video.verify') {
+          const ref=m.plan.source, source=byId.get(ref?.call_id);
+          if (source?.plan?.action==='video.render' && source.runs?.some(r=>
+              r.run_id===ref.run_id && r.delivery_id===ref.delivery_id && r.manifest_digest===ref.manifest_digest)) parent=source;
+        }
         m = parent && parent.project === m.project ? parent : null;
       }
       let root = roots.get(m) || null;
@@ -2391,7 +2397,8 @@ button:enabled:active{transform:scale(.96)}
     }
 
     const visibleList = state.pickupFromFilter
-      ? matches.filter(m => m.kind === 'call' && m.from === state.pickupFromFilter && m.delivery_state === 'awaiting_pickup')
+      ? matches.filter(m => m.kind === 'call' && m.from === state.pickupFromFilter &&
+          (m.pending_count>0 || m.delivery_state === 'awaiting_pickup'))
       : matches;
     const selected = new Set(visibleList);
     // 指定回复类型时直接列出命中项。筛到 call 时仍可展开其完整回复及续跑记录。
@@ -2526,12 +2533,16 @@ button:enabled:active{transform:scale(.96)}
       if (thread) {
         const linked = thread.linked;
         const replies = thread.children.length - linked.length;
-        const calls = [m, ...linked];
+        const checks=m.plan?.action==='video.render'?linked.filter(c=>c.plan?.action==='video.verify'):[];
+        const calls = [m, ...linked.filter(c=>!checks.includes(c))];
         const rounds = calls.reduce((total, call) => total + Math.max(1, call.runs?.length || 0), 0);
         const parts = ['Call'];
-        if (m.plan) parts.push('本机');
+        if (m.plan && !checks.length) parts.push('本机');
         if (rounds > 1) parts.push(rounds + ' 轮');
-        if (replies) parts.push(replies + ' 条回复');
+        if (checks.length) {
+          const count=checks.reduce((total,c)=>total+Math.max(1,c.runs?.length||0),0);
+          parts.push(count+' 次复验');
+        } else if (replies) parts.push(replies + ' 条回复');
         const line = el('div', 'call-line');
         const toggle = el('button', 'call-toggle', parts.join(' · '));
         toggle.type = 'button';
@@ -2546,7 +2557,8 @@ button:enabled:active{transform:scale(.96)}
           const next = linked.find(x => selected.has(x) && !selected.has(m)) || last;
           const status = next.state || next.status || 'pending';
           const label = next.delivery_state === 'awaiting_pickup' ? '待查收' : next.state_label || status;
-          line.append(el('span', 'tag st-' + status, '后续 · ' + label));
+          const scope=checks.includes(next)?'复验':'后续';
+          line.append(el('span', 'tag '+(next.delivery_state==='awaiting_pickup'?'dlv-pickup':'st-'+status), scope+' · '+label));
         }
         mc.append(line, details);
         let populated = false;
@@ -2584,7 +2596,8 @@ button:enabled:active{transform:scale(.96)}
       if (kind === 'call' && Array.isArray(m.runs) && m.runs.length > 1) {
         const rounds = el('div', 'run-list');
         m.runs.forEach((run, index) => {
-          const label = run.verdict ? verdictLabels[run.verdict] : run.is_timeout ? '超时' : run.state_label || run.status;
+          const label = run.verdict ? verdictLabels[run.verdict] : run.is_timeout ? '超时' :
+            (m.plan && run.status==='done' && run.delivery_label) || run.state_label || run.status;
           const btn = el('button', run.is_timeout ? 'cbtn timeout' : 'cbtn', '第 ' + (index + 1) + ' 轮 · ' + label);
           btn.type = 'button';
           btn.addEventListener('click', () => openDeliveryDrawer(m, run.run_id));
@@ -3243,8 +3256,8 @@ button:enabled:active{transform:scale(.96)}
       if (Object.values(state.filters).some(Boolean)) {
         state.pickupCountsByFrom = {};
         for (const msg of list) {
-          if (msg.kind === 'call' && msg.delivery_state === 'awaiting_pickup' && matchesFilter(msg)) {
-            state.pickupCountsByFrom[msg.from] = (state.pickupCountsByFrom[msg.from] || 0) + 1;
+          if (msg.kind === 'call' && (msg.pending_count>0 || msg.delivery_state==='awaiting_pickup') && matchesFilter(msg)) {
+            state.pickupCountsByFrom[msg.from] = (state.pickupCountsByFrom[msg.from] || 0) + (msg.pending_count||1);
           }
         }
       }
@@ -3315,6 +3328,12 @@ button:enabled:active{transform:scale(.96)}
   }
 
   async function refreshAll(manual) {
+    const movie=$('mcontent').querySelector('video');
+    if (!manual && movie && !movie.paused && !movie.ended) {
+      // 五秒审片期间不重绘后面的消息流，用户手动刷新仍可立即生效。
+      schedulePoll();
+      return;
+    }
     if (state.refreshing) {
       state.refreshQueued = true;
       return;
