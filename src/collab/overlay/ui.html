@@ -540,7 +540,13 @@ button:enabled:active{transform:scale(.96)}
     syncResponsiveLayout();
     // 收起时消息区是 display:none，滚动位置会丢；展开后落到最新一条。
     // 布局和窗口尺寸可能还要一两帧才稳定，所以下一帧和稍后各补一次。
+    state.deferFeed = Boolean(flag);
     if (wasCollapsed !== Boolean(flag)) {
+      if (flag) {
+        if (state.feedLoaded) $('feed').replaceChildren();
+      } else if (state.feedLoaded) {
+        renderMessages(state.allMessages, {scrollToBottom: true});
+      }
       clearInterval(state.miniTimer);
       if (flag) {
         state.miniLabel = '';
@@ -617,7 +623,53 @@ button:enabled:active{transform:scale(.96)}
     const bust = avatarBustMap.get(key) || avatarBustAll;
     return bust ? `${base}?v=${bust}` : base;
   }
+  // Share one small preview per avatar. Never retain the decoded full-size source in a card.
+  const avatarPreviews = new Map();
+  let avatarQueue = Promise.resolve();
+  async function loadAvatarPreview(url) {
+    let bitmap;
+    const canvas = document.createElement('canvas');
+    try {
+      const timeout = globalThis.AbortSignal?.timeout?.(10000);
+      const response = await fetch(url, {signal: timeout});
+      if (!response.ok) return null;
+      bitmap = await createImageBitmap(await response.blob());
+      const size = Math.min(bitmap.width, bitmap.height);
+      if (!size) return null;
+      const side = Math.min(96, size);
+      canvas.width = canvas.height = side;
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bitmap, (bitmap.width-size)/2, (bitmap.height-size)/2,
+                    size, size, 0, 0, side, side);
+      return canvas.toDataURL('image/png');
+    } catch { return url; }
+    finally {
+      bitmap?.close?.();
+      canvas.width = canvas.height = 0;
+    }
+  }
+  function setAvatarImage(img, key) {
+    const url = avatarSrc(key);
+    if (typeof createImageBitmap !== 'function') { img.src = url; return; }
+    let preview = avatarPreviews.get(url);
+    if (!preview) {
+      // Decode one source at a time to bound peak memory on first open.
+      preview = avatarQueue.then(() => loadAvatarPreview(url));
+      avatarQueue = preview.then(() => {}, () => {});
+      if (avatarPreviews.size >= 48) avatarPreviews.delete(avatarPreviews.keys().next().value);
+      avatarPreviews.set(url, preview);
+    }
+    preview.then(src => {
+      if (url !== avatarSrc(key)) { setAvatarImage(img, key); return; }
+      if (src) img.src = src;
+      else img.dispatchEvent(new Event('error'));
+    });
+  }
   function resetAvatarCache(key = null) {
+    if (key) avatarPreviews.delete(avatarSrc(key));
+    else avatarPreviews.clear();
+    state.channelKey = state.feedKey = null;
     if (key) {
       missingAvatars.delete(key);
       avatarBustMap.set(key, Date.now());
@@ -800,7 +852,7 @@ button:enabled:active{transform:scale(.96)}
       return wrap;
     }
     const img = document.createElement('img');
-    img.src = avatarSrc(key);
+    setAvatarImage(img, key);
     img.alt = ch.label;
     img.addEventListener('error', () => {
       missingAvatars.add(key);
@@ -848,6 +900,15 @@ button:enabled:active{transform:scale(.96)}
 
   function renderChannels(channels) {
     state.channels = channels;
+    // Ignore volatile probe timestamps. Hover details still read the latest data.
+    const key = JSON.stringify(channels.map(c => [c.id, c.shortName, c.label, c.dual, c.available,
+      c.tracks?.stale, c.calls, c.helperModelsCount, c.isCustom, c.arcMode, c.arcCount,
+      c.arcTopSlot, c.arcBotSlot, c.arcTop, c.arcBot, state.pickupCountsByFrom[c.id]]));
+    if (key === state.channelKey) {
+      const current = state.qHover && channels.find(c => c.id === state.qHover);
+      if (current && $('qpop').classList.contains('open')) fillQPop(current);
+      return;
+    }
     $('all-usage').disabled = !channels.length;
     const focused = document.activeElement?.dataset?.channel;
     const box = $('channels');
@@ -887,13 +948,14 @@ button:enabled:active{transform:scale(.96)}
         pBadge.title = `待 ${ch.id} 查收：${pCount}`;
         btn.append(pBadge);
       }
-      btn.addEventListener('mouseenter', () => showQPop(ch, btn));
+      btn.addEventListener('mouseenter', () => showQPop(state.channels.find(c => c.id === ch.id) || ch, btn));
       btn.addEventListener('mouseleave', scheduleHideQPop);
       btn.addEventListener('click', () => { hideQPop(); openQuotaFromChannel(ch.id); });
       row.append(btn);
       if (focused === ch.id) restoreFocus = btn;
     }
     box.replaceChildren(row);
+    state.channelKey = key;
     if (box.scrollLeft !== offset) box.scrollLeft = offset;
     restoreFocus?.focus({preventScroll:true});
     syncResponsiveLayout();
@@ -1666,7 +1728,7 @@ button:enabled:active{transform:scale(.96)}
       return av;
     }
     const img = document.createElement('img');
-    img.src = avatarSrc(key);
+    setAvatarImage(img, key);
     img.alt = name;
     img.addEventListener('error', () => {
       missingAvatars.add(key);
@@ -1871,6 +1933,7 @@ button:enabled:active{transform:scale(.96)}
         : 'COLLAB · 暂无工单') + '\n双击收起/展开';
     }
 
+    if (state.deferFeed) return;
     const visibleList = state.pickupFromFilter
       ? matches.filter(m => m.kind === 'call' && m.from === state.pickupFromFilter && m.delivery_state === 'awaiting_pickup')
       : matches;
@@ -1930,7 +1993,9 @@ button:enabled:active{transform:scale(.96)}
         }
         if (dState === 'running_async') {
           const elap = elapsedLabel(m.started_at);
-          mh.append(el('span', 'tag dlv-running', elap ? `后台运行中 · ${elap}` : '后台运行中'));
+          const timer = el('span', 'tag dlv-running', elap ? `后台运行中 · ${elap}` : '后台运行中');
+          if (m.started_at) timer.dataset.started = m.started_at;
+          mh.append(timer);
         } else if (dState === 'awaiting_pickup') {
           mh.append(el('span', 'tag dlv-pickup', `待 ${m.from} 查收 · ${m.state_label || st}`));
         } else if (dState === 'picked_up') {
@@ -2141,6 +2206,7 @@ button:enabled:active{transform:scale(.96)}
             cancelErrors.set(m.id, '中止请求失败');
           }
           cancelRequests.delete(m.id);
+          state.feedKey = null;
           bCan.disabled = false; bCan.textContent = label;
           error.textContent = cancelErrors.get(m.id) || '';
           fetchMessages();
@@ -2354,7 +2420,7 @@ button:enabled:active{transform:scale(.96)}
     name.focus();
   }
 
-  async function fetchMessages() {
+  async function fetchMessages(poll = false) {
     const seq = ++state.msgSeq;
     const reqProj = state.project || 'default';
     const reqViewer = state.viewer || '';
@@ -2364,7 +2430,19 @@ button:enabled:active{transform:scale(.96)}
     if (reqProj !== ALL_PROJECTS) p.set('project', reqProj);
     if (reqViewer) p.set('viewer', reqViewer);
     try {
-      const r = await fetch(`/api/messages?${p}`);
+      // Only background polls can reuse a successful render of the same view.
+      const viewKey = JSON.stringify([reqProj, reqViewer, state.filters, state.pickupFromFilter,
+        state.projSig, new Date().toDateString()]);
+      const reuse = poll && !state.pinBottom && state.feedKey === viewKey && state.feedTag;
+      const r = await fetch(`/api/messages?${p}`, reuse ? {headers: {'If-None-Match': state.feedTag}} : {});
+      if (reuse && r.status === 304) {
+        if (seq !== state.msgSeq) return;
+        for (const timer of $('feed').querySelectorAll('.dlv-running[data-started]')) {
+          const elapsed = elapsedLabel(timer.dataset.started);
+          if (elapsed) timer.textContent = `后台运行中 · ${elapsed}`;
+        }
+        return;
+      }
       if (!r.ok) throw new Error(r.status);
       const data = await r.json();
       if (seq !== state.msgSeq || reqProj !== (state.project || 'default') || reqViewer !== (state.viewer || '')) return;
@@ -2389,11 +2467,15 @@ button:enabled:active{transform:scale(.96)}
       state.pinBottom = false;
       const restore = $('feed').contains(document.activeElement) ? rememberFocus() : null;
       renderMessages(list, { scrollToBottom: pin });
+      state.feedLoaded = true;
+      state.feedKey = viewKey;
+      state.feedTag = r.headers.get('ETag');
       restore?.();
       $('feed').removeAttribute('aria-busy');
       $('sync-error').hidden = true;
     } catch {
       if (seq !== state.msgSeq || reqProj !== state.project || reqViewer !== state.viewer) return;
+      state.feedKey = null;
       state.miniItems = [];
       $('mini-summary').title = '同步失败';
       $('mini-summary').textContent = '同步失败';
@@ -2453,7 +2535,7 @@ button:enabled:active{transform:scale(.96)}
     }
     try {
       await fetchProjects();
-      await Promise.all([fetchMessages(), fetchQuota(), fetchPulse()]);
+      await Promise.all([fetchMessages(!manual), fetchQuota(), fetchPulse()]);
     } finally {
       if (manual) setTimeout(() => $('btn-refresh').classList.remove('spin'), 320);
       state.refreshing = false;

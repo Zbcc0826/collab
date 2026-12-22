@@ -669,6 +669,30 @@ class OverlayHttpTests(OverlayAndPulseCase):
         avatars_dir.symlink_to(ext_dir)
         self.assertEqual(fetch("/assets/demo.png")[0], 403)
 
+    def test_messages_conditional_poll(self) -> None:
+        self._post_call(subject="首次交付")
+        with self._http_base() as base:
+            url = base + "/api/messages"
+            with urllib.request.urlopen(url) as r:
+                tag = r.headers["ETag"]
+                self.assertTrue(tag)
+                self.assertEqual(len(json.load(r)["messages"]), 1)
+            headers = {"If-None-Match": tag}
+            request = urllib.request.Request(url, headers=headers)
+            with self.assertRaises(urllib.error.HTTPError) as unchanged:
+                urllib.request.urlopen(request)
+            with unchanged.exception as r:
+                self.assertEqual(r.code, 304)
+                self.assertEqual(r.headers["ETag"], tag)
+                self.assertEqual(r.headers["Cache-Control"], "no-store")
+                self.assertEqual(r.read(), b"")
+            with urllib.request.urlopen(urllib.request.Request(url + "?kind=report", headers=headers)) as r:
+                self.assertEqual(json.load(r)["messages"], [])
+            self._post_call(subject="第二次交付")
+            with urllib.request.urlopen(request) as r:
+                self.assertNotEqual(r.headers["ETag"], tag)
+                self.assertEqual(len(json.load(r)["messages"]), 2)
+
     def test_http_endpoints_host_origin_and_400_404(self) -> None:
         self._post_call(subject="HTTP冒烟")
         with self._http_base() as base:
@@ -822,6 +846,7 @@ class OverlayHttpTests(OverlayAndPulseCase):
         ]
         harness = r"""
 const assert = require('node:assert/strict');
+const state = {};
 let createdImgs = 0;
 function makeNode(tag, cls = '', text = '') {
   return {
@@ -867,6 +892,27 @@ const codex = { id: 'codex', label: 'Codex', shortName: 'Cx' };
 assert.equal(makeChannelAvatar(codex).children[0].src, '/assets/codex.png');
 resetAvatarCache();
 assert.match(makeChannelAvatar(codex).children[0].src, /^\/assets\/codex\.png\?v=\d+$/);
+// With bitmap support, a burst of identical cards must share one decode.
+let fetched = 0, released = 0;
+globalThis.fetch = async () => { fetched++; return {ok:true, blob:async()=>({})}; };
+globalThis.createImageBitmap = async () => ({width:1200,height:1200,close(){released++;}});
+const create = document.createElement;
+document.createElement = tag => tag === 'canvas' ? {
+  getContext(){return {drawImage(){}};},
+  toDataURL(){assert.equal(this.width,96);return 'data:image/png;base64,test';}
+} : create(tag);
+(async () => {
+  const cards = Array.from({length:80}, () => makeAvatar('codex'));
+  await avatarQueue;
+  assert.equal(fetched,1);
+  assert.equal(released,1);
+  assert.ok(cards.every(card=>card.children[0].src==='data:image/png;base64,test'));
+  resetAvatarCache('codex');
+  makeChannelAvatar(codex);
+  await avatarQueue;
+  assert.equal(fetched,2);
+  assert.equal(released,2);
+})().catch(error=>{console.error(error);process.exitCode=1;});
 """
         executed = subprocess.run(
             [node, "-"], input="\n".join(parts) + harness, capture_output=True, text=True, timeout=10,

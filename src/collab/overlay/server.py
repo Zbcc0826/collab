@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import shlex
@@ -196,9 +197,11 @@ def make_handler_class(
             request = "".join(char if char.isprintable() else ascii(char)[1:-1] for char in request)
             print(f"[{projects.now_iso()}] {request} {code}", file=sys.stderr, flush=True)
 
-        def _send_bytes(self, code: int, content_type: str, body: bytes) -> None:
+        def _send_bytes(self, code: int, content_type: str, body: bytes, *, etag: str | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
+            if etag is not None:
+                self.send_header("ETag", etag)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -477,7 +480,17 @@ def make_handler_class(
                         project=first("project"),
                         viewer=first("viewer"),
                     )
-                    self._send_json(200, payload)
+                    # Validate the exact response after permissions and filters have been applied.
+                    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    tag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+                    if self.headers.get("If-None-Match") == tag:
+                        self.send_response(304)
+                        self.send_header("ETag", tag)
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                    else:
+                        self._send_bytes(200, "application/json; charset=utf-8", raw, etag=tag)
                     return
 
                 if path == "/api/preview":
