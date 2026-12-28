@@ -141,6 +141,69 @@ def _exercise_title():
             self.toggles += 1
             super().toggle_collapse()
 
+    # Test an actual native link activation and save to a new path on the disposable desktop.
+    import zipfile
+    from collab import peer_worker
+    from collab.peer_model import FILE
+    from collab.peer_store import Store
+    from collab.test_peer_tasks_flow import pump
+    from collab_overlay import Gtk
+    other = Path.home()/"other"
+    other.mkdir()
+    a = Store.init(Path.home(), "A", "default")
+    b = Store.init(other, "B", "default", uid=a.node["uid"])
+    key = os.urandom(32)
+    a.pair(b.id, "B", key, [FILE], [])
+    b.pair(a.id, "A", key, [], [FILE])
+    ref = a.post(b.id, "本机下载验证", FILE, b"sample")
+    pump(a, b)
+    assert peer_worker.work_one(b)
+    pump(a, b)
+
+    def download():
+        for _ in range(80):
+            if javascript("!!document.querySelector('.peer-item')"):
+                break
+            step(80)
+        javascript("(document.querySelector('.peer-item').click(),true)")
+        for _ in range(80):
+            if javascript("!!document.querySelector('.peer-download')"):
+                break
+            step(80)
+        javascript("(document.querySelector('.peer-download').scrollIntoView({block:'center'}),true)")
+        step(350)
+        name = a.detail(ref)["delivery"]["delivery_id"]+".zip"
+        dest = Path.home()/name
+        dialogs = []
+        def answer_dialog():
+            for dialog in Gtk.Window.list_toplevels():
+                if isinstance(dialog, Gtk.FileChooserDialog) and dialog.get_visible():
+                    if not dialogs:
+                        dialog.set_current_folder(str(Path.home()))
+                        dialog.set_current_name(name)
+                        dialogs.append(dialog.get_title())
+                    elif len(dialogs) == 1:
+                        dialogs.append("saved")
+                        dialog.response(Gtk.ResponseType.ACCEPT)
+                        return False
+            return True
+        GLib.timeout_add(250, answer_dialog)
+        move(*point(".peer-download"))
+        button(True)
+        button(False)
+        for _ in range(70):
+            step(80)
+            if dest.is_file() and zipfile.is_zipfile(dest):
+                break
+        assert dialogs == ["保存本轮交付包","saved"],dialogs
+        with zipfile.ZipFile(dest) as bundle:
+            assert set(bundle.namelist()) == {"manifest.json","report.json","report.txt"}
+            assert json.loads(bundle.read("manifest.json"))["run_id"]==ref["run_id"]
+        assert not a.detail(ref)["acked"]
+        javascript("(document.getElementById('mclose').click(),true)")
+        step(350)
+        print("PASS: real GTK WebKit ZIP download and no implicit pickup")
+
     with OverlayServer(Path.home(), 0, quiet=True) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         os.environ["COLLAB_OVERLAY_PORT"] = str(server.server_port)
@@ -158,6 +221,7 @@ def _exercise_title():
             else:
                 raise TimeoutError("Page did not finish loading")
             title = ".brand .title"
+            download()
             check(0, 0)
             start = tuple(app.window.get_position())
             x, y = point(title)

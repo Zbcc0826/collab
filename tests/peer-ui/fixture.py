@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 import os
 import secrets
 import sys
@@ -9,15 +10,16 @@ import tempfile
 import threading
 from pathlib import Path
 
+from collab import schema
 from collab.overlay.server import OverlayServer
-from collab.peer_model import CURSOR, FILE, challenge, cursor_files
+from collab.peer_model import CURSOR, FILE, TASK, RENDER, VERIFY, challenge, cursor_files
 from collab.peer_store import Store
 from collab.peer_worker import exclusive, work_one
 
 
 def pair(a, b):
     key = secrets.token_bytes(32)
-    actions = [FILE, CURSOR]
+    actions = [FILE, CURSOR, TASK, RENDER, VERIFY]
     a.pair(b.id, b.node["label"], key, actions, actions)
     b.pair(a.id, a.node["label"], key, actions, actions)
 
@@ -26,13 +28,29 @@ def reply(_store, plan, _cancelled):
     return cursor_files(plan, challenge(plan)[1])
 
 
+def mock_task(_store, plan, content, _cancelled):
+    from collab import peer_tasks
+    data = peer_tasks.parse(content)
+    return peer_tasks.output(plan, content, '{"A":11,"B":10,"total":21}\n' if '修改意见' in data['prompt']
+                             else '{"A":11,"B":10}\n')
+
+
 def exchange(a, b, stop):
     with exclusive(a, "executor.lock"), exclusive(b, "executor.lock"):
+        local = None
         while not stop.is_set():
             a.incoming(b.id, b.outgoing(a.id))
             b.incoming(a.id, a.outgoing(b.id))
+            if not local and a.dashboard()["jobs"]:
+                (a.root/"local.md").write_text("隔离的界面样例")
+                local = schema.post_message(a.root,dict(v=1, kind="call", project="default", subject="本机对照",
+                    **{"from":"gemini","to":"codex"}, call=dict(cli="codex", cwd=str(a.root),
+                    input_path=str(a.root/"local.md"),output_path=str(a.root/"local-result.txt"))))
+                path, job = schema.find_message(a.root,local["id"])
+                job["created_at"] = datetime.now(timezone.utc).isoformat()
+                schema.write_message(path,job)
             for store in (a, b):
-                work_one(store, ask_fn=reply)
+                work_one(store, ask_fn=reply, task_fn=mock_task)
             stop.wait(0.1)
 
 
@@ -58,7 +76,7 @@ def main():
         with OverlayServer(a.root, 0, quiet=True) as left, OverlayServer(b.root, 0, quiet=True) as right:
             wire = threading.Thread(target=exchange, args=(a,b,stop), daemon=True)
             wire.start()
-            data = dict(a=serve(left), b=serve(right), remote=b.id, third=c.id)
+            data = dict(a=serve(left), b=serve(right), local=a.id, remote=b.id, third=c.id)
             try:
                 print(json.dumps(data), flush=True)
                 sys.stdin.readline()

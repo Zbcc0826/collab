@@ -40,4 +40,4 @@ include = ["collab*"]
 version = { attr = "collab.__version__" }
 
 [tool.setuptools.package-data]
-collab = ["overlay/ui.html", "overlay/peers.js", "overlay/peers.css", "overlay/assets/.gitkeep"]
+collab = ["overlay/ui.html", "overlay/peers.js", "overlay/peer_work.js", "overlay/peers.css", "overlay/assets/.gitkeep"]

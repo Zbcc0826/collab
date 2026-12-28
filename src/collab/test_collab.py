@@ -486,10 +486,10 @@ class SchemaTests(CollabCase):
                 raw = {"cli": runner_cli, "input_path": str(self.task), "output_path": str(self.output)}
                 self.assertEqual(schema.validate_call(raw, root=self.root)["timeout_sec"], default)
                 self.assertEqual(schema.validate_call({**raw, "timeout_sec": None}, root=self.root)["timeout_sec"], default)
-                for explicit in (30, 3600):
+                for explicit in (30, 3600, 14400):
                     validated = schema.validate_call({**raw, "timeout_sec": explicit}, root=self.root)
                     self.assertEqual(validated["timeout_sec"], explicit)
-                for invalid in (29, 3601, True):
+                for invalid in (29, 14401, True):
                     with self.assertRaises(ValueError):
                         schema.validate_call({**raw, "timeout_sec": invalid}, root=self.root)
 

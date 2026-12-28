@@ -57,9 +57,10 @@ if [[ -n "${COLLAB_PREVIEW_PORT:-}" ]]; then
   INFO="$TMP_APP/Contents/Info.plist"
   /usr/bin/plutil -insert CollabPreviewPort -integer "$COLLAB_PREVIEW_PORT" "$INFO"
   /usr/bin/plutil -insert CFBundleDisplayName -string "$PREVIEW_TITLE" "$INFO"
-  if [[ -n "${COLLAB_MEDIA_BIN:-}" ]]; then
-    /usr/bin/plutil -insert CollabMediaBin -string "$COLLAB_MEDIA_BIN" "$INFO"
-  fi
+fi
+if [[ -n "${COLLAB_MEDIA_BIN:-}" ]]; then
+  [[ "$COLLAB_MEDIA_BIN" = /* && -x "$COLLAB_MEDIA_BIN/ffmpeg" && -x "$COLLAB_MEDIA_BIN/ffprobe" ]] || { echo "需提供 FFmpeg 和 ffprobe 的绝对目录"; exit 1; }
+  /usr/bin/plutil -insert CollabMediaBin -string "$COLLAB_MEDIA_BIN" "$TMP_APP/Contents/Info.plist"
 fi
 codesign --force --sign - "$TMP_APP"
 rm -rf "$APP"

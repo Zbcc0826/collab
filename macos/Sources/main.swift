@@ -348,9 +348,10 @@ final class CollabBackend {
             env["COLLAB_CODEX_SESSIONS_DIR"] = (workspaceRoot as NSString).appendingPathComponent(".preview-sessions")
             env["COLLAB_CODEX_PROBE"] = "0"
             env["COLLAB_AGY_LIVE_QUOTA_DISABLE"] = "1"
-            if let mediaBin = Bundle.main.object(forInfoDictionaryKey: "CollabMediaBin") as? String {
-                env["COLLAB_MEDIA_BIN"] = mediaBin
-            }
+        }
+        if env["COLLAB_MEDIA_BIN"] == nil,
+           let mediaBin = Bundle.main.object(forInfoDictionaryKey: "CollabMediaBin") as? String {
+            env["COLLAB_MEDIA_BIN"] = mediaBin
         }
         let stdPrefix = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.local/bin:/opt/homebrew/bin:/usr/local/bin"
         if let curPath = env["PATH"], !curPath.isEmpty {
@@ -583,14 +584,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
         guard frame.isMainFrame, localOverlayURL(frame.request.url) else { completionHandler(nil); return }
         // Keep the media picker restricted. Only the explicit peer composer accepts arbitrary bytes.
-        webView.evaluateJavaScript("!!document.querySelector('#modal.open #peer-file')") { [weak self] value, _ in
+        webView.evaluateJavaScript("document.querySelector('#modal.open input[type=file]')?.id || ''") { [weak self] value, _ in
             guard let self else { completionHandler(nil); return }
-            let peerFile = value as? Bool == true
+            let input = value as? String
+            let peerTask = input == "peer-attachments"
+            let peerFile = input == "peer-file"
             let chooser = NSOpenPanel()
-            chooser.allowedContentTypes = peerFile ? [.data] : [.mpeg4Movie]
-            chooser.allowsMultipleSelection = false
+            chooser.allowedContentTypes = peerFile || peerTask ? [.data] : [.mpeg4Movie]
+            chooser.allowsMultipleSelection = peerTask && parameters.allowsMultipleSelection
             chooser.canChooseDirectories = false
-            chooser.message = peerFile ? "选择交给目标设备检查的文件，最大 512 KiB，确认后才发送" : "选择仅在本机读取参数的 MP4，最大 8 MiB"
+            chooser.message = peerTask ? "最多 8 个 UTF-8 文本文件。含任务合计 48 KiB，对方批准后会发送给 Cursor。"
+                : (peerFile ? "选择交给目标设备检查的文件，最大 512 KiB，确认后才发送" : "选择仅在本机读取参数的 MP4，最大 8 MiB")
             chooser.beginSheetModal(for: self.panel) { result in
                 completionHandler(result == .OK ? chooser.urls : nil)
             }
@@ -602,7 +606,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if action.request.url?.absoluteString == "about:blank" { decisionHandler(.allow); return }
         guard let url = action.request.url, localOverlayURL(url) else { decisionHandler(.cancel); return }
         if action.shouldPerformDownload {
-            decisionHandler(url.path == "/api/scene-file" ? .download : .cancel)
+            decisionHandler(["/api/scene-file", "/api/peer-file"].contains(url.path) ? .download : .cancel)
         } else {
             decisionHandler(url.path == "/" || url.path == "/index.html" ? .allow : .cancel)
         }
@@ -614,7 +618,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                   suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-        guard localOverlayURL(response.url), response.url?.path == "/api/scene-file",
+        guard localOverlayURL(response.url), let path = response.url?.path,
+              ["/api/scene-file", "/api/peer-file"].contains(path),
               response.mimeType == "application/zip",
               suggestedFilename.range(of: #"^dlv_[0-9a-f]{32}\.zip$"#, options: .regularExpression) != nil
         else { completionHandler(nil); return }

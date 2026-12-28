@@ -6,6 +6,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -176,6 +177,7 @@ class LinuxOverlay:
         self.webview.connect("motion-notify-event", self._on_motion)
         self.window.connect("focus-out-event", self._reset_drag)
         self.webview.connect("decide-policy", self._on_policy)
+        self.webview.get_context().connect("download-started", self._on_download)
         self.window.add(self.webview)
 
         display = Gdk.Display.get_default()
@@ -257,12 +259,53 @@ class LinuxOverlay:
     def _on_destroy(self, *_args) -> None:
         Gtk.main_quit()
 
+    def _is_archive(self, url):
+        uri = urlsplit(url)
+        return (uri.scheme == "http" and uri.netloc == f"127.0.0.1:{self.port}"
+                and uri.path in ("/api/scene-file", "/api/peer-file"))
+
+    def _on_download(self, _context, download):
+        if not self._is_archive(download.get_request().get_uri()):
+            download.cancel()
+            return
+        download.set_allow_overwrite(False)
+        download.connect("decide-destination", self._save_archive)
+
+    def _save_archive(self, download, name):
+        response = download.get_response()
+        if (not response or not self._is_archive(response.get_uri())
+                or response.get_mime_type() != "application/zip"
+                or not re.fullmatch(r"dlv_[0-9a-f]{32}\.zip", name or "")):
+            download.cancel()
+            return True
+        dialog = Gtk.FileChooserDialog(title="保存本轮交付包", transient_for=self.window,
+                                       action=Gtk.FileChooserAction.SAVE)
+        dialog.add_buttons("取消", Gtk.ResponseType.CANCEL, "保存", Gtk.ResponseType.ACCEPT)
+        dialog.set_current_name(name)
+        dialog.set_modal(True)
+        try:
+            while dialog.run() == Gtk.ResponseType.ACCEPT:
+                path = dialog.get_filename()
+                if path and path.lower().endswith(".zip") and not os.path.lexists(path):
+                    download.set_destination(Path(path).absolute().as_uri())
+                    return True
+                dialog.set_title("请使用未占用的 .zip 文件名")
+            download.cancel()
+            return True
+        finally:
+            dialog.destroy()
+
     def _on_policy(self, _view, decision, kind):
         if kind == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
             decision.ignore()
             return True
         if kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
-            uri = urlsplit(decision.get_navigation_action().get_request().get_uri())
+            action = decision.get_navigation_action()
+            url = action.get_request().get_uri()
+            if self._is_archive(url) and action.is_user_gesture():
+                decision.download()
+                return True
+            uri = urlsplit(url)
             if (uri.scheme != "http" or uri.netloc != f"127.0.0.1:{self.port}"
                     or uri.path not in ("/", "/index.html")):
                 decision.ignore()

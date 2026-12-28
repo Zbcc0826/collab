@@ -13,8 +13,8 @@ import stat
 import time
 from pathlib import Path
 
-from collab import projects
-from collab.peer_model import (ACTORS, CURSOR, TERMINAL, check_plan, checked_review, decode,
+from collab import peer_inbox, projects
+from collab.peer_model import (ACTORS, FILE, MODEL, TASK, VIDEO, RENDER, VERIFY, TERMINAL, check_plan, checked_review, decode,
                                digest, encode, exact, identifier, make_plan, make_result, pack, receipt,
                                reference, require, text, verify_result)
 
@@ -115,8 +115,9 @@ def _enqueue(db, peer, kind, ref, **fields):
 
 def _insert(db, peer, plan, data, state):
     now = time.time()
+    sent = plan["sent_us"] / 1_000_000 if "sent_us" in plan else now
     db.execute("INSERT INTO jobs(origin,call_id,run_id,peer,plan,content,state,created,updated) "
-               "VALUES (?,?,?,?,?,?,?,?,?)", (*jobkey(plan), peer, pack(plan), data, state, now, now))
+               "VALUES (?,?,?,?,?,?,?,?,?)", (*jobkey(plan), peer, pack(plan), data, state, sent, now))
     _history(db, plan, state)
 
 
@@ -209,12 +210,24 @@ class Store:
         for group in (outbound, inbound):
             require(isinstance(group, list) and all(isinstance(a, str) and a in ACTORS for a in group)
                     and len(group) == len(set(group)), "无效授权")
-        require(CURSOR not in inbound or self.node["cursor"], "本机未启用 Cursor 样题")
+        require(not set(MODEL).intersection(inbound) or self.node["cursor"], "本机未启用 Cursor")
         self.active()
         with self.tx() as db:
             require(not db.execute("SELECT 1 FROM links WHERE id=?", (peer,)).fetchone(), "该设备已登记")
             db.execute("INSERT INTO links(id,label,secret,host,remote_dir,outbound,inbound) VALUES(?,?,?,?,?,?,?)",
                        (peer, label, key, host, remote_dir, pack(outbound), pack(inbound)))
+
+    def enable(self, peer, send, receive):
+        """An owner may add actions to a route without replacing the pairing or its queue."""
+        self.active()
+        require((send or receive) and all(action in ACTORS for action in send + receive), "无效授权")
+        require(not set(MODEL).intersection(receive) or self.node["cursor"], "本机未启用 Cursor")
+        with self.tx() as db:
+            link = _link(db, peer)
+            out = list(dict.fromkeys(json.loads(link["outbound"]) + send))
+            inc = list(dict.fromkeys(json.loads(link["inbound"]) + receive))
+            db.execute("UPDATE links SET outbound=?, inbound=? WHERE id=?", (pack(out), pack(inc), peer))
+            return dict(send=out, receive=inc)
 
     def link(self, peer):
         with self.tx(False) as db:
@@ -244,17 +257,52 @@ class Store:
             db.execute("UPDATE links SET last_seen=coalesce(?,last_seen),error=?,drained=0 WHERE id=? AND enabled=1",
                        (None if error else time.time(), error, peer))
 
+    def _video_source(self, db, peer, ref, delivery):
+        row = _job(db, ref)
+        plan = json.loads(row["plan"])
+        require(row["peer"] == peer and row["state"] == "done" and plan["action"] == RENDER,
+                "复验必须引用本机和这台设备之间已交付的样片")
+        result = json.loads(row["result"])
+        require(receipt(result) == delivery, "复验所指的成片已变化")
+        return _validate(self.node, row, result)
+
+    def video_source(self, peer, data):
+        from collab import peer_video
+        item = peer_video.parse(VERIFY, data)
+        with self.tx(False) as db:
+            _link(db, peer)
+            files = self._video_source(db, peer, item["ref"], item["delivery"])
+        require(peer_video.source(item["ref"], item["delivery"], files) == data,
+                "原片摘要、时间轴或工具记录不匹配")
+        return files
+
+    def request_verification(self, ref, delivery, request_id):
+        from collab import peer_video
+        with self.tx(False) as db:
+            row = _job(db, ref)
+            require(row["origin"] == row["peer"], "只能由出片设备向原发单设备申请跨机复验")
+            files = self._video_source(db, row["peer"], ref, delivery)
+            subject = "复验 · " + json.loads(row["plan"])["subject"][:72]
+        return self.post(row["peer"], subject, VERIFY, peer_video.source(ref, delivery, files),
+                         request_id=identifier(request_id, "call_"))
+
     def post(self, peer, subject, action, data, *, previous=None, request_id=None):
         self.active()
         subject = text(subject).strip()
+        if action == VERIFY:
+            from collab.peer_video import parse
+            require(parse(VERIFY, data)["ref"]["origin"] == peer, "复验需要发回原机")
+            self.video_source(peer, data)
         with self.tx() as db:
             link = _link(db, peer)
-            require(action in json.loads(link["outbound"]), "对端没有开放此动作")
+            require(isinstance(action, str) and action in json.loads(link["outbound"]), "对端没有开放此动作")
             call = None
             if previous is not None:
                 old = _job(db, previous)
                 require(old["origin"] == self.id and old["peer"] == peer and old["state"] in
                         ("done", "cancelled", "failed"), "上一轮未确认停止，不能重跑")
+                require(json.loads(old["plan"])["action"] == action, "重发不能更换动作")
+                require(old["state"] != "done" or old["review"], "请先裁决上一轮交付")
                 call = old["call_id"]
                 require(_one(db, "SELECT run_id FROM jobs WHERE origin=? AND call_id=? ORDER BY rowid DESC",
                              (self.id, call))[0] == old["run_id"], "已有更新轮次")
@@ -279,6 +327,14 @@ class Store:
             row = _job(db, ref)
             plan = json.loads(row["plan"])
         return self.post(row["peer"], plan["subject"], plan["action"], row["content"], previous=ref)
+
+    def revise(self, ref, data):
+        with self.tx(False) as db:
+            row = _job(db, ref)
+            plan = json.loads(row["plan"])
+            require(plan["action"] == TASK and row["review"]
+                    and json.loads(row["review"])["verdict"] == "revise", "请先打回本轮 Agent 交付")
+        return self.post(row["peer"], plan["subject"], TASK, data, previous=ref)
 
     def cancel(self, ref):
         with self.tx() as db:
@@ -327,7 +383,7 @@ class Store:
             require(receipt(json.loads(row["result"])) == delivery, "交付编号或摘要不匹配")
             _validate(self.node, row)
             if review is not None:
-                checked_review(review)
+                checked_review(review, json.loads(row["plan"])["action"])
                 require(online(link) and row["acked"] and not row["review"], "需在线、已查收且未裁决")
                 _change(db, ref, "review", review=pack(review))
                 _enqueue(db, row["peer"], "review", ref, delivery=delivery, review=review)
@@ -403,11 +459,21 @@ class Store:
                     "上一轮仍在执行或待核对")
             full = db.execute("SELECT count(*) FROM jobs WHERE origin=? AND state IN "
                               "('queued','waiting','running')", (peer,)).fetchone()[0] >= MAX_BACKLOG
-            state = "waiting" if plan["action"] == CURSOR else "queued"
-            if full:
+            state = "queued" if plan["action"] == FILE else "waiting"
+            error = "接单队列已满" if full else None
+            if not error and plan["action"] == VERIFY:
+                from collab import peer_video
+                source = peer_video.parse(VERIFY, data)
+                try:
+                    require(source["ref"]["origin"] == self.id)
+                    files = self._video_source(db, peer, source["ref"], source["delivery"])
+                    require(peer_video.source(source["ref"], source["delivery"], files) == data)
+                except (ValueError, TypeError, KeyError):
+                    error = "复验找不到两端一致的原片、时间轴或工具记录"
+            if error:
                 # Refuse this call explicitly so subsequent cancellations can still arrive.
                 _insert(db, peer, plan, data, "failed")
-                _progress(db, _job(db, ref), "failed", "接单队列已满")
+                _progress(db, _job(db, ref), "failed", error)
             else:
                 _insert(db, peer, plan, data, state)
                 _enqueue(db, peer, "progress", ref, state=state, reason="", result=None)
@@ -450,7 +516,7 @@ class Store:
             _change(db, ref, "pickup", acked=time.time())
         elif kind == "review":
             require(row["acked"] and not row["review"], "重复裁决或未查收")
-            _change(db, ref, "review", review=pack(checked_review(event["review"])))
+            _change(db, ref, "review", review=pack(checked_review(event["review"], json.loads(row["plan"])["action"])))
 
     def recover(self):
         """Called only under the executor file lock. Never launch an ambiguous job again."""
@@ -473,8 +539,8 @@ class Store:
             plan = json.loads(row["plan"])
             check_plan(plan, self.node["uid"], row["peer"], self.id, json.loads(link["inbound"]), row["content"])
             require(jobkey(row) == jobkey(plan) and online(link), "接单记录或连接异常")
-            if plan["action"] == CURSOR and not 0 <= time.time() - row["updated"] <= CURSOR_GRANT_SECONDS:
-                _progress(db, row, "cancelled", "本次许可超时，未调用 Cursor")
+            if plan["action"] != FILE and not 0 <= time.time() - row["updated"] <= CURSOR_GRANT_SECONDS:
+                _progress(db, row, "cancelled", "本次许可超时，未执行")
                 return
             _progress(db, row, "running")
             db.execute("UPDATE jobs SET started=1 WHERE "+KEY, jobkey(row))
@@ -497,7 +563,7 @@ class Store:
             elif uncertain:
                 _progress(db, row, "uncertain", reason)
             elif row["cancelling"]:
-                is_model = json.loads(row["plan"])["action"] == CURSOR
+                is_model = json.loads(row["plan"])["action"] in MODEL
                 _progress(db, row, "cancelled", "执行端确认停止"+("，可能已消耗模型额度" if is_model else ""))
             elif files is not None:
                 result = make_result(json.loads(row["plan"]), files)
@@ -519,7 +585,7 @@ class Store:
         with self.tx(False) as db:
             return db.execute("SELECT count(*) FROM jobs WHERE "+TODO, (self.id, self.id)).fetchone()[0]
 
-    def dashboard(self, before=None, *, todo=False):
+    def dashboard(self, before=None, *, todo=False, grouped=False, device=None, direction=None, query=None):
         with self.tx(False) as db:
             peers = [dict(id=r["id"], label=r["label"], online=online(r), last_seen=r["last_seen"],
                           enabled=bool(r["enabled"]), worker=bool(r["worker"] and online(r)),
@@ -529,14 +595,27 @@ class Store:
                      for r in db.execute("SELECT * FROM links ORDER BY label,id")]
             args = (self.id, self.id)
             attention = db.execute("SELECT count(*) FROM jobs WHERE "+TODO, args).fetchone()[0]
-            query = ("SELECT origin,call_id,run_id,peer,plan,state,reason,started,cancelling,"
-                     "created,updated,acked,review,rowid FROM jobs WHERE rowid<?")
-            if todo:
-                query += " AND "+TODO
-            rows = db.execute(query+" ORDER BY rowid DESC LIMIT 51",
-                              (before if before is not None else 2**63-1,)+ (args if todo else ())).fetchall()
-            return dict(node=self.identity(), worker=self.worker_active(), peers=peers, jobs=[self._summary(r) for r in rows[:50]],
-                        attention=attention, more=rows[49]["rowid"] if len(rows)>50 else None)
+            rows = peer_inbox.rows(db, self.id, TODO, before, todo=todo, grouped=grouped,
+                                   device=device, direction=direction, query=query)
+            size = peer_inbox.PAGE_SIZE
+            jobs = []
+            for row in rows[:size]:
+                item = self._summary(row)
+                if grouped:
+                    item["round_count"] = row["round_count"]
+                jobs.append(item)
+            return dict(node=self.identity(), worker=self.worker_active(), peers=peers, jobs=jobs,
+                        attention=attention, more=rows[size-1]["rowid"] if len(rows)>size else None)
+
+    def read_delivery(self, ref, delivery):
+        """Export verified files from a specific delivery without acknowledging it."""
+        self.active()
+        with self.tx(False) as db:
+            row = _job(db, ref)
+            require(row["state"] == "done" and row["result"], "本轮没有可下载的交付")
+            result = json.loads(row["result"])
+            require(receipt(result) == delivery, "交付编号或摘要不匹配")
+            return result["manifest"], _validate(self.node, row, result)
 
     def detail(self, ref):
         with self.tx(False) as db:
@@ -544,6 +623,14 @@ class Store:
             detail = self._summary(row)
             plan = json.loads(row["plan"])
             detail["plan"] = plan
+            check_plan(plan, self.node["uid"], self.id if row["origin"] == self.id else row["peer"],
+                       row["peer"] if row["origin"] == self.id else self.id, ACTORS, row["content"])
+            if plan["action"] == TASK:
+                from collab import peer_tasks
+                detail["task"] = peer_tasks.parse(row["content"])
+            if plan["action"] in VIDEO:
+                from collab import peer_video
+                detail["video"] = peer_video.parse(plan["action"], row["content"])
             detail["rounds"] = [dict(ref=reference(json.loads(r["plan"])), state=r["state"], created=r["created"],
                                      verdict=json.loads(r["review"])["verdict"] if r["review"] else None)
                                 for r in db.execute("SELECT plan,state,created,review FROM jobs WHERE origin=? AND call_id=? "
@@ -553,6 +640,19 @@ class Store:
             if row["result"]:
                 result = json.loads(row["result"])
                 files = _validate(self.node, row)
-                detail.update(manifest=result["manifest"], delivery=receipt(result),
-                              files={k:v.decode("utf8") for k,v in files.items()})
+                detail.update(manifest=result["manifest"], delivery=receipt(result))
+                if plan["action"] in VIDEO:
+                    detail.update(peer_video.present(plan["action"], files))
+                    if plan["action"] == RENDER:
+                        # Always point to the matching original round, never to the newest movie.
+                        detail["checks"] = [self._summary(r) for r in db.execute(
+                            "SELECT * FROM jobs WHERE peer=? AND origin!=? AND instr(content,?) "
+                            "ORDER BY rowid DESC LIMIT 10", (row["peer"], row["origin"], row["run_id"].encode()))
+                            if json.loads(r["plan"])["action"] == VERIFY
+                            and peer_video.parse(VERIFY, r["content"])["ref"] == ref]
+                else:
+                    detail["files"] = {k:v.decode("utf8") for k,v in files.items()}
+                if plan["action"] == TASK:
+                    from collab.peer_copy import diff_text
+                    detail["diff"] = diff_text(*peer_tasks.copies(row["content"], files))
             return detail

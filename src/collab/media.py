@@ -308,7 +308,7 @@ def _toolchain(plan: dict) -> dict:
     return {"implementation": "cpu-v1", "versions": check_available(plan["action"]), "tools": plan["tools"]}
 
 
-def execute(plan: dict, inputs: dict[str, bytes], active) -> tuple[str, dict[str, bytes]]:
+def execute(plan: dict, inputs: dict[str, bytes], active, *, peer_source_tools=None) -> tuple[str, dict[str, bytes]]:
     action = plan["action"]
     if action not in OUTPUTS:
         raise ValueError("受限执行器没有此动作")
@@ -338,7 +338,12 @@ def execute(plan: dict, inputs: dict[str, bytes], active) -> tuple[str, dict[str
     spec = validate_package(inputs)
     toolchain = _toolchain(plan)
     locked = _json(inputs["toolchain.json"])
-    if locked != toolchain:
+    # Local replays still require identical tools. For an explicit peer replay we lock
+    # the producer and the verifier independently. The original package remains immutable.
+    if peer_source_tools is not None:
+        if locked != peer_source_tools or locked.get("implementation") != "cpu-v1":
+            raise ValueError("原片工具记录与跨机授权不符")
+    elif locked != toolchain:
         raise ValueError("缺少原片锁定的编码环境，不能替换实现复验")
     original = _measure(plan, inputs["preview.mp4"], spec, active)
     submitted = _json(inputs["evidence.json"])
@@ -357,6 +362,8 @@ def execute(plan: dict, inputs: dict[str, bytes], active) -> tuple[str, dict[str
               "pictures": pictures,
               "original_sha256": _sha(inputs["preview.mp4"]), "replay_sha256": _sha(replay),
               "original_frames": original, "rebuilt_frames": rebuilt, **comparison}
+    if peer_source_tools is not None:
+        report["source_toolchain"] = locked
     return (f"独立复验完成 · 120 帧及 7 个对照点 · 最大位置偏差 {comparison['max_delta_px']:g} px"
             " · 播放判断另行确认"), {"verification.json": plans.encode(report)}
 

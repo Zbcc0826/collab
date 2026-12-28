@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -60,6 +61,31 @@ def _binary(name: str) -> Path:
     return binary
 
 
+def _linux_alternatives() -> list[str]:
+    """Restore only the Debian runtime links that point back inside the read-only library tree."""
+    arch = sysconfig.get_config_var("MULTIARCH")
+    if not isinstance(arch, str) or not arch or "/" in arch or arch in (".", ".."):
+        return []
+    lib = Path("/usr/lib")
+    args = []
+    for name in ("libGL.so.1", "libblas.so.3", "liblapack.so.3"):
+        link = lib / arch / name
+        if not link.is_symlink():
+            continue
+        via = Path(os.readlink(link))
+        if via.parent != Path("/etc/alternatives") or not via.is_symlink():
+            continue
+        try:
+            target = via.resolve(strict=True)
+            info = target.stat()
+        except (OSError, RuntimeError):
+            continue
+        if (lib in target.parents and info.st_uid == 0 and stat.S_ISREG(info.st_mode)
+                and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            args.extend(["--symlink", str(target), str(via)])
+    return args
+
+
 def _command(binary: Path) -> list[str]:
     tool = str(binary)
     if sys.platform == "darwin" and os.access(_SANDBOX, os.X_OK) and Path(_DYLD).is_file():
@@ -76,7 +102,7 @@ def _command(binary: Path) -> list[str]:
         for dirname in ("/usr/lib", "/usr/lib64", "/lib", "/lib64", "/etc/ld.so.cache"):
             if Path(dirname).exists():
                 args.extend(["--ro-bind", dirname, dirname])
-        return [*args, "--remount-ro", "/", "--", tool]
+        return [*args, *_linux_alternatives(), "--remount-ro", "/", "--", tool]
     raise ValueError("没有可验证的进程隔离，请本机所有者检查 macOS 系统规则或 Linux bubblewrap")
 
 

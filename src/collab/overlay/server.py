@@ -460,12 +460,15 @@ def make_handler_class(
                     self._send_bytes(200, "text/html; charset=utf-8", html)
                     return
 
-                if path in ("/peers.js", "/peers.css"):
+                if path in ("/peers.js", "/peer_work.js", "/peers.css"):
                     mime = "text/javascript" if path.endswith(".js") else "text/css"
                     self._send_bytes(200, mime + "; charset=utf-8", UI_HTML_PATH.with_name(path[1:]).read_bytes())
                     return
                 if path == "/api/peer":
-                    self._send_json(200, peer_api.dashboard(root, first("project"), first("before"), first("todo") == "1"))
+                    self._send_json(200, peer_api.dashboard(
+                        root, first("project"), first("before"), first("todo") == "1",
+                        grouped=first("grouped") == "1", device=first("device"),
+                        direction=first("direction"), query=first("query")))
                     return
                 if path.startswith("/assets/"):
                     status_code, content_type, result = _read_safe_asset(
@@ -479,10 +482,12 @@ def make_handler_class(
                         self._send_json(status_code, {"ok": False, "error": str(result)})
                     return
 
-                if path in ("/api/scene-detail", "/api/scene-file"):
+                if path in ("/api/scene-detail", "/api/scene-file", "/api/peer-file"):
                     ref = {k: first(k) for k in ("call_id", "run_id", "delivery_id", "manifest_digest")}
                     try:
-                        if path == "/api/scene-detail":
+                        if path == "/api/peer-file":
+                            peer_api.serve_file(self, root, qs)
+                        elif path == "/api/scene-detail":
                             self._send_json(200, scene_api.detail(root, ref, approvals))
                         else:
                             scene_api.serve_file(self, root, ref, first("slot") or "")
@@ -936,7 +941,7 @@ def start_overlay_daemon(root: Path, port: int | None = None) -> int:
             return 1
         time.sleep(0.05)
     desktop_note = ""
-    if not no_app and app_path.is_dir():
+    if sys.platform == "darwin" and not no_app and app_path.is_dir():
         open_cmd = _build_open_app_cmd(resolved_root, app_path, actual_port)
         try:
             subprocess.Popen(
@@ -949,6 +954,11 @@ def start_overlay_daemon(root: Path, port: int | None = None) -> int:
             desktop_note = f", desktop_app={app_path}"
         except OSError:
             pass
+    elif sys.platform.startswith("linux") and not no_app:
+        from collab.overlay import linux_desktop
+        launcher = linux_desktop.start(resolved_root, int(actual_port))
+        if launcher:
+            desktop_note = f", desktop_app={launcher}"
     print(f"collab-overlay started (pid={proc.pid}, url=http://{DEFAULT_HOST}:{actual_port}{desktop_note})")
     return 0
 
@@ -973,6 +983,9 @@ def stop_overlay_daemon(root: Path) -> int:
         return 1
 
     status = _inspect_overlay_pid(pid, resolved_root) if pid > 0 else "dead"
+    if sys.platform.startswith("linux") and status in ("match", "dead"):
+        from collab.overlay import linux_desktop
+        linux_desktop.stop(resolved_root)
     if status == "match":
         try:
             os.kill(pid, signal.SIGTERM)

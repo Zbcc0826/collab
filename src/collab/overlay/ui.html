@@ -1173,6 +1173,8 @@ button:enabled:active{transform:scale(.96)}
       let target = active;
       if (!target.isConnected && active.dataset.channel) {
         target = [...$('channels').children].find(b => b.dataset.channel === active.dataset.channel);
+      } else if (!target.isConnected && active.dataset.run) {
+        target = [...document.querySelectorAll('.peer-item')].find(n=>n.dataset.run===active.dataset.run && n.offsetWidth);
       } else if (!target.isConnected && id) {
         const current = [...$('feed').querySelectorAll('.msg')].find(m => m.dataset.message === id);
         target = current?.querySelectorAll('button')[index];
@@ -2388,7 +2390,7 @@ button:enabled:active{transform:scale(.96)}
   // 轮询只更新数字，节拍独立于三秒一次的数据刷新。
   function showMiniStatus(advance = false) {
     let items = state.miniItems || [];
-    if (state.peerProject === state.project && state.peerAttention > 0) {
+    if (state.peerHome && state.peerAttention > 0) {
       items = [['跨机',state.peerAttention], ...items.filter(([label]) => label !== '空闲')];
     }
     if (!items.length) return;
@@ -2417,6 +2419,18 @@ button:enabled:active{transform:scale(.96)}
       if (m.kind === 'call' && st in counts) counts[st]++;
       if (m.to) state.recipients.add(String(m.to).toLowerCase());
       if (m.from) state.recipients.add(String(m.from).toLowerCase());
+    }
+    const mix = state.project==='*' && !state.viewer && !state.pickupFromFilter &&
+      (!state.filters?.kind || state.filters.kind==='call') && state.peerMix;
+    const peerRows = [];
+    if (mix) for (const job of mix.jobs) {
+      const status = {sending:'pending',waiting:'pending',queued:'pending',failed:'error',
+                      revoked:'cancelled',uncertain:'error'}[job.state]||job.state;
+      const st = job.cancelling?'cancelling':status;
+      if (matchesFilter({kind:'call',to:job.agent,state:st})) {
+        peerRows.push({peer:job,dispatch:job.created*1000});
+        if (st in counts) counts[st]++;
+      }
     }
     const activeRunCnt = counts.running + counts.starting;
     const sum = `待办 ${counts.pending} · 运行 ${activeRunCnt} · 完成 ${counts.done} · 出错 ${counts.error}${counts.cancelling ? ` · 已请求中止 ${counts.cancelling}` : ''}${counts.cancelled ? ` · 已中止 ${counts.cancelled}` : ''}`;
@@ -2477,10 +2491,27 @@ button:enabled:active{transform:scale(.96)}
       ? visibleList.map(root => ({root, children: []}))
       : groupMessages(state.allMessages).filter(t => selected.has(t.root) || t.children.some(m => selected.has(m)));
 
+    // Keep device cards out of the local message model: no local retry, inbox, or ACL
+    // can act on a peer reference. The all-projects timeline just interleaves their views.
+    if (mix) {
+      const sent = m => Date.parse(m.created_at || m.ts) || 0;
+      const dispatch = m => m.kind==='call' && m.runs?.length>1
+        ? Math.max(sent(m), ...m.runs.map(run=>Date.parse(run.started_at)||0)) : sent(m);
+      for (const thread of threads) {
+        thread.dispatch=Math.max(dispatch(thread.root), ...thread.linked.map(dispatch));
+      }
+      threads.push(...peerRows);
+      threads.sort((a,b)=>a.dispatch-b.dispatch);
+    }
     const feed = $('feed');
     const keepBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 28;
     feed.replaceChildren();
-    if (!visibleList.length) {
+    if (mix?.more && peerRows.length) {
+      const older=el('button','peer-pager','查看更早的跨设备工单');
+      older.type='button'; older.onclick=mix.open;
+      feed.append(older);
+    }
+    if (!threads.length) {
       const filtered = state.pickupFromFilter || state.viewer || Object.values(state.filters || {}).some(Boolean);
       feed.append(el('div', 'empty', filtered ? '没有符合筛选条件的消息' : '暂无协作消息'));
     }
@@ -2489,6 +2520,10 @@ button:enabled:active{transform:scale(.96)}
     const laneName = { received: '收到', sent: '发出', other: '项目里其他人的往来' };
     let lastLane = '';
     for (const thread of threads) {
+      if (thread.peer) {
+        feed.append(mix.card(thread.peer,true));
+        continue;
+      }
       const m = thread.root;
       if (state.viewer && !state.pickupFromFilter && m.lane && m.lane !== lastLane) {
         lastLane = m.lane;
@@ -2571,7 +2606,8 @@ button:enabled:active{transform:scale(.96)}
       if (m.time || m.created_at) {
         // 今天的消息只显示时间；更早的消息加上日期（跨年再加年份），按本机时区的自然日判断。
         // 逻辑内联在这里：测试会把 renderMessages 单独抽出来运行，不能依赖外部函数。
-        const rawTime = String(m.time || m.created_at);
+        const rawTime = mix && thread?.root===m && thread.dispatch
+          ? new Date(thread.dispatch).toISOString() : String(m.time || m.created_at);
         let timeText = rawTime.replace(/^.*T/, '').slice(0, 8);
         const at = new Date(rawTime);
         if (!isNaN(at.getTime())) {
@@ -2814,7 +2850,7 @@ button:enabled:active{transform:scale(.96)}
       storeDel('collab-viewer');
     }
     updateFilterBtn();
-    const sig = projectIds + '>' + members.join(',') + '>' + state.project;
+    const sig = projectIds + '>' + members.join(',') + '>' + state.project + '>' + (state.peerHome||'') + '>' + state.peerAttention;
     if (sig === state.projSig && sel.options.length) return;
     state.projSig = sig;
     sel.replaceChildren();
@@ -2823,6 +2859,14 @@ button:enabled:active{transform:scale(.96)}
     allOpt.value = ALL_PROJECTS;
     allOpt.textContent = '◈ 全部项目';
     sel.append(allOpt, document.createElement('hr'));
+    if (state.peerHome && state.peerHome!==state.project && !all) {
+      const target=state.projects.find(p=>p.id===state.peerHome);
+      if (target) {
+        const option=el('option','','跨设备 · '+target.name+(state.peerAttention?' · '+state.peerAttention+' 待办':''));
+        option.value='@peers';
+        sel.append(option,document.createElement('hr'));
+      }
+    }
     for (const p of state.projects) {
       const o = document.createElement('option');
       o.value = p.id;
@@ -2916,7 +2960,7 @@ button:enabled:active{transform:scale(.96)}
   // Keep all extra requests, controls and polling out of unpaired workspaces.
   let peerUI, peerBundle;
   async function syncPeerProject(boundProject) {
-    const project = boundProject === state.project ? boundProject : null;
+    const project = boundProject && (boundProject === state.project || isAllProjects()) ? boundProject : null;
     state.peerProject = project;
     if (state.deferFeed) showMiniStatus();
     if (!project) {
@@ -2936,7 +2980,13 @@ button:enabled:active{transform:scale(.96)}
         }
         const {createPeers} = await peerBundle;
         if (!peerUI) peerUI = createPeers({$,el,svgEl,sceneButton,field,choices,sceneRequest,sizeLabel,
-                                           fileList,openModal,closeModal,state});
+                                           fileList,openModal,closeModal,state,frameViewer,frameTable,watchedDeliveries,
+                                           refreshMixed:()=>{
+                                             if(!isAllProjects() || state.deferFeed || !state.feedLoaded) return;
+                                             const restore=$('feed').contains(document.activeElement)?rememberFocus():null;
+                                             renderMessages(state.allMessages);
+                                             restore?.();
+                                           }});
       }
       if (project === state.peerProject) await peerUI.sync(project);
     } catch {
@@ -2955,8 +3005,9 @@ button:enabled:active{transform:scale(.96)}
       state.projects = Array.isArray(data.projects) ? data.projects : [];
       state.agents = Array.isArray(data.agents) ? data.agents : [];
       if (!isAllProjects() && !state.projects.some(p => p.id === state.project)) state.project = 'default';
-      fillProjectControls();
+      state.peerHome=data.peer_project||null;
       state.peerAttention = Number(data.peer_attention) || 0;
+      fillProjectControls();
       syncPeerProject(data.peer_project);
       const active=state.projects.find(p=>p.id===state.project);
       if (active?.scene?.enabled_groups?.length && !state.scenesLoading &&
@@ -3490,7 +3541,9 @@ button:enabled:active{transform:scale(.96)}
   $('btn-project').addEventListener('click', openCreateProject);
   $('btn-project-edit').addEventListener('click', openEditProject);
   $('project').addEventListener('change', () => {
-    state.project = $('project').value;
+    const peers=$('project').value==='@peers';
+    state.project = peers ? state.peerHome : $('project').value;
+    if(peers) state.showPeers=true;
     syncPeerProject(null);
     state.viewer = '';
     state.projSig = '';

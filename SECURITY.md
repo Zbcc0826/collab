@@ -10,13 +10,15 @@ The core mailbox is designed for **one user on one machine**. Every agent you re
 
 Do not expose a workspace, the HUD, or the API bridge to other users or to a network you do not control.
 
-### Paired devices in the development preview
+### Paired devices
 
 The optional [device inbox](docs/peers.zh-CN.md) assumes one owner controls both accounts and their SSH configuration. Keep the HUD on loopback. Pair only verified hosts. SSH carries framed messages in both directions. This feature never grants or revokes SSH access itself.
 
 Treat the entire private `.collab_peers/` directory as sensitive. Its SQLite database contains a per-pair key, local routing information, job inputs, results and decisions. It is protected by filesystem permissions, without application-level encryption at rest. Do not sync, share or commit it. Removing a link stops future transfers. Copies already delivered and any separate SSH access remain.
 
-Only fixed file inspection and individually approved, synthetic Cursor Ask tests are supported. The latter send arithmetic to the configured model provider and can consume quota. Linux requires Bubblewrap and uses a read-only mount of the installed CLI and its existing sign-in, an empty read-only job directory and a temporary home. The model client has network access. Possession of the local account remains a trust boundary.
+Paired file checks can run automatically. Cursor and CPU video jobs require approval for each run. A custom Cursor task sends the instructions, acceptance criteria, target filename and selected text to the configured model service and may consume quota. Inspect the content on both devices before confirming. Linux runs Cursor Ask in Bubblewrap with a temporary home, an empty read-only job directory and read-only mounts for the CLI and current sign-in. The client has network access. Treat the client and the local account as trusted.
+
+Collab saves the returned text in a private copy. Acceptance records a decision and leaves your project files untouched. Treat downloaded work as untrusted, especially scripts, patches and HTML. Video verification checks a fixed synthetic shot and its recorded outputs. It cannot establish the trustworthiness of the other computer.
 
 ### What Collab does to limit damage
 
@@ -65,13 +67,15 @@ Please do not open a public issue for a security problem. Use **Report a vulnera
 
 不要把工作区、浮层或 API 转发桥暴露给其他用户，或暴露到你无法掌控的网络。
 
-### 开发预览中的设备配对
+### 设备配对
 
 [跨设备收件箱](docs/peers.zh-CN.md)适用于同一所有者管理的可信账号和 SSH 配置。浮窗只监听本机。先核对 SSH 主机身份，再配对。双向事件通过同一条 SSH 会话传输。配对与撤权都不会调整 SSH 登录权限。
 
 请保管好整个 `.collab_peers/`。里面的 SQLite 队列保存配对密钥、路由、工单输入、交付和裁决。数据依靠文件权限保护，没有额外的应用层落盘加密。不要同步、共享或提交该目录。撤权可以阻止后续传输，已经交付的副本和独立的 SSH 登录权限仍然存在。
 
-目前仅开放固定文件检查、逐单批准的 Cursor 合成算术样题。后者会联系已配置的模型服务，可能消耗额度。Linux 要求 Bubblewrap，在临时家目录下只读挂载 CLI 和本机登录文件，任务目录只读且为空。模型客户端保留联网能力。同一系统账号下的其他进程仍属于信任范围。
+已授权的文件检查可自动执行。Cursor 和 CPU 视频工单逐轮确认。自定义 Cursor 单会把任务说明、验收条件、目标文件名和所选文本发给模型服务，可能消耗额度。请在两端确认前核对内容。Linux 用 Bubblewrap 运行 Cursor Ask，使用临时家目录、空白只读任务目录，只读挂载 CLI 和本机登录文件。客户端保留联网能力，请使用可信的客户端和系统账号。
+
+Collab 把返回的文本写入独立副本。验收只记录结论，不自动改项目文件。下载的脚本、补丁和网页等都需要人工审阅。视频复验只核对约定的合成镜头和交付记录，不能证明对端系统本身可信。
 
 ### Collab 做了哪些限制
 

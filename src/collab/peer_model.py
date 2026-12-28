@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import secrets
+import time
 import unicodedata
 from typing import Any
 
@@ -14,7 +15,13 @@ from collab import deliveries
 
 FILE = "file.inspect"
 CURSOR = "cursor.ask"
-ACTORS = {FILE: "file-check", CURSOR: "cursor-cli"}
+TASK = "cursor.task"
+RENDER = "video.render"
+VERIFY = "video.verify"
+MODEL = (CURSOR, TASK)
+VIDEO = (RENDER, VERIFY)
+ACTORS = {FILE: "file-check", CURSOR: "cursor-cli", TASK: "cursor-cli",
+          RENDER: "video-cpu", VERIFY: "video-cpu"}
 MAX_INPUT = 512 * 1024
 MAX_OUTPUT = 32 * 1024
 TERMINAL = {"done", "cancelled", "failed", "uncertain"}
@@ -64,29 +71,48 @@ def decode(value, limit=MAX_INPUT):
     return raw
 
 
+def check_data(action, data):
+    if action == CURSOR:
+        require(not data, "只读样题不接受文件和提示词")
+    elif action == TASK:
+        from collab.peer_tasks import parse
+        parse(data)
+    elif action in VIDEO:
+        from collab.peer_video import parse
+        parse(action, data)
+
+
 def make_plan(uid, origin, target, subject, action, data, call=None):
     require(isinstance(action, str) and action in ACTORS, "未开放此动作")
     require(isinstance(data, bytes) and len(data) <= MAX_INPUT, "附件上限 512 KiB")
-    require(action == FILE or not data, "只读样题不接受文件和提示词")
+    check_data(action, data)
     return dict(project_uid=uid, origin=origin, target=target, agent=ACTORS[action],
-                action=action, version=1, subject=text(subject).strip(),
+                action=action, version=2, sent_us=time.time_ns()//1000, subject=text(subject).strip(),
                 call_id=call or "call_" + secrets.token_hex(16), run_id="run_" + secrets.token_hex(16),
                 size=len(data), sha256=digest(data))
 
 
 def check_plan(plan, uid, origin, target, allowed, data):
-    exact(plan, "project_uid origin target agent action version subject call_id run_id size sha256")
+    # Keep existing plans byte-for-byte verifiable. New dispatches carry the sender's
+    # timestamp so an offline transfer cannot appear as a fresh job after reconnecting.
+    keys = "project_uid origin target agent action version subject call_id run_id size sha256"
+    require(isinstance(plan, dict))
+    if plan.get("version") == 2:
+        keys += " sent_us"
+        require(type(plan.get("sent_us")) is int and 0 < plan["sent_us"] < 2**53, "派单时间无效")
+    exact(plan, keys)
     action = plan["action"]
     require(isinstance(action, str) and action in ACTORS and action in allowed, "设备未授权此动作")
     require(plan["project_uid"] == uid and plan["origin"] == origin and plan["target"] == target
-            and plan["agent"] == ACTORS[action] and type(plan["version"]) is int and plan["version"] == 1,
+            and plan["agent"] == ACTORS[action] and type(plan["version"]) is int and plan["version"] in (1, 2),
             "项目、身份、执行器或版本不符")
     identifier(plan["call_id"], "call_")
     identifier(plan["run_id"], "run_")
     require(text(plan["subject"]) == plan["subject"].strip(), "标题无效")
-    require(isinstance(data, bytes) and (action == FILE or not data)
+    require(isinstance(data, bytes)
             and type(plan["size"]) is int and len(data) == plan["size"] <= MAX_INPUT
             and digest(data) == plan["sha256"], "输入大小或摘要不符")
+    check_data(action, data)
 
 
 def reference(plan):
@@ -117,6 +143,9 @@ def make_result(plan, files):
              plan_id=reference(plan)["plan_id"], delivery_id="dlv_" + secrets.token_hex(16),
              files=deliveries._file_entries(items))
     m["manifest_digest"] = deliveries._manifest_digest(m)
+    if plan["action"] in VIDEO:
+        from collab.peer_video import transport
+        return {"manifest": m, "files": transport(plan["action"], files)}
     return {"manifest": m, "files": {k: encode(v) for k, v in items}}
 
 
@@ -125,15 +154,24 @@ def verify_result(plan, data, result):
     exact(result, "manifest files")
     m = deliveries._validate_manifest(result["manifest"], project_id=plan["project_uid"],
                                       call_id=plan["call_id"], run_id=plan["run_id"])
-    require(m["plan_id"] == reference(plan)["plan_id"] and isinstance(result["files"], dict)
-            and len(result["files"]) == 2, "交付未绑定本轮计划")
-    files = {k: decode(v, MAX_OUTPUT) for k, v in result["files"].items()}
-    require(sum(map(len, files.values())) <= MAX_OUTPUT and
-            deliveries._file_entries(deliveries._normalize_files(files)) == m["files"], "文件清单校验不通过")
+    require(m["plan_id"] == reference(plan)["plan_id"] and isinstance(result["files"], dict),
+            "交付未绑定本轮计划")
+    if plan["action"] in VIDEO:
+        from collab.peer_video import unpack
+        files = unpack(plan, data, result["files"])
+    else:
+        limit = 52 * 1024 if plan["action"] == TASK else MAX_OUTPUT
+        require(len(result["files"]) == 2, "交付文件数量不符")
+        files = {k: decode(v, limit) for k, v in result["files"].items()}
+        require(sum(map(len, files.values())) <= limit, "交付总大小不符")
+    require(deliveries._file_entries(deliveries._normalize_files(files)) == m["files"], "文件清单校验不通过")
     if plan["action"] == FILE:
         from collab.peer_actions import verify_inspection
         verify_inspection(data, files)
-    else:
+    elif plan["action"] == TASK:
+        from collab.peer_tasks import verify
+        verify(plan, data, files)
+    elif plan["action"] == CURSOR:
         require(files == cursor_files(plan, challenge(plan)[1]), "只读答案不匹配")
     return files
 
@@ -142,8 +180,12 @@ def receipt(result):
     return {key: result["manifest"][key] for key in ("delivery_id", "manifest_digest")}
 
 
-def checked_review(value):
-    exact(value, "verdict comment")
+def checked_review(value, action=None):
+    if action == RENDER and isinstance(value, dict) and value.get("verdict") == "accept":
+        exact(value, "verdict comment played")
+        require(value["played"] is True, "通过前请完整播放本轮样片并确认")
+    else:
+        exact(value, "verdict comment")
     require(value["verdict"] in VERDICTS, "裁决无效")
     text(value["comment"], 500, empty=value["verdict"] == "accept")
     return value

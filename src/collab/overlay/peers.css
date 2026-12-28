@@ -6,7 +6,16 @@
 #peer-bar .peer-tab{border:0;border-radius:9px;padding:5px 10px;background:transparent;color:var(--fg2)}
 #peer-bar .peer-tab[aria-pressed=true]{background:#fff;color:var(--accent);box-shadow:0 1px 3px #2148781f;font-weight:650}
 #peer-bar .run-primary{margin-left:auto;padding-inline:12px;border-radius:10px;font-weight:600}
-#peer-feed{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:11px 12px 16px}
+#peer-feed{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;padding:0}
+.peer-head,.peer-scroll{min-height:0;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain}
+.peer-head{flex:none;max-height:60%;padding:10px 12px 0}
+.peer-scroll{flex:1;position:relative;padding:2px 12px 12px;overflow-anchor:none}
+.peer-pager{display:block;margin:6px auto 9px;border:0;background:var(--card);color:var(--accent);font:inherit;cursor:pointer;border-radius:9px;padding:7px 12px}
+.peer-mixed{flex:none}
+.peer-context{display:flex;align-items:center;gap:7px;min-width:0;font-size:11.5px;color:var(--fg3)}
+.peer-kind{flex:none;font-weight:550;color:var(--indigo)}
+.peer-project{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.peer-mixed .peer-action{color:var(--fg3);margin-left:auto;flex:none}
 .peer-devices{background:#ffffff8f;border-radius:13px;box-shadow:0 0 0 1px var(--line);padding:10px 12px}
 .peer-devices summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px}
 .peer-devices summary::-webkit-details-marker{display:none}
@@ -41,7 +50,6 @@
 .peer-route svg{flex:none}
 .peer-empty{text-align:center;line-height:1.7;color:var(--fg3);padding:34px 14px}
 .peer-empty h3{font-size:14px;color:var(--fg);margin:0 0 4px}
-.peer-page{display:flex;align-items:center;gap:10px;justify-content:center;padding:11px 0}
 .peer-sheet .peer-title{font-size:14px;font-weight:620;line-height:1.45}
 .peer-sheet .peer-info{overflow-wrap:anywhere;background:#fff;border-radius:12px;padding:11px 12px;box-shadow:0 0 0 1px var(--line);display:grid;gap:5px}
 .peer-sheet .peer-answer{white-space:pre-wrap;font:12px/1.7 var(--mono);color:var(--fg);overflow-wrap:anywhere}
@@ -63,7 +71,7 @@
   #peer-bar{padding-inline:7px}
   #peer-bar .peer-tab{padding-inline:7px}
   #peer-bar .run-primary{padding-inline:9px}
-  #peer-feed{padding:8px}
+  .peer-head,.peer-scroll{padding-inline:8px}
   .peer-item{padding:9px 10px}
   .peer-route,.peer-sub{gap:4px}
   .peer-sheet .cbtn{padding-inline:8px}
@@ -80,3 +88,44 @@
 .peer-sheet .peer-number{font:650 22px/1.15 var(--font);font-variant-numeric:tabular-nums;color:var(--green)}
 .peer-devices summary .peer-online,.peer-devices summary .peer-away{margin-left:auto}
 .peer-devices summary:after{margin-left:4px}
+.peer-filter button,.peer-filters-active button{min-height:30px;font-size:12px;color:var(--fg2)}
+.peer-filter .peer-find{display:inline-flex;align-items:center;gap:5px;flex:none}
+.peer-filter .peer-find svg{flex:none}
+.peer-filters-active:empty{display:none}
+.peer-filters-active{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 1px 10px;padding:2px 6px 2px 10px;background:var(--accent-soft);border-radius:9px;color:var(--fg2);font-size:12px}
+.peer-filters-active span{min-width:0;overflow-wrap:anywhere;line-height:1.5}
+.peer-filters-active button{flex:none;color:var(--accent);background:none;border:0;font-family:inherit;font-weight:550;cursor:pointer;padding:4px 6px}
+.peer-download{display:inline-flex;align-items:center;text-decoration:none}
+.peer-sheet :is(.peer-answer,.peer-title,.peer-caption,.peer-data,.peer-info){-webkit-user-select:text;user-select:text}
+.peer-filter button:focus-visible,.peer-filters-active button:focus-visible,.peer-sheet .peer-download:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media(hover:hover){.peer-filter button:hover,.peer-filters-active button:hover{background:var(--card)}}
+.peer-device-head,.peer-device-title,.peer-device-meta,.peer-cap-row{display:flex;align-items:baseline;gap:5px 9px;min-width:0}
+.peer-device-head{justify-content:space-between}
+.peer-device-title,.peer-device-meta{flex-wrap:wrap}
+.peer-device-title strong{line-height:1.5;overflow-wrap:anywhere}
+.peer-short-id{font:11px/1.4 var(--mono);color:var(--fg3);user-select:text;-webkit-user-select:text}
+.peer-device-meta{margin:4px 0 6px;font-size:11.5px;color:var(--fg3)}
+.peer-device-meta .is-pending{color:var(--amber);font-weight:550}
+.peer-cap-row{color:var(--fg2);line-height:1.6}
+.peer-cap-row span:first-child{color:var(--fg3);flex:none}
+.peer-advice{margin:7px 0 0;padding:6px 8px;border-left:2px solid var(--amber);background:var(--pending);color:var(--fg2);font-size:12px;line-height:1.6}
+.peer-device-text small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.peer-sheet .peer-coords{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.peer-sheet .peer-inputs,.peer-sheet .peer-task-desc{display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
+.peer-sheet .peer-inputs:empty{display:none}
+.peer-inputs .peer-block{flex:1;min-width:0}
+.peer-sheet .peer-task-desc p:not(.peer-caption){margin:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;color:var(--fg2);-webkit-user-select:text;user-select:text}
+.peer-sheet .peer-block{overflow-wrap:anywhere;min-width:0}
+.peer-sheet .peer-block[open]{padding-bottom:4px}
+.peer-sheet .peer-block[open] summary{margin-bottom:5px}
+.peer-sheet .peer-block pre{margin:0;max-height:30vh;overflow:auto;white-space:pre-wrap;font:12px/1.55 var(--mono);tab-size:2}
+.peer-sheet .peer-task-desc h4{color:var(--fg2);margin:0}
+.peer-sheet .peer-task-desc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:11px}
+.peer-sheet .scene-movie{margin:4px 0 6px}
+.peer-sheet .peer-inputs .m-acts{align-items:baseline}
+.peer-sheet input[type=file]{max-width:100%;min-width:0}
+.peer-sheet .scene-check input{flex:none;width:auto}
+.peer-sheet .scene-check{line-height:1.5;font-size:12px}
+.peer-sheet .peer-info>details{margin-top:6px}
+.peer-sheet .peer-info .frame-table{font-size:11px}
+.peer-sheet .peer-info .sample-tabs .cbtn{min-width:0;padding-inline:0}

@@ -146,10 +146,15 @@ def serve_file(handler, root: Path, ref: dict, slot: str) -> None:
         raise PermissionError("请通过本机浮窗访问交付")
     msg, run = lookup(root, ref)
     files = plans.read_delivery(root, msg, run)
+    serve_verified(handler, run["delivery"] if slot == "bundle" else None, files, slot)
+
+
+def serve_verified(handler, manifest, files, slot):
+    """Send only bytes checked by the local or paired job's own verifier."""
     if slot == "bundle":
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("manifest.json", plans.encode(run["delivery"]))
+            archive.writestr("manifest.json", plans.encode(manifest))
             for name, payload in files.items():
                 archive.writestr(name, payload)
         data = buf.getvalue()
@@ -184,7 +189,7 @@ def serve_file(handler, root: Path, ref: dict, slot: str) -> None:
     if request:
         handler.send_header("Content-Range", f"bytes {left}-{right}/{total}")
     if slot == "bundle":
-        handler.send_header("Content-Disposition", f'attachment; filename="{ref["delivery_id"]}.zip"')
+        handler.send_header("Content-Disposition", f'attachment; filename="{manifest["delivery_id"]}.zip"')
     handler.send_header("Content-Type", mime)
     handler.send_header("Accept-Ranges", "bytes")
     handler.send_header("Content-Length", str(right - left + 1))

@@ -6,7 +6,18 @@ All notable changes to Collab are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
-### Local preview / 本机预览
+## [1.0.0] - 2026-12-28
+
+### Device collaboration / 跨设备协作
+
+- Pair trusted nodes over SSH. Send a named order, confirm one run, download its verified delivery and review it. The overlay groups retries and lets you search by device, direction or title.
+- 「全部项目」按时间混排本机和跨设备工单，标注所属项目。最新派单在底部，重发移到最新，回复、查收和验收保持原位。
+- 指定设备派单，按轮次批准。自定义 Cursor 单只接收明确选择的文本，写独立副本，支持查看差异、要求修改和重新派单。验收不合入文件。
+- Send a five-second CPU shot for rendering. A separately authorized return job can replay the same delivery with a different local toolchain and compare all 120 frames.
+- Linux 浮窗支持标题双击、拖动与保存交付包。保留本机每周单窗口额度识别和 4 小时的显式工单超时上限。
+- See [device setup and limits](docs/peers.zh-CN.md). Pairing and new execution actions are opt-in. Existing inboxes stay in place.
+
+### Local scenes / 本机场景
 
 - An opt-in video or blank preset controls which tools appear when posting a task. Each action needs a separate local confirmation. Existing projects keep their previous behavior.
 - 可选视频和空白预设。逐单核对输入、执行步骤和工具版本。支持媒体探测、CPU 样片合成、独立复建和同帧审片。

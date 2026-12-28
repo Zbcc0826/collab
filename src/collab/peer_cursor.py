@@ -1,4 +1,4 @@
-"""Fixed process boundary for one approved, synthetic Cursor Ask request."""
+"""Process boundary for one approved Cursor Ask request. Custom inputs go through stdin."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ BWRAP = "/usr/bin/bwrap"
 GUEST = Path("/home") / "agent"
 
 
-def _linux(program, folder, scratch):
+def _linux(program, folder, scratch, *, task=False):
     """Expose only the installed CLI and its existing sign-in, never the user's real workspace.
 
     Cursor's internal command sandbox is not available on every Linux kernel. Here the entire
@@ -53,6 +53,13 @@ def _linux(program, folder, scratch):
             args.extend(["--ro-bind", directory, directory])
     for name in ("/bin", "/lib", "/lib64"):
         args.extend(["--symlink", "usr"+name, name])
+    if task:
+        # A fresh CLI profile, no MCP registrations or project config from either peer.
+        # Keep the explicit deny list in addition to the external, read-only process boundary.
+        policy = scratch / "cli-config.json"
+        policy.write_text('{"version":1,"permissions":{"allow":[],"deny":'
+                          '["Read(**)","Write(**)","Shell(*)","WebFetch(*)","WebSearch(*)","Mcp(*)"]}}')
+        args.extend(["--ro-bind", str(policy), str(GUEST/".config/cursor/cli-config.json")])
     args.extend(["--ro-bind", str(auth), str(GUEST/".config/cursor/auth.json"),
                  "--ro-bind", str(binary.parent), "/opt/agent",
                  "--ro-bind", str(folder), "/job", "--chdir", "/job", "--remount-ro", "/",
@@ -64,6 +71,8 @@ def _linux(program, folder, scratch):
 
 @contextlib.contextmanager
 def invocation(program, prompt):
+    task = prompt is None
+    require(not task or sys.platform.startswith("linux"), "自定义 Cursor 单需要已隔离的 Linux 执行端")
     with tempfile.TemporaryDirectory(prefix="collab-readonly-") as workspace, \
             tempfile.TemporaryDirectory(prefix="collab-runtime-") as runtime:
         folder = Path(workspace)
@@ -74,14 +83,16 @@ def invocation(program, prompt):
             require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o500
                     and info.st_uid == os.getuid() and not any(folder.iterdir()), "只读工作目录不符合要求")
             if sys.platform.startswith("linux"):
-                args, env, path = _linux(program, folder, Path(runtime))
+                args, env, path = _linux(program, folder, Path(runtime), task=task)
             else:
                 require(sys.platform == "darwin", "当前平台未配置只读执行环境")
                 env = {k:v for k,v in os.environ.items() if k in ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL")}
                 env["PATH"] = os.pathsep.join((str(Path(program).parent), "/usr/local/bin", "/usr/bin", "/bin"))
                 args, path = [program, "--sandbox", "enabled"], workspace
-            args.extend(["--mode", "ask", "--print", "--output-format", "json", "--workspace", path,
-                         "--trust", prompt])
+            args.extend(["--mode", "ask", "--print", "--output-format", "stream-json" if task else "json",
+                         "--workspace", path, "--trust"])
+            if not task:
+                args.append(prompt)
             yield args, env, workspace
             require(not any(folder.iterdir()), "只读工作目录有变化")
         finally:

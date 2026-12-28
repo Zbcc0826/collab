@@ -7,8 +7,8 @@
 Collab 是一个放在本机文件系统里的协作收件箱，让不同的 AI 编程 Agent 互相派活。Codex CLI、Cursor CLI、Antigravity、Claude，或任意命令行工具和 HTTP 模型，都可以把任务投到对方的收件箱，执行、读取结果并评审。本机收件箱以 JSON 文件存放消息。
 
 - **基础协作**使用 Python 3.9 或更高版本的标准库，支持 macOS 和 Linux。
-- **开发预览**提供[本机场景和逐轮验收](docs/local-scenes.zh-CN.md)。空白项目可以直接派人工单，视频项目可选接入本机 FFmpeg 与 ffprobe。建议用独立工作区试用。
-- **[跨设备预览](docs/peers.zh-CN.md)** 可以在两端浮窗选设备、派单、查收和验收。两台可信电脑共用一条 SSH 会话，支持小文件检查和逐单确认的 Cursor 只读样题。请给每个节点用独立目录。
+- **[本机场景和逐轮验收](docs/local-scenes.zh-CN.md)** 支持在空白项目派人工单，在视频项目接入本机 FFmpeg 与 ffprobe。
+- **[跨设备协作](docs/peers.zh-CN.md)** 支持通过 SSH 给 Linux 上的 Cursor 派自定义单、查看独立副本差异，也能合成 5 秒基准片并派回原机逐帧复验。「全部项目」按派单时间混排本机和跨设备工单。
 - **当前发布版本**和变动见[变更记录](CHANGELOG.md)。
 
 <p align="center">
