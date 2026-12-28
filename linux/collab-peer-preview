@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# 独立预览不沿用现用版的工作区、端口或用量扫描。
+set -euo pipefail
+umask 077
+export COLLAB_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+export COLLAB_OVERLAY_PORT="${COLLAB_PREVIEW_PORT:-18892}"
+if [[ ! "$COLLAB_OVERLAY_PORT" =~ ^[1-9][0-9]{3,4}$ ]] ||
+   (( COLLAB_OVERLAY_PORT == 18790 || COLLAB_OVERLAY_PORT < 1024 || COLLAB_OVERLAY_PORT > 65535 )); then
+  echo "请选择独立预览端口" >&2
+  exit 2
+fi
+[[ -f "$COLLAB_ROOT/.collab_peers/queue.sqlite3" ]] || { echo "请先执行 peer init" >&2; exit 2; }
+export COLLAB_PEER_PREVIEW=1
+export COLLAB_CODEX_SESSIONS_DIR="$COLLAB_ROOT/.preview-sessions"
+export COLLAB_CODEX_PROBE=0 COLLAB_AGY_LIVE_QUOTA_DISABLE=1
+exec "$COLLAB_ROOT/linux/collab-overlay" "$@"

@@ -1,0 +1,558 @@
+"""Opt-in, node-local mailbox. A job transition and its outgoing event commit together."""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import secrets
+import sqlite3
+import stat
+import time
+from pathlib import Path
+
+from collab import projects
+from collab.peer_model import (ACTORS, CURSOR, TERMINAL, check_plan, checked_review, decode,
+                               digest, encode, exact, identifier, make_plan, make_result, pack, receipt,
+                               reference, require, text, verify_result)
+
+FOLDER = ".collab_peers"
+DATABASE = "queue.sqlite3"
+FRESH = 12
+MAX_BACKLOG = 64
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS node (
+    id TEXT PRIMARY KEY, label TEXT NOT NULL, project TEXT NOT NULL, uid TEXT NOT NULL,
+    cursor INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS links (
+    id TEXT PRIMARY KEY, label TEXT NOT NULL, secret BLOB NOT NULL,
+    host TEXT, remote_dir TEXT, outbound TEXT NOT NULL, inbound TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1, last_seen REAL DEFAULT 0, error TEXT DEFAULT '',
+    sent INTEGER DEFAULT 0, received INTEGER DEFAULT 0, received_digest TEXT DEFAULT '',
+    confirmed INTEGER DEFAULT 0, worker INTEGER DEFAULT 0, drained INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS jobs (
+    origin TEXT NOT NULL, call_id TEXT NOT NULL, run_id TEXT NOT NULL, peer TEXT NOT NULL,
+    plan TEXT NOT NULL, content BLOB NOT NULL, state TEXT NOT NULL, result TEXT,
+    started INTEGER DEFAULT 0, cancelling INTEGER DEFAULT 0, acked REAL, review TEXT,
+    created REAL NOT NULL, updated REAL NOT NULL, reason TEXT DEFAULT '',
+    PRIMARY KEY (origin, call_id, run_id), FOREIGN KEY(peer) REFERENCES links(id));
+CREATE INDEX IF NOT EXISTS jobs_by_time ON jobs(updated DESC);
+CREATE INDEX IF NOT EXISTS jobs_by_state ON jobs(state, created);
+CREATE TABLE IF NOT EXISTS outbox (
+    peer TEXT NOT NULL, seq INTEGER NOT NULL, payload TEXT NOT NULL, sent INTEGER DEFAULT 0,
+    run_id TEXT, PRIMARY KEY(peer,seq), FOREIGN KEY(peer) REFERENCES links(id));
+CREATE TABLE IF NOT EXISTS history (
+    origin TEXT, call_id TEXT, run_id TEXT, event TEXT, stamp REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS history_job ON history(origin,call_id,run_id);
+"""
+KEY = "origin=? AND call_id=? AND run_id=?"
+REF = ("origin", "call_id", "run_id", "plan_id")
+CURSOR_GRANT_SECONDS = 300
+TODO = ("peer IN (SELECT id FROM links WHERE enabled=1) AND "
+        "((origin=? AND state='done' AND review IS NULL) OR (origin!=? AND state IN ('waiting','uncertain')))")
+
+
+def _safe(path, directory):
+    st = path.lstat()
+    require(st.st_uid == os.getuid() and not st.st_mode & 0o077 and
+            (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink == 1),
+            "跨设备目录或队列必须由本机账号独占")
+
+
+def enabled(root):
+    return (Path(root) / FOLDER / DATABASE).is_file()
+
+
+def jobkey(item):
+    return tuple(item[k] for k in REF[:3])
+
+
+def online(link):
+    return bool(link["enabled"] and not link["error"] and 0 <= time.time()-link["last_seen"] < FRESH)
+
+
+def _one(db, sql, params=()):
+    row = db.execute(sql, params).fetchone()
+    require(row is not None, "找不到指定设备或轮次")
+    return row
+
+
+def _link(db, peer):
+    row = _one(db, "SELECT * FROM links WHERE id=?", (identifier(peer),))
+    require(row["enabled"], "设备已撤权")
+    return row
+
+
+def _job(db, ref):
+    exact(ref, " ".join(REF))
+    identifier(ref["origin"])
+    identifier(ref["call_id"], "call_")
+    identifier(ref["run_id"], "run_")
+    row = _one(db, "SELECT * FROM jobs WHERE "+KEY, jobkey(ref))
+    require(reference(json.loads(row["plan"])) == ref, "计划已变化，请重新核对")
+    return row
+
+
+def _history(db, ref, event):
+    db.execute("INSERT INTO history VALUES (?,?,?,?,?)", (*jobkey(ref), event, time.time()))
+
+
+def _change(db, ref, event, **values):
+    values["updated"] = time.time()
+    db.execute("UPDATE jobs SET "+",".join(k+"=?" for k in values)+" WHERE "+KEY,
+               (*values.values(), *jobkey(ref)))
+    _history(db, ref, event)
+
+
+def _enqueue(db, peer, kind, ref, **fields):
+    seq = _link(db, peer)["sent"]+1
+    db.execute("UPDATE links SET sent=? WHERE id=?", (seq, peer))
+    body = pack(dict(kind=kind, ref=ref, **fields))
+    db.execute("INSERT INTO outbox(peer,seq,payload,run_id) VALUES(?,?,?,?)", (peer, seq, body, ref["run_id"]))
+
+
+def _insert(db, peer, plan, data, state):
+    now = time.time()
+    db.execute("INSERT INTO jobs(origin,call_id,run_id,peer,plan,content,state,created,updated) "
+               "VALUES (?,?,?,?,?,?,?,?,?)", (*jobkey(plan), peer, pack(plan), data, state, now, now))
+    _history(db, plan, state)
+
+
+def _progress(db, row, state, reason="", result=None):
+    ref = reference(json.loads(row["plan"]))
+    _change(db, ref, state, state=state, reason=reason, result=pack(result) if result else None, cancelling=0)
+    _enqueue(db, row["peer"], "progress", ref, state=state, reason=reason, result=result)
+
+
+def _validate(node, row, result=None):
+    plan = json.loads(row["plan"])
+    outgoing = node["id"] == row["origin"]
+    check_plan(plan, node["uid"], node["id"] if outgoing else row["peer"],
+               row["peer"] if outgoing else node["id"], ACTORS, row["content"])
+    require(jobkey(plan) == jobkey(row), "工单归属不符")
+    return verify_result(plan, row["content"], result or json.loads(row["result"]))
+
+
+class Store:
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        self.path = self.root / FOLDER
+        self.file = self.path / DATABASE
+        _safe(self.path, True)
+        _safe(self.file, False)
+        with self.tx(False) as db:
+            self.node = dict(_one(db, "SELECT * FROM node"))
+        self.id = self.node["id"]
+
+    @classmethod
+    def init(cls, root, label, project, cursor=False, uid=None):
+        root = Path(root).resolve()
+        require(not projects.get_project(root, project)["archived"], "项目已归档")
+        text(label, 48)
+        uid = uid or "p-"+secrets.token_hex(14)
+        require(isinstance(uid, str) and re.fullmatch(r"p-[0-9a-f]{28}", uid), "项目 UID 无效")
+        folder = root / FOLDER
+        folder.mkdir(mode=0o700, exist_ok=True)
+        _safe(folder, True)
+        path = folder / DATABASE
+        require(not path.exists(), "节点已初始化，禁止覆盖")
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.executescript(SCHEMA)
+            db.execute("INSERT INTO node VALUES(?,?,?,?,?)", ("node_"+secrets.token_hex(16),
+                        label, project, uid, int(cursor)))
+            db.commit()
+        return cls(root)
+
+    @contextlib.contextmanager
+    def tx(self, write=True):
+        _safe(self.path, True)
+        _safe(self.file, False)
+        with contextlib.closing(sqlite3.connect(self.file.as_uri()+"?mode=rw", timeout=5, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA synchronous=FULL")
+            with db:
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield db
+
+    def active(self):
+        # Read only. Recreating a missing project on a connection heartbeat could restore access.
+        rows = [row for row in projects._load(self.root)["projects"]
+                if isinstance(row, dict) and row.get("id") == self.node["project"]]
+        require(len(rows) == 1 and not rows[0].get("archived"), "绑定项目不可用或已归档")
+
+    def worker_active(self):
+        """The SSH endpoint and the executor can run in different processes."""
+        try:
+            fd = os.open(self.path / "executor.lock", os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+        finally:
+            os.close(fd)
+
+    def identity(self):
+        return {k: self.node[k] for k in ("id", "label", "project", "uid")}
+
+    def pair(self, peer, label, key, outbound, inbound, host=None, remote_dir=None):
+        identifier(peer)
+        require(peer != self.id and isinstance(key, bytes) and len(key) == 32, "配对参数无效")
+        text(label, 48)
+        for group in (outbound, inbound):
+            require(isinstance(group, list) and all(isinstance(a, str) and a in ACTORS for a in group)
+                    and len(group) == len(set(group)), "无效授权")
+        require(CURSOR not in inbound or self.node["cursor"], "本机未启用 Cursor 样题")
+        self.active()
+        with self.tx() as db:
+            require(not db.execute("SELECT 1 FROM links WHERE id=?", (peer,)).fetchone(), "该设备已登记")
+            db.execute("INSERT INTO links(id,label,secret,host,remote_dir,outbound,inbound) VALUES(?,?,?,?,?,?,?)",
+                       (peer, label, key, host, remote_dir, pack(outbound), pack(inbound)))
+
+    def link(self, peer):
+        with self.tx(False) as db:
+            return dict(_link(db, peer))
+
+    def deactivate(self, peer):
+        with self.tx() as db:
+            _link(db, peer)
+            db.execute("UPDATE links SET enabled=0, secret=X'', last_seen=0 WHERE id=?", (peer,))
+            for row in db.execute("SELECT * FROM jobs WHERE peer=? AND origin=? "
+                                  "AND state IN ('queued','waiting','running')", (peer, peer)).fetchall():
+                ref = reference(json.loads(row["plan"]))
+                if row["state"] == "running":
+                    _change(db, ref, "revoked", cancelling=1)
+                else:
+                    _change(db, ref, "revoked", state="cancelled", reason="已撤权")
+            # Stop tracking locally. A revoked stream cannot prove that the remote job stopped.
+            for row in db.execute("SELECT origin,call_id,run_id FROM jobs WHERE peer=? AND "
+                                  "((origin=? AND state IN ('sending','queued','waiting','running')) "
+                                  "OR state='uncertain')", (peer, self.id)).fetchall():
+                _change(db, row, "revoked", state="revoked", cancelling=0,
+                        reason="已撤权，停止跟踪。此前启动的任务需在执行设备核实。")
+            db.execute("DELETE FROM outbox WHERE peer=?", (peer,))
+
+    def status(self, peer, error=""):
+        with self.tx() as db:
+            db.execute("UPDATE links SET last_seen=coalesce(?,last_seen),error=?,drained=0 WHERE id=? AND enabled=1",
+                       (None if error else time.time(), error, peer))
+
+    def post(self, peer, subject, action, data, *, previous=None, request_id=None):
+        self.active()
+        subject = text(subject).strip()
+        with self.tx() as db:
+            link = _link(db, peer)
+            require(action in json.loads(link["outbound"]), "对端没有开放此动作")
+            call = None
+            if previous is not None:
+                old = _job(db, previous)
+                require(old["origin"] == self.id and old["peer"] == peer and old["state"] in
+                        ("done", "cancelled", "failed"), "上一轮未确认停止，不能重跑")
+                call = old["call_id"]
+                require(_one(db, "SELECT run_id FROM jobs WHERE origin=? AND call_id=? ORDER BY rowid DESC",
+                             (self.id, call))[0] == old["run_id"], "已有更新轮次")
+            elif request_id is not None:
+                call = identifier(request_id, "call_")
+                first = db.execute("SELECT * FROM jobs WHERE origin=? AND call_id=? ORDER BY rowid",
+                                   (self.id, call)).fetchone()
+                if first:
+                    p = json.loads(first["plan"])
+                    require((first["peer"], p["subject"], p["action"], first["content"]) ==
+                            (peer, subject, action, data), "同一派单号对应不同内容")
+                    return reference(p)
+            require(link["sent"] - link["confirmed"] < MAX_BACKLOG, "离线积压，请先同步")
+            plan = make_plan(self.node["uid"], self.id, peer, subject, action, data, call)
+            _insert(db, peer, plan, data, "sending")
+            ref = reference(plan)
+            _enqueue(db, peer, "offer", ref, plan=plan, data=encode(data))
+            return ref
+
+    def retry(self, ref):
+        with self.tx(False) as db:
+            row = _job(db, ref)
+            plan = json.loads(row["plan"])
+        return self.post(row["peer"], plan["subject"], plan["action"], row["content"], previous=ref)
+
+    def cancel(self, ref):
+        with self.tx() as db:
+            row = _job(db, ref)
+            require(row["origin"] == self.id and row["state"] not in TERMINAL, "只能取消本机派出的未结束工单")
+            if row["cancelling"]:
+                return
+            _link(db, row["peer"])
+            # If no byte has left this node, replace the offer with an empty sequence slot.
+            if row["state"] == "sending" and db.execute(
+                    "UPDATE outbox SET payload=? WHERE peer=? AND run_id=? AND sent=0",
+                    (pack({"kind":"skip"}), row["peer"], ref["run_id"])).rowcount:
+                _change(db, ref, "cancelled", state="cancelled", reason="发出前取消")
+            else:
+                _change(db, ref, "cancel_requested", cancelling=1)
+                _enqueue(db, row["peer"], "cancel", ref)
+
+    def decide_incoming(self, ref, allow):
+        self.active()
+        with self.tx() as db:
+            row = _job(db, ref)
+            require(row["origin"] == row["peer"] and row["state"] == "waiting", "此轮不在等待接单")
+            link = _link(db, row["peer"])
+            if allow:
+                require(online(link), "连接待核对，请重连后再同意")
+                _progress(db, row, "queued")
+            else:
+                _progress(db, row, "cancelled", "接单端拒绝")
+
+    def reconcile(self, ref):
+        """The executor's owner attests the old process has stopped, without claiming any delivery."""
+        self.active()
+        with self.tx() as db:
+            row = _job(db, ref)
+            require(row["origin"] == row["peer"] and row["state"] == "uncertain",
+                    "仅执行端可以核对状态不明的轮次")
+            require(online(_link(db, row["peer"])), "请重连后核对")
+            _progress(db, row, "failed", "执行端已核实进程退出，无可验收的交付。额度请另行核对。")
+
+    def pickup(self, ref, delivery, review=None):
+        self.active()
+        with self.tx() as db:
+            row = _job(db, ref)
+            link = _link(db, row["peer"])
+            require(row["origin"] == self.id and row["state"] == "done", "仅发单设备可以查收和验收")
+            require(receipt(json.loads(row["result"])) == delivery, "交付编号或摘要不匹配")
+            _validate(self.node, row)
+            if review is not None:
+                checked_review(review)
+                require(online(link) and row["acked"] and not row["review"], "需在线、已查收且未裁决")
+                _change(db, ref, "review", review=pack(review))
+                _enqueue(db, row["peer"], "review", ref, delivery=delivery, review=review)
+            elif not row["acked"]:
+                _change(db, ref, "pickup", acked=time.time())
+                _enqueue(db, row["peer"], "pickup", ref, delivery=delivery)
+
+
+    def outgoing(self, peer):
+        self.active()
+        with self.tx() as db:
+            link = _link(db, peer)
+            row = db.execute("SELECT * FROM outbox WHERE peer=? ORDER BY seq LIMIT 1", (peer,)).fetchone()
+            if row and not row["sent"]:
+                db.execute("UPDATE outbox SET sent=1 WHERE peer=? AND seq=?", (peer, row["seq"]))
+            return dict(uid=self.node["uid"], worker=self.worker_active(), ack=link["received"],
+                        seq=row["seq"] if row else 0,
+                        event=json.loads(row["payload"]) if row else None)
+
+    def incoming(self, peer, packet):
+        """Stop and wait per direction. Lost acknowledgements repeat only the last durable event."""
+        exact(packet, "uid seq event ack worker")
+        require(type(packet["worker"]) is bool, "执行器状态无效")
+        require(packet["uid"] == self.node["uid"], "未授权的项目")
+        seq, ack, event = (packet[k] for k in ("seq", "ack", "event"))
+        require(all(type(i) is int and 0 <= i < 2**63 for i in (seq, ack))
+                and (isinstance(event, dict) if seq else event is None), "错误的事件序号")
+        self.active()
+        with self.tx() as db:
+            link = _link(db, peer)
+            advanced = False
+            if ack != link["confirmed"]:
+                require(ack == link["confirmed"]+1 and
+                        db.execute("DELETE FROM outbox WHERE peer=? AND seq=? AND sent=1", (peer,ack)).rowcount,
+                        "对端确认序号不符")
+                db.execute("UPDATE links SET confirmed=? WHERE id=?", (ack,peer))
+                advanced = True
+            if seq:
+                fingerprint = digest(pack(event).encode())
+                if seq == link["received"]:
+                    require(fingerprint == link["received_digest"], "重投内容已变化")
+                else:
+                    require(seq == link["received"]+1, "事件序号不连续")
+                    self._apply(db, link, event)
+                    db.execute("UPDATE links SET received=?,received_digest=? WHERE id=?", (seq,fingerprint,peer))
+                    advanced = True
+            # Drain previously queued cancellations before the worker takes an offline job.
+            if (advanced or not online(link) or time.time()-link["last_seen"] >= 3
+                    or packet["worker"] != link["worker"] or (not seq) != link["drained"]):
+                db.execute("UPDATE links SET last_seen=?,error='',worker=?,drained=? WHERE id=?",
+                           (time.time(), packet["worker"], not seq, peer))
+            return advanced
+
+    def _apply(self, db, link, event):
+        peer = link["id"]
+        kind = event.get("kind")
+        if kind == "skip":
+            exact(event, "kind")
+            return
+        if kind == "offer":
+            exact(event, "kind ref plan data")
+            plan = event["plan"]
+            data = decode(event["data"])
+            check_plan(plan, self.node["uid"], peer, self.id, json.loads(link["inbound"]), data)
+            ref = reference(plan)
+            require(event["ref"] == ref, "计划摘要不符")
+            old = db.execute("SELECT plan FROM jobs WHERE "+KEY, jobkey(ref)).fetchone()
+            if old:
+                require(old["plan"] == pack(plan), "同一轮次对应不同计划")
+                return
+            require(not db.execute("SELECT 1 FROM jobs WHERE origin=? AND call_id=? AND state NOT IN "
+                                   "('cancelled','failed','done')", (peer,plan["call_id"])).fetchone(),
+                    "上一轮仍在执行或待核对")
+            full = db.execute("SELECT count(*) FROM jobs WHERE origin=? AND state IN "
+                              "('queued','waiting','running')", (peer,)).fetchone()[0] >= MAX_BACKLOG
+            state = "waiting" if plan["action"] == CURSOR else "queued"
+            if full:
+                # Refuse this call explicitly so subsequent cancellations can still arrive.
+                _insert(db, peer, plan, data, "failed")
+                _progress(db, _job(db, ref), "failed", "接单队列已满")
+            else:
+                _insert(db, peer, plan, data, state)
+                _enqueue(db, peer, "progress", ref, state=state, reason="", result=None)
+            return
+
+        ref = event.get("ref")
+        row = _job(db, ref)
+        require(row["peer"] == peer, "该设备无权处理这轮任务")
+        if kind == "progress":
+            exact(event, "kind ref state reason result")
+            require(row["origin"] == self.id, "执行方无权指定本地裁决")
+            state, reason, result = event["state"], text(event["reason"], 160, empty=True), event["result"]
+            steps = {"sending": ("waiting", "queued", "failed"), "waiting": ("queued", "cancelled"),
+                     "queued": ("running", "cancelled", "failed"), "running": tuple(TERMINAL),
+                     "uncertain": ("failed",)}
+            require(state in steps.get(row["state"], ()), "执行状态倒退或已结束")
+            if state == "done":
+                require(isinstance(result, dict), "缺少交付")
+                _validate(self.node, row, result)
+            else:
+                require(result is None, "非交付状态不能附带文件")
+            _change(db, ref, state, state=state, reason=reason, started=int(state=="running" or row["started"]),
+                    result=pack(result) if result else None, cancelling=0 if state in TERMINAL else row["cancelling"])
+            return
+
+        require(row["origin"] == peer, "只接受派单设备的指令")
+        if kind == "cancel":
+            exact(event, "kind ref")
+            if row["state"] in ("waiting","queued"):
+                _progress(db, row, "cancelled", "发起人已取消")
+            elif row["state"] == "running":
+                _change(db, ref, "cancel_requested", cancelling=1)
+            # If completion won the race its durable progress event is already in the queue.
+            return
+        require(kind in ("review", "pickup") and row["state"] == "done", "无效操作或尚未交付")
+        exact(event, "kind ref delivery review" if kind=="review" else "kind ref delivery")
+        require(receipt(json.loads(row["result"])) == event["delivery"], "对端指定的交付不符")
+        _validate(self.node, row)
+        if kind == "pickup" and not row["acked"]:
+            _change(db, ref, "pickup", acked=time.time())
+        elif kind == "review":
+            require(row["acked"] and not row["review"], "重复裁决或未查收")
+            _change(db, ref, "review", review=pack(checked_review(event["review"])))
+
+    def recover(self):
+        """Called only under the executor file lock. Never launch an ambiguous job again."""
+        with self.tx() as db:
+            for row in db.execute("SELECT * FROM jobs WHERE state='running' AND origin!=?", (self.id,)).fetchall():
+                if _one(db, "SELECT enabled FROM links WHERE id=?", (row["peer"],))[0]:
+                    _progress(db, row, "uncertain", "执行器异常退出，需人工核对，禁止自动重跑")
+                else:
+                    _change(db, row, "revoked", state="revoked", cancelling=0, reason="执行器退出且设备已撤权")
+
+    def claim(self):
+        self.active()
+        with self.tx() as db:
+            row = db.execute("SELECT j.* FROM jobs j JOIN links l ON j.peer=l.id WHERE j.state='queued' "
+                             "AND j.origin!=? AND j.started=0 AND l.enabled=1 AND l.drained=1 AND l.error='' AND l.last_seen>? "
+                             "ORDER BY j.created LIMIT 1", (self.id, time.time()-FRESH)).fetchone()
+            if row is None:
+                return
+            link = _link(db, row["peer"])
+            plan = json.loads(row["plan"])
+            check_plan(plan, self.node["uid"], row["peer"], self.id, json.loads(link["inbound"]), row["content"])
+            require(jobkey(row) == jobkey(plan) and online(link), "接单记录或连接异常")
+            if plan["action"] == CURSOR and not 0 <= time.time() - row["updated"] <= CURSOR_GRANT_SECONDS:
+                _progress(db, row, "cancelled", "本次许可超时，未调用 Cursor")
+                return
+            _progress(db, row, "running")
+            db.execute("UPDATE jobs SET started=1 WHERE "+KEY, jobkey(row))
+            return plan, row["content"]
+
+    def cancelled(self, ref):
+        with self.tx(False) as db:
+            row = _job(db, ref)
+            return bool(row["cancelling"] or row["state"] != "running" or
+                        not _one(db, "SELECT enabled FROM links WHERE id=?", (row["peer"],))[0])
+
+    def finish(self, ref, *, files=None, reason="", uncertain=False, stopped=False):
+        with self.tx() as db:
+            row = _job(db, ref)
+            require(row["state"] == "running" and row["origin"] == row["peer"], "执行权已失效")
+            if not _one(db, "SELECT enabled FROM links WHERE id=?", (row["peer"],))[0]:
+                _change(db, ref, "revoked", state="revoked", cancelling=0, reason="已撤权，未交付")
+            elif row["cancelling"] and stopped:
+                _progress(db, row, "cancelled", "执行端已确认本地进程停止，可能已消耗模型额度")
+            elif uncertain:
+                _progress(db, row, "uncertain", reason)
+            elif row["cancelling"]:
+                is_model = json.loads(row["plan"])["action"] == CURSOR
+                _progress(db, row, "cancelled", "执行端确认停止"+("，可能已消耗模型额度" if is_model else ""))
+            elif files is not None:
+                result = make_result(json.loads(row["plan"]), files)
+                _validate(self.node, row, result)
+                _progress(db, row, "done", result=result)
+            else:
+                _progress(db, row, "failed", text(reason, 160))
+
+    def _summary(self, row):
+        plan = json.loads(row["plan"])
+        return dict(ref=reference(plan), peer=row["peer"], direction="out" if row["origin"] == self.id else "in",
+                    action=plan["action"], agent=plan["agent"], subject=plan["subject"], size=plan["size"],
+                    state=row["state"], reason=row["reason"], started=row["started"], cancelling=bool(row["cancelling"]),
+                    created=row["created"], updated=row["updated"], acked=row["acked"],
+                    review=json.loads(row["review"]) if row["review"] else None)
+
+    def attention(self):
+        # Collapsed HUD: never select plans, bytes, comments or manifests.
+        with self.tx(False) as db:
+            return db.execute("SELECT count(*) FROM jobs WHERE "+TODO, (self.id, self.id)).fetchone()[0]
+
+    def dashboard(self, before=None, *, todo=False):
+        with self.tx(False) as db:
+            peers = [dict(id=r["id"], label=r["label"], online=online(r), last_seen=r["last_seen"],
+                          enabled=bool(r["enabled"]), worker=bool(r["worker"] and online(r)),
+                          error=r["error"], pending=r["sent"]-r["confirmed"],
+                          actions=json.loads(r["outbound"]) if r["enabled"] else [],
+                          inbound=json.loads(r["inbound"]) if r["enabled"] else [])
+                     for r in db.execute("SELECT * FROM links ORDER BY label,id")]
+            args = (self.id, self.id)
+            attention = db.execute("SELECT count(*) FROM jobs WHERE "+TODO, args).fetchone()[0]
+            query = ("SELECT origin,call_id,run_id,peer,plan,state,reason,started,cancelling,"
+                     "created,updated,acked,review,rowid FROM jobs WHERE rowid<?")
+            if todo:
+                query += " AND "+TODO
+            rows = db.execute(query+" ORDER BY rowid DESC LIMIT 51",
+                              (before if before is not None else 2**63-1,)+ (args if todo else ())).fetchall()
+            return dict(node=self.identity(), worker=self.worker_active(), peers=peers, jobs=[self._summary(r) for r in rows[:50]],
+                        attention=attention, more=rows[49]["rowid"] if len(rows)>50 else None)
+
+    def detail(self, ref):
+        with self.tx(False) as db:
+            row = _job(db, ref)
+            detail = self._summary(row)
+            plan = json.loads(row["plan"])
+            detail["plan"] = plan
+            detail["rounds"] = [dict(ref=reference(json.loads(r["plan"])), state=r["state"], created=r["created"],
+                                     verdict=json.loads(r["review"])["verdict"] if r["review"] else None)
+                                for r in db.execute("SELECT plan,state,created,review FROM jobs WHERE origin=? AND call_id=? "
+                                                    "ORDER BY rowid DESC LIMIT 100", jobkey(ref)[:2])]
+            detail["history"] = [dict(r) for r in db.execute(
+                "SELECT event,stamp FROM history WHERE "+KEY+" ORDER BY rowid", jobkey(ref))]
+            if row["result"]:
+                result = json.loads(row["result"])
+                files = _validate(self.node, row)
+                detail.update(manifest=result["manifest"], delivery=receipt(result),
+                              files={k:v.decode("utf8") for k,v in files.items()})
+            return detail

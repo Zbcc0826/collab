@@ -1,0 +1,82 @@
+/* The device tab shares the HUD's type, spacing and semantic colours. */
+#peer-bar[hidden],#peer-feed[hidden],body.collapsed #peer-bar,body.collapsed #peer-feed,
+#hud.peer-view :is(#scene-bar,#feed,#recent-bar,#pickup-bar,#sync-error,#footer){display:none}
+#peer-bar{flex:none;display:flex;align-items:center;gap:3px;padding:6px 12px 7px;border-bottom:1px solid var(--line)}
+#peer-bar button{min-height:29px;cursor:pointer;font:inherit;white-space:nowrap}
+#peer-bar .peer-tab{border:0;border-radius:9px;padding:5px 10px;background:transparent;color:var(--fg2)}
+#peer-bar .peer-tab[aria-pressed=true]{background:#fff;color:var(--accent);box-shadow:0 1px 3px #2148781f;font-weight:650}
+#peer-bar .run-primary{margin-left:auto;padding-inline:12px;border-radius:10px;font-weight:600}
+#peer-feed{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:11px 12px 16px}
+.peer-devices{background:#ffffff8f;border-radius:13px;box-shadow:0 0 0 1px var(--line);padding:10px 12px}
+.peer-devices summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px}
+.peer-devices summary::-webkit-details-marker{display:none}
+.peer-devices summary:after{content:"";width:6px;height:6px;border:solid var(--fg3);border-width:0 1.5px 1.5px 0;transform:translateY(-1px) rotate(45deg);margin:0 2px 0 auto;flex:none}
+.peer-devices[open] summary:after{transform:translateY(2px) rotate(225deg)}
+.peer-device-icon{height:30px;width:30px;flex:none;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);border-radius:9px}
+.peer-device-text{display:grid;min-width:0;gap:2px}
+.peer-device-text strong,.peer-row-title,.peer-route-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.peer-device-text small,.peer-filter,.peer-sub,.peer-time{font-size:11px;color:var(--fg3);line-height:1.5}
+.peer-device-item{border-top:1px solid var(--line);margin-top:9px;padding-top:8px;overflow-wrap:anywhere;line-height:1.7}
+.peer-online,.peer-away{color:var(--green);font-weight:550;flex:none}
+.peer-away{color:var(--amber)}
+.peer-online:before,.peer-away:before{display:inline-block;content:"";vertical-align:2px;background:currentColor;width:6px;height:6px;border-radius:100%;margin-right:5px}
+.peer-filter{display:flex;align-items:center;justify-content:space-between;margin:9px 1px 7px;gap:6px}
+.peer-filter button{font:inherit;border:0;background:transparent;cursor:pointer;color:var(--fg2);padding:5px 7px;border-radius:8px}
+.peer-filter button[aria-pressed=true]{background:#ffffffaf;color:var(--accent);font-weight:600}
+.peer-list{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
+.peer-item{display:grid;width:100%;border:1px solid #ffffffdd;background:var(--card);padding:11px 12px;gap:7px;text-align:left;
+  border-radius:14px;box-shadow:0 1px 3px #1e43641a;cursor:pointer;color:var(--fg);font-family:inherit;min-width:0}
+.peer-item:hover,.peer-item:focus-visible{background:white;box-shadow:0 2px 5px #1e436422}
+.peer-row,.peer-sub,.peer-route{display:flex;align-items:center;gap:7px;min-width:0;line-height:1.5}
+.peer-row-title{font-size:13px;font-weight:620;min-width:0;text-overflow:ellipsis}
+.peer-state{display:inline-block;flex:none;margin-left:auto;padding:2px 7px;border-radius:7px;font-size:11px;color:var(--fg2);background:var(--quiet);font-weight:550}
+.peer-state.wait{color:var(--amber);background:var(--pending)}
+.peer-state.work{color:var(--accent);background:var(--accent-soft)}
+.peer-state.ok{color:var(--green);background:var(--done)}
+.peer-state.issue{color:var(--red);background:var(--error)}
+.peer-time{margin-left:auto;white-space:nowrap;font-variant-numeric:tabular-nums}
+.peer-route{min-width:0;font-size:11.5px}
+.peer-route.in{color:var(--indigo)}
+.peer-route.out{color:var(--accent)}
+.peer-route svg{flex:none}
+.peer-empty{text-align:center;line-height:1.7;color:var(--fg3);padding:34px 14px}
+.peer-empty h3{font-size:14px;color:var(--fg);margin:0 0 4px}
+.peer-page{display:flex;align-items:center;gap:10px;justify-content:center;padding:11px 0}
+.peer-sheet .peer-title{font-size:14px;font-weight:620;line-height:1.45}
+.peer-sheet .peer-info{overflow-wrap:anywhere;background:#fff;border-radius:12px;padding:11px 12px;box-shadow:0 0 0 1px var(--line);display:grid;gap:5px}
+.peer-sheet .peer-answer{white-space:pre-wrap;font:12px/1.7 var(--mono);color:var(--fg);overflow-wrap:anywhere}
+.peer-sheet .peer-summary{font-weight:600;color:var(--fg2);cursor:pointer}
+.peer-sheet .peer-caption{font-size:11px;color:var(--fg3);line-height:1.6;overflow-wrap:anywhere}
+.peer-sheet .peer-data{display:grid;gap:5px;margin:6px 0 1px}
+.peer-sheet .peer-check{padding:11px;background:var(--accent-soft);border-radius:11px;display:grid;gap:9px;line-height:1.6}
+.peer-sheet .scene-warn:empty,.peer-sheet .peer-check:empty{display:none}
+.peer-sheet .peer-action{font-size:11.5px;color:var(--fg2)}
+.peer-sheet .peer-verdict{display:grid;gap:8px}
+.peer-sheet .peer-tabs{display:flex;align-items:center;gap:5px}
+.peer-sheet .peer-tabs [aria-pressed=true]{color:white;background:var(--accent)}
+.peer-sheet .m-acts{display:flex;flex-wrap:wrap;gap:7px;align-items:center}
+.peer-sheet .cbtn{min-height:31px;justify-content:center;cursor:pointer}
+.peer-sheet .scene-field>span{margin:0}
+.peer-sheet .peer-stamp{display:flex;align-items:baseline;gap:9px;color:var(--fg2)}
+.peer-stamp time{font-variant-numeric:tabular-nums;color:var(--fg3);font-size:11px}
+@media(max-width:360px){
+  #peer-bar{padding-inline:7px}
+  #peer-bar .peer-tab{padding-inline:7px}
+  #peer-bar .run-primary{padding-inline:9px}
+  #peer-feed{padding:8px}
+  .peer-item{padding:9px 10px}
+  .peer-route,.peer-sub{gap:4px}
+  .peer-sheet .cbtn{padding-inline:8px}
+}
+#modal .peer-sheet [hidden],body.collapsed #peer-bar,body.collapsed #peer-feed{display:none!important}
+#peer-bar .peer-tab{box-shadow:none}
+.peer-list .peer-action{flex:none;color:var(--fg3)}
+.peer-item .peer-sub{font-variant-numeric:tabular-nums}
+.peer-sub .peer-route{flex:0 1 auto;overflow:hidden}
+.peer-item .peer-route-name{max-width:100%}
+.peer-sheet .peer-route{overflow-wrap:anywhere}
+.peer-sheet .peer-route-name{white-space:normal}
+@media(max-width:360px){.peer-item .peer-sub{flex-wrap:wrap}.peer-item .peer-route{max-width:100%}}
+.peer-sheet .peer-number{font:650 22px/1.15 var(--font);font-variant-numeric:tabular-nums;color:var(--green)}
+.peer-devices summary .peer-online,.peer-devices summary .peer-away{margin-left:auto}
+.peer-devices summary:after{margin-left:4px}

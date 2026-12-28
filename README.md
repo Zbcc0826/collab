@@ -4,10 +4,11 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Collab is a local, file-backed mailbox that lets different AI coding agents hand work to each other. Codex CLI, Cursor CLI, Antigravity, Claude, or any CLI or HTTP model can post a task to another agent's inbox, run it, read the result, and review it. Everything lives in plain JSON files on your machine.
+Collab is a local, file-backed mailbox that lets different AI coding agents hand work to each other. Codex CLI, Cursor CLI, Antigravity, Claude, or any CLI or HTTP model can post a task to another agent's inbox, run it, read the result, and review it. The local mailbox stores its messages as JSON files.
 
 - **Core mailbox** uses Python 3.9 or later and the standard library on macOS and Linux.
 - **Development preview** includes [local scenes and per-run review (Chinese)](docs/local-scenes.zh-CN.md). Blank projects can use manual tasks. Optional CPU video workflows need local FFmpeg, ffprobe and process isolation. Try them in a separate workspace.
+- **Cross-device preview** adds an opt-in [paired device inbox (Chinese guide)](docs/peers.zh-CN.md). Two trusted computers can dispatch in both directions over one SSH session and review returned work on the originating device. Use a separate workspace for each node.
 - **Releases** are listed in the [changelog](CHANGELOG.md).
 
 <p align="center">

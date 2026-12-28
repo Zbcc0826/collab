@@ -493,6 +493,8 @@ button:enabled:active{transform:scale(.96)}
     <button id="all-usage" disabled aria-label="全部通道用量"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.6" aria-hidden="true"><path d="M3 13V9m5 4V3m5 10V6"/></svg>用量</button>
   </div>
   <div id="fpop"></div>
+  <nav id="peer-bar" hidden aria-label="协作范围"></nav>
+  <section id="peer-feed" hidden aria-label="跨设备工单"></section>
   <div id="scene-bar" hidden><strong id="scene-title"></strong><span id="scene-summary"></span><button type="button" id="scene-post" class="cbtn run-primary">派单</button></div>
   <div id="pickup-bar"></div>
   <div id="sync-error" class="qp-err" role="status" hidden>消息同步失败，正在重试</div>
@@ -594,6 +596,7 @@ button:enabled:active{transform:scale(.96)}
     // 收起时消息区是 display:none，滚动位置会丢；展开后落到最新一条。
     // 布局和窗口尺寸可能还要一两帧才稳定，所以下一帧和稍后各补一次。
     state.deferFeed = Boolean(flag);
+    peerUI?.collapse(Boolean(flag));
     if (wasCollapsed !== Boolean(flag)) {
       if (flag) {
         if (state.feedLoaded) $('feed').replaceChildren();
@@ -1193,6 +1196,7 @@ button:enabled:active{transform:scale(.96)}
     if (!$('modal').classList.contains('open')) return;
     $('mcontent').querySelector('video')?.pause();
     $('modal').classList.remove('open');
+    if ($('mcontent').querySelector('.peer-sheet')) $('mcontent').replaceChildren();
     if (document.body.classList.contains('quota-panel')) macBridge()?.postMessage({ type: 'quotaPanel', open: false });
     modalTrigger?.();
     modalTrigger = null;
@@ -2383,7 +2387,10 @@ button:enabled:active{transform:scale(.96)}
 
   // 轮询只更新数字，节拍独立于三秒一次的数据刷新。
   function showMiniStatus(advance = false) {
-    const items = state.miniItems || [];
+    let items = state.miniItems || [];
+    if (state.peerProject === state.project && state.peerAttention > 0) {
+      items = [['跨机',state.peerAttention], ...items.filter(([label]) => label !== '空闲')];
+    }
     if (!items.length) return;
     let index = items.findIndex(([label]) => label === state.miniLabel);
     if (index < 0) index = 0;
@@ -2906,6 +2913,40 @@ button:enabled:active{transform:scale(.96)}
     }
   }
 
+  // Keep all extra requests, controls and polling out of unpaired workspaces.
+  let peerUI, peerBundle;
+  async function syncPeerProject(boundProject) {
+    const project = boundProject === state.project ? boundProject : null;
+    state.peerProject = project;
+    if (state.deferFeed) showMiniStatus();
+    if (!project) {
+      peerUI?.sync(null);
+      const bar = $('peer-bar');
+      if (bar) bar.hidden = true;
+      return;
+    }
+    try {
+      if (!peerUI) {
+        if (!peerBundle) {
+          const css = el('link');
+          css.rel = 'stylesheet';
+          css.href = '/peers.css';
+          document.head.append(css);
+          peerBundle = import('/peers.js');
+        }
+        const {createPeers} = await peerBundle;
+        if (!peerUI) peerUI = createPeers({$,el,svgEl,sceneButton,field,choices,sceneRequest,sizeLabel,
+                                           fileList,openModal,closeModal,state});
+      }
+      if (project === state.peerProject) await peerUI.sync(project);
+    } catch {
+      if (project !== state.peerProject) return;
+      if (!peerUI) peerBundle = null;
+      $('peer-bar').hidden = false;
+      $('peer-bar').textContent = '设备视图加载失败，请刷新';
+    }
+  }
+
   async function fetchProjects(refreshTools=false) {
     try {
       const r = await fetch('/api/projects');
@@ -2915,6 +2956,8 @@ button:enabled:active{transform:scale(.96)}
       state.agents = Array.isArray(data.agents) ? data.agents : [];
       if (!isAllProjects() && !state.projects.some(p => p.id === state.project)) state.project = 'default';
       fillProjectControls();
+      state.peerAttention = Number(data.peer_attention) || 0;
+      syncPeerProject(data.peer_project);
       const active=state.projects.find(p=>p.id===state.project);
       if (active?.scene?.enabled_groups?.length && !state.scenesLoading &&
           (refreshTools || (!state.scenesLoaded && !state.scenesError))) await fetchScenes();
@@ -3448,6 +3491,7 @@ button:enabled:active{transform:scale(.96)}
   $('btn-project-edit').addEventListener('click', openEditProject);
   $('project').addEventListener('change', () => {
     state.project = $('project').value;
+    syncPeerProject(null);
     state.viewer = '';
     state.projSig = '';
     state.pinBottom = true;

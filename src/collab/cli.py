@@ -23,6 +23,7 @@ from collab import (
     registry,
     runners,
     scene_cli,
+    peer_cli,
     schema,
     setup_client,
     watch,
@@ -1403,6 +1404,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--no-feedback", action="store_true", help="执行结束后不自动向发起方投递 report 回执")
     run.add_argument("--worker", action="store_true", help="[内部入口] Detached Worker 认领预占位并执行（勿手动调用）")
     run.add_argument("--run-id", help="[内部参数] 配合 --worker 指定预占位轮次 run_id")
+    peer_cli.configure(sub)
     scene_cli.configure(sub, project_sub, project_create, call, run, review)
 
     pickup_parser = sub.add_parser("pickup", help="列出待查收交付、分页读取快照或显式 --ack 确认")
@@ -1607,6 +1609,8 @@ def main(argv: list[str] | None = None) -> int:
             if api_argv[:1] == ["--"]:
                 api_argv = api_argv[1:]
             return api_channel.main(api_argv)
+        if args.command == "peer":
+            return peer_cli.command(_root(), args)
         if args.command == "scene":
             return scene_cli.command(_root(), args)
         if args.command == "project":

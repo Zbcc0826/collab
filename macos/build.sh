@@ -2,6 +2,9 @@
 set -euo pipefail
 cd "${0:A:h}"
 
+if [[ "${COLLAB_PEER_PREVIEW:-}" == 1 && -z "${COLLAB_PREVIEW_PORT:-}" ]]; then
+  export COLLAB_PREVIEW_PORT=18892
+fi
 APP="build/CollabOverlay.app"
 TMP_APP="build/.CollabOverlay.app.tmp"
 BUNDLE_ID="${COLLAB_BUNDLE_ID:-io.github.collab.overlay}"
@@ -10,6 +13,13 @@ if [[ -n "${COLLAB_PREVIEW_PORT:-}" ]]; then
   BUNDLE_ID="io.github.collab.overlay.preview"
   APP="build/Collab Preview.app"
   TMP_APP="build/.CollabPreview.app.tmp"
+  PREVIEW_TITLE="Collab 1.0 · 本机预览"
+  if [[ "${COLLAB_PEER_PREVIEW:-}" == 1 ]]; then
+    BUNDLE_ID="io.github.collab.overlay.peers"
+    APP="build/Collab Devices.app"
+    TMP_APP="build/.CollabDevices.app.tmp"
+    PREVIEW_TITLE="Collab 1.0 · 跨设备预览"
+  fi
 fi
 command -v swiftc >/dev/null || { echo "需要先安装 Xcode 命令行工具：xcode-select --install"; exit 1; }
 
@@ -46,7 +56,7 @@ PLIST
 if [[ -n "${COLLAB_PREVIEW_PORT:-}" ]]; then
   INFO="$TMP_APP/Contents/Info.plist"
   /usr/bin/plutil -insert CollabPreviewPort -integer "$COLLAB_PREVIEW_PORT" "$INFO"
-  /usr/bin/plutil -insert CFBundleDisplayName -string "Collab 1.0 · 本机预览" "$INFO"
+  /usr/bin/plutil -insert CFBundleDisplayName -string "$PREVIEW_TITLE" "$INFO"
   if [[ -n "${COLLAB_MEDIA_BIN:-}" ]]; then
     /usr/bin/plutil -insert CollabMediaBin -string "$COLLAB_MEDIA_BIN" "$INFO"
   fi

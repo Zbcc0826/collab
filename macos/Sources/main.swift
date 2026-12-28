@@ -520,8 +520,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let margin: CGFloat = 18
+        let peerPreview = appBundleID == "io.github.collab.overlay.peers"
         let initialRect = NSRect(
-            x: screenFrame.maxX - expandedSize.width - margin,
+            x: peerPreview ? screenFrame.minX + margin : screenFrame.maxX - expandedSize.width - margin,
             y: screenFrame.minY + margin,
             width: expandedSize.width,
             height: expandedSize.height
@@ -547,6 +548,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
         let cfg = WKWebViewConfiguration()
+        if peerPreview { cfg.websiteDataStore = .nonPersistent() }
         cfg.userContentController.add(self, name: "collabMac")
 
         webView = OverlayWebView(frame: NSRect(origin: .zero, size: initialRect.size), configuration: cfg)
@@ -580,13 +582,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
         guard frame.isMainFrame, localOverlayURL(frame.request.url) else { completionHandler(nil); return }
-        let chooser = NSOpenPanel()
-        chooser.allowedContentTypes = [.mpeg4Movie]
-        chooser.allowsMultipleSelection = false
-        chooser.canChooseDirectories = false
-        chooser.message = "选择仅在本机读取参数的 MP4，最大 8 MiB"
-        chooser.beginSheetModal(for: panel) { result in
-            completionHandler(result == .OK ? chooser.urls : nil)
+        // Keep the media picker restricted. Only the explicit peer composer accepts arbitrary bytes.
+        webView.evaluateJavaScript("!!document.querySelector('#modal.open #peer-file')") { [weak self] value, _ in
+            guard let self else { completionHandler(nil); return }
+            let peerFile = value as? Bool == true
+            let chooser = NSOpenPanel()
+            chooser.allowedContentTypes = peerFile ? [.data] : [.mpeg4Movie]
+            chooser.allowsMultipleSelection = false
+            chooser.canChooseDirectories = false
+            chooser.message = peerFile ? "选择交给目标设备检查的文件，最大 512 KiB，确认后才发送" : "选择仅在本机读取参数的 MP4，最大 8 MiB"
+            chooser.beginSheetModal(for: self.panel) { result in
+                completionHandler(result == .OK ? chooser.urls : nil)
+            }
         }
     }
 
@@ -941,7 +948,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let menu = NSMenu()
         menu.delegate = self
 
-        let header = NSMenuItem(title: previewPort == nil ? "Collab 协作台浮层" : "Collab 1.0 · 本机预览",
+        let previewName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Collab 1.0 · 本机预览"
+        let header = NSMenuItem(title: previewPort == nil ? "Collab 协作台浮层" : previewName,
                                 action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)

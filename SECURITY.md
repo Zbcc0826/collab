@@ -6,9 +6,17 @@
 
 ### Trust model
 
-Collab is designed for **one user on one machine**. Every agent you register runs as you, with your files and your logged-in CLI sessions. Collab coordinates those agents; it does not sandbox them from each other or from you.
+The core mailbox is designed for **one user on one machine**. Every agent you register runs as you, with your files and your logged-in CLI sessions. Collab coordinates those agents; it does not sandbox them from each other or from you.
 
 Do not expose a workspace, the HUD, or the API bridge to other users or to a network you do not control.
+
+### Paired devices in the development preview
+
+The optional [device inbox](docs/peers.zh-CN.md) assumes one owner controls both accounts and their SSH configuration. Keep the HUD on loopback. Pair only verified hosts. SSH carries framed messages in both directions. This feature never grants or revokes SSH access itself.
+
+Treat the entire private `.collab_peers/` directory as sensitive. Its SQLite database contains a per-pair key, local routing information, job inputs, results and decisions. It is protected by filesystem permissions, without application-level encryption at rest. Do not sync, share or commit it. Removing a link stops future transfers. Copies already delivered and any separate SSH access remain.
+
+Only fixed file inspection and individually approved, synthetic Cursor Ask tests are supported. The latter send arithmetic to the configured model provider and can consume quota. Linux requires Bubblewrap and uses a read-only mount of the installed CLI and its existing sign-in, an empty read-only job directory and a temporary home. The model client has network access. Possession of the local account remains a trust boundary.
 
 ### What Collab does to limit damage
 
@@ -53,9 +61,17 @@ Please do not open a public issue for a security problem. Use **Report a vulnera
 
 ### 信任模型
 
-Collab 按**一个用户、一台机器**设计。你注册的每个 Agent 都以你的身份运行，能访问你的文件和已登录的命令行会话。Collab 负责协调这些 Agent，不负责把它们彼此隔离，也不把它们和你隔离。
+核心收件箱按**一个用户、一台机器**设计。你注册的每个 Agent 都以你的身份运行，能访问你的文件和已登录的命令行会话。Collab 负责协调这些 Agent，不负责把它们彼此隔离，也不把它们和你隔离。
 
 不要把工作区、浮层或 API 转发桥暴露给其他用户，或暴露到你无法掌控的网络。
+
+### 开发预览中的设备配对
+
+[跨设备收件箱](docs/peers.zh-CN.md)适用于同一所有者管理的可信账号和 SSH 配置。浮窗只监听本机。先核对 SSH 主机身份，再配对。双向事件通过同一条 SSH 会话传输。配对与撤权都不会调整 SSH 登录权限。
+
+请保管好整个 `.collab_peers/`。里面的 SQLite 队列保存配对密钥、路由、工单输入、交付和裁决。数据依靠文件权限保护，没有额外的应用层落盘加密。不要同步、共享或提交该目录。撤权可以阻止后续传输，已经交付的副本和独立的 SSH 登录权限仍然存在。
+
+目前仅开放固定文件检查、逐单批准的 Cursor 合成算术样题。后者会联系已配置的模型服务，可能消耗额度。Linux 要求 Bubblewrap，在临时家目录下只读挂载 CLI 和本机登录文件，任务目录只读且为空。模型客户端保留联网能力。同一系统账号下的其他进程仍属于信任范围。
 
 ### Collab 做了哪些限制
 
