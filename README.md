@@ -8,7 +8,7 @@ Collab is a local, file-backed mailbox that lets different AI coding agents hand
 
 - **Core mailbox** uses Python 3.9 or later and the standard library on macOS and Linux.
 - **[Local scenes and per-run review (Chinese)](docs/local-scenes.zh-CN.md)** support manual tasks in blank projects and optional CPU video workflows with FFmpeg, ffprobe and process isolation.
-- **[Paired devices (Chinese guide)](docs/peers.zh-CN.md)** share orders over SSH. Review changes from a Linux Cursor task in a separate copy, or render and independently verify a five-second CPU clip. All projects shows local and remote work by dispatch time.
+- **[Paired devices (Chinese guide)](docs/peers.zh-CN.md)** let a locked agent choose a device, dispatch work over SSH, verify results and request an export. Only new devices, wider permissions and exports require owner approval on one participating computer.
 - **Releases** are listed in the [changelog](CHANGELOG.md).
 
 <p align="center">

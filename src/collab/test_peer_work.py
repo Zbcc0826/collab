@@ -9,9 +9,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from collab._test_vault import seed_pair, seed_grants
 from collab import media_tools, peer_tasks as tasks, peer_worker as worker, peer_video as video
 from collab.overlay import peer_api
-from collab.overlay.scene_api import Approvals
 from collab.peer_model import (TASK, RENDER, VERIFY, FILE, encode, make_result,
                                verify_result, checked_review, pack)
 from collab.peer_store import Store
@@ -91,6 +91,8 @@ class GuardTests(unittest.TestCase):
 
 class Handoff(unittest.TestCase):
     def setUp(self):
+        from collab._test_vault import mock_vault
+        mock_vault(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         path = Path(temp.name).resolve()
@@ -103,21 +105,18 @@ class Handoff(unittest.TestCase):
         self.a,self.b = self.nodes
         key = secrets.token_bytes(32)
         for own,other in (self.nodes,self.nodes[::-1]):
-            own.pair(other.id,"设备",key,[FILE],[FILE])
-            own.enable(other.id,[TASK,RENDER,VERIFY],[TASK,RENDER,VERIFY])
-        self.approvals = Approvals()
+            seed_pair(own, other.id,"设备",key,[FILE],[FILE])
+            seed_grants(own, other.id,[TASK,RENDER,VERIFY],[TASK,RENDER,VERIFY])
 
     def sync(self):
         pump(self.a,self.b)
 
     def call(self, owner, op, **args):
         payload = dict(op=op, project="default", **args)
-        return peer_api.post(owner.root, payload, self.approvals)
+        return peer_api.post(owner.root, payload)
 
     def post(self):
-        payload = self.call(self.a, "compile", action=TASK, spec=SPEC)
-        ref = self.call(self.a, "send", action=TASK, subject="改写", peer=self.b.id, data=payload["data"],
-                        request_id="call_"+secrets.token_hex(16))["ref"]
+        ref = self.a.post(self.b.id, "改写", TASK, tasks.build(**SPEC))
         self.sync()
         return ref
 
@@ -126,9 +125,9 @@ class Handoff(unittest.TestCase):
         allowed = self.call(self.b, "detail", ref=ref)
         self.assertEqual(allowed["job"]["task"], SPEC)
         self.assertFalse(worker.work_one(self.b, task_fn=answer))
-        self.call(self.b, "allow", ref=ref, token=allowed["token"])
+        self.b.decide_incoming(ref, True)
         with self.assertRaises(ValueError):
-            self.call(self.b, "allow", ref=ref, token=allowed["token"])
+            self.b.decide_incoming(ref, True)
         self.assertTrue(worker.work_one(self.b, task_fn=answer))
         self.sync()
         detail = self.a.detail(ref)
@@ -144,8 +143,7 @@ class Handoff(unittest.TestCase):
         self.a.pickup(ref, detail["delivery"], dict(verdict="revise",comment="换行"))
         self.sync()
         revised = tasks.build(**dict(SPEC,prompt="新要求"))
-        token = self.call(self.a, "detail", ref=ref)["token"]
-        again = self.call(self.a,"revise",ref=ref,data=encode(revised),token=token)["ref"]
+        again = self.a.revise(ref, revised)
         self.assertEqual(ref["call_id"], again["call_id"])
         self.assertNotEqual(again["plan_id"], ref["plan_id"])
         self.sync()
@@ -196,8 +194,7 @@ class Handoff(unittest.TestCase):
         delivery=result["delivery"]
         self.a.pickup(movie,delivery)
         self.sync()  # Receipt may arrive after opening the verification dialog.
-        check=self.call(self.b,"verify",ref=movie,delivery=delivery,token=info["token"],
-                        request_id="call_"+secrets.token_hex(16))["ref"]
+        check = self.b.request_verification(movie, delivery, "call_"+secrets.token_hex(16))
         self.sync()
         self.assertEqual(self.a.detail(check)["state"],"waiting")
         self.assertEqual(self.a.detail(movie)["checks"][0]["ref"],check)

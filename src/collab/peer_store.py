@@ -13,7 +13,7 @@ import stat
 import time
 from pathlib import Path
 
-from collab import peer_inbox, projects
+from collab import peer_guard, peer_inbox, peer_vault, projects
 from collab.peer_model import (ACTORS, FILE, MODEL, TASK, VIDEO, RENDER, VERIFY, TERMINAL, check_plan, checked_review, decode,
                                digest, encode, exact, identifier, make_plan, make_result, pack, receipt,
                                reference, require, text, verify_result)
@@ -23,6 +23,13 @@ DATABASE = "queue.sqlite3"
 FRESH = 12
 MAX_BACKLOG = 64
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS permits (
+    id TEXT PRIMARY KEY, peer TEXT NOT NULL, origin TEXT NOT NULL, kind TEXT NOT NULL,
+    spec TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL, ready INTEGER DEFAULT 0,
+    decided_by TEXT, decided_at REAL, exported INTEGER DEFAULT 0, snooze REAL DEFAULT 0,
+    shown_at REAL, closed_at REAL, close_reason TEXT,
+    FOREIGN KEY(peer) REFERENCES links(id));
+CREATE INDEX IF NOT EXISTS permits_pending ON permits(state, expires);
 CREATE TABLE IF NOT EXISTS node (
     id TEXT PRIMARY KEY, label TEXT NOT NULL, project TEXT NOT NULL, uid TEXT NOT NULL,
     cursor INTEGER NOT NULL);
@@ -145,6 +152,10 @@ class Store:
         _safe(self.file, False)
         with self.tx(False) as db:
             self.node = dict(_one(db, "SELECT * FROM node"))
+            migrate = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='permits'").fetchone() is None
+        if migrate:
+            with self.tx() as db:
+                db.executescript(SCHEMA)
         self.id = self.node["id"]
 
     @classmethod
@@ -152,6 +163,7 @@ class Store:
         root = Path(root).resolve()
         require(not projects.get_project(root, project)["archived"], "项目已归档")
         text(label, 48)
+        peer_guard.inspect(label, "设备名称")
         uid = uid or "p-"+secrets.token_hex(14)
         require(isinstance(uid, str) and re.fullmatch(r"p-[0-9a-f]{28}", uid), "项目 UID 无效")
         folder = root / FOLDER
@@ -174,6 +186,7 @@ class Store:
         with contextlib.closing(sqlite3.connect(self.file.as_uri()+"?mode=rw", timeout=5, uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA secure_delete=ON")
             db.execute("PRAGMA synchronous=FULL")
             with db:
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -203,35 +216,52 @@ class Store:
     def identity(self):
         return {k: self.node[k] for k in ("id", "label", "project", "uid")}
 
-    def pair(self, peer, label, key, outbound, inbound, host=None, remote_dir=None):
+    def _account(self, peer):
+        return peer_vault.name("pair", self.id, identifier(peer))
+
+    def pair_key(self, peer):
+        with self.tx(False) as db:
+            require(_link(db, peer)["secret"] == b"vault-v1", "旧配对需先运行 peer secure")
+        key = peer_vault.get(self._account(peer))
+        require(len(key) == 32, "设备密钥不可用")
+        return key
+
+    def secure(self):
+        """Idempotent upgrade. A failed write/read-back leaves the old DB transaction intact."""
+        count = 0
+        with self.tx() as db:
+            for link in db.execute("SELECT * FROM links WHERE enabled=1").fetchall():
+                account = self._account(link["id"])
+                key = link["secret"]
+                if key == b"vault-v1":
+                    require(len(peer_vault.get(account)) == 32, "无法校验系统凭据")
+                    continue
+                require(isinstance(key, bytes) and len(key) == 32, "设备密钥无效")
+                peer_vault.put(account, key)
+                db.execute("UPDATE links SET secret=? WHERE id=?", (b"vault-v1", link["id"]))
+                count += 1
+        return count
+
+    def _register(self, peer, label, key, host=None, remote_dir=None):
+        """Create a transport with *no* authority to send or execute work."""
         identifier(peer)
         require(peer != self.id and isinstance(key, bytes) and len(key) == 32, "配对参数无效")
         text(label, 48)
-        for group in (outbound, inbound):
-            require(isinstance(group, list) and all(isinstance(a, str) and a in ACTORS for a in group)
-                    and len(group) == len(set(group)), "无效授权")
-        require(not set(MODEL).intersection(inbound) or self.node["cursor"], "本机未启用 Cursor")
+        peer_guard.inspect(label, "设备名称")
         self.active()
         with self.tx() as db:
             require(not db.execute("SELECT 1 FROM links WHERE id=?", (peer,)).fetchone(), "该设备已登记")
+            peer_vault.put(self._account(peer), key)
             db.execute("INSERT INTO links(id,label,secret,host,remote_dir,outbound,inbound) VALUES(?,?,?,?,?,?,?)",
-                       (peer, label, key, host, remote_dir, pack(outbound), pack(inbound)))
+                       (peer, label, b"vault-v1", host, remote_dir, "[]", "[]"))
 
     def enable(self, peer, send, receive):
-        """An owner may add actions to a route without replacing the pairing or its queue."""
-        self.active()
-        require((send or receive) and all(action in ACTORS for action in send + receive), "无效授权")
-        require(not set(MODEL).intersection(receive) or self.node["cursor"], "本机未启用 Cursor")
-        with self.tx() as db:
-            link = _link(db, peer)
-            out = list(dict.fromkeys(json.loads(link["outbound"]) + send))
-            inc = list(dict.fromkeys(json.loads(link["inbound"]) + receive))
-            db.execute("UPDATE links SET outbound=?, inbound=? WHERE id=?", (pack(out), pack(inc), peer))
-            return dict(send=out, receive=inc)
+        from collab import peer_consent
+        return peer_consent.request(self, peer, "expand", dict(send=send, receive=receive))
 
     def link(self, peer):
         with self.tx(False) as db:
-            return dict(_link(db, peer))
+            return {k: v for k, v in dict(_link(db, peer)).items() if k != "secret"}
 
     def deactivate(self, peer):
         with self.tx() as db:
@@ -246,11 +276,13 @@ class Store:
                     _change(db, ref, "revoked", state="cancelled", reason="已撤权")
             # Stop tracking locally. A revoked stream cannot prove that the remote job stopped.
             for row in db.execute("SELECT origin,call_id,run_id FROM jobs WHERE peer=? AND "
-                                  "((origin=? AND state IN ('sending','queued','waiting','running')) "
+                                  "((origin=? AND state IN ('prepared','sending','queued','waiting','running')) "
                                   "OR state='uncertain')", (peer, self.id)).fetchall():
                 _change(db, row, "revoked", state="revoked", cancelling=0,
                         reason="已撤权，停止跟踪。此前启动的任务需在执行设备核实。")
             db.execute("DELETE FROM outbox WHERE peer=?", (peer,))
+            db.execute("UPDATE permits SET state='revoked' WHERE peer=? AND state IN ('pending','submitted')", (peer,))
+        peer_vault.forget(self._account(peer))
 
     def status(self, peer, error=""):
         with self.tx() as db:
@@ -286,9 +318,10 @@ class Store:
         return self.post(row["peer"], subject, VERIFY, peer_video.source(ref, delivery, files),
                          request_id=identifier(request_id, "call_"))
 
-    def post(self, peer, subject, action, data, *, previous=None, request_id=None):
+    def post(self, peer, subject, action, data, *, previous=None, request_id=None, sender=None, prepare=False):
         self.active()
         subject = text(subject).strip()
+        peer_guard.proposal(subject, action, data)
         if action == VERIFY:
             from collab.peer_video import parse
             require(parse(VERIFY, data)["ref"]["origin"] == peer, "复验需要发回原机")
@@ -302,6 +335,9 @@ class Store:
                 require(old["origin"] == self.id and old["peer"] == peer and old["state"] in
                         ("done", "cancelled", "failed"), "上一轮未确认停止，不能重跑")
                 require(json.loads(old["plan"])["action"] == action, "重发不能更换动作")
+                require(json.loads(old["plan"]).get("sender") == sender, "仅原发单 Agent 可以重发")
+                if sender and old["review"]:
+                    require(json.loads(old["review"])["verdict"] == "revise", "已通过或拒绝的交付不能重发")
                 require(old["state"] != "done" or old["review"], "请先裁决上一轮交付")
                 call = old["call_id"]
                 require(_one(db, "SELECT run_id FROM jobs WHERE origin=? AND call_id=? ORDER BY rowid DESC",
@@ -312,34 +348,56 @@ class Store:
                                    (self.id, call)).fetchone()
                 if first:
                     p = json.loads(first["plan"])
+                    require(p.get("sender") == sender, "工单编号已在使用")
                     require((first["peer"], p["subject"], p["action"], first["content"]) ==
                             (peer, subject, action, data), "同一派单号对应不同内容")
                     return reference(p)
             require(link["sent"] - link["confirmed"] < MAX_BACKLOG, "离线积压，请先同步")
-            plan = make_plan(self.node["uid"], self.id, peer, subject, action, data, call)
-            _insert(db, peer, plan, data, "sending")
+            plan = make_plan(self.node["uid"], self.id, peer, subject, action, data, call, sender=sender)
+            _insert(db, peer, plan, data, "prepared" if prepare else "sending")
             ref = reference(plan)
-            _enqueue(db, peer, "offer", ref, plan=plan, data=encode(data))
+            if not prepare:
+                _enqueue(db, peer, "offer", ref, plan=plan, data=encode(data))
             return ref
 
-    def retry(self, ref):
+    def dispatch(self, ref, sender):
+        """Commit a prepared plan and its offer once, even if run is retried after an IO error."""
+        self.active()
+        with self.tx() as db:
+            row = _job(db, ref)
+            plan = json.loads(row["plan"])
+            require(row["origin"] == self.id and sender and plan.get("sender") == sender, "仅原发单 Agent 可以启动")
+            if row["state"] != "prepared":
+                return
+            link = _link(db, row["peer"])
+            require(link["sent"] - link["confirmed"] < MAX_BACKLOG, "离线积压，请先同步")
+            check_plan(plan, self.node["uid"], self.id, link["id"], json.loads(link["outbound"]), row["content"])
+            peer_guard.proposal(plan["subject"], plan["action"], row["content"])
+            _change(db, ref, "sending", state="sending")
+            _enqueue(db, link["id"], "offer", ref, plan=plan, data=encode(row["content"]))
+
+    def retry(self, ref, *, sender=None):
         with self.tx(False) as db:
             row = _job(db, ref)
             plan = json.loads(row["plan"])
-        return self.post(row["peer"], plan["subject"], plan["action"], row["content"], previous=ref)
+        return self.post(row["peer"], plan["subject"], plan["action"], row["content"], previous=ref, sender=sender)
 
-    def revise(self, ref, data):
+    def revise(self, ref, data, *, sender=None):
         with self.tx(False) as db:
             row = _job(db, ref)
             plan = json.loads(row["plan"])
             require(plan["action"] == TASK and row["review"]
                     and json.loads(row["review"])["verdict"] == "revise", "请先打回本轮 Agent 交付")
-        return self.post(row["peer"], plan["subject"], TASK, data, previous=ref)
+        return self.post(row["peer"], plan["subject"], TASK, data, previous=ref, sender=sender)
 
-    def cancel(self, ref):
+    def cancel(self, ref, *, sender=None):
         with self.tx() as db:
             row = _job(db, ref)
             require(row["origin"] == self.id and row["state"] not in TERMINAL, "只能取消本机派出的未结束工单")
+            require(json.loads(row["plan"]).get("sender") == sender, "仅原发单 Agent 可以取消")
+            if row["state"] == "prepared":
+                _change(db, ref, "cancelled", state="cancelled", reason="未启动即取消")
+                return
             if row["cancelling"]:
                 return
             _link(db, row["peer"])
@@ -374,16 +432,18 @@ class Store:
             require(online(_link(db, row["peer"])), "请重连后核对")
             _progress(db, row, "failed", "执行端已核实进程退出，无可验收的交付。额度请另行核对。")
 
-    def pickup(self, ref, delivery, review=None):
+    def pickup(self, ref, delivery, review=None, *, sender=None):
         self.active()
         with self.tx() as db:
             row = _job(db, ref)
             link = _link(db, row["peer"])
             require(row["origin"] == self.id and row["state"] == "done", "仅发单设备可以查收和验收")
+            require(json.loads(row["plan"]).get("sender") == sender, "仅原发单 Agent 可以查收或验收")
             require(receipt(json.loads(row["result"])) == delivery, "交付编号或摘要不匹配")
             _validate(self.node, row)
             if review is not None:
-                checked_review(review, json.loads(row["plan"])["action"])
+                checked_review(review, json.loads(row["plan"])["action"], measured=bool(sender))
+                peer_guard.inspect(review["comment"], "验收意见")
                 require(online(link) and row["acked"] and not row["review"], "需在线、已查收且未裁决")
                 _change(db, ref, "review", review=pack(review))
                 _enqueue(db, row["peer"], "review", ref, delivery=delivery, review=review)
@@ -397,11 +457,14 @@ class Store:
         with self.tx() as db:
             link = _link(db, peer)
             row = db.execute("SELECT * FROM outbox WHERE peer=? ORDER BY seq LIMIT 1", (peer,)).fetchone()
+            event = json.loads(row["payload"]) if row else None
+            if event:
+                peer_guard.outgoing(event)
             if row and not row["sent"]:
                 db.execute("UPDATE outbox SET sent=1 WHERE peer=? AND seq=?", (peer, row["seq"]))
             return dict(uid=self.node["uid"], worker=self.worker_active(), ack=link["received"],
                         seq=row["seq"] if row else 0,
-                        event=json.loads(row["payload"]) if row else None)
+                        event=event)
 
     def incoming(self, peer, packet):
         """Stop and wait per direction. Lost acknowledgements repeat only the last durable event."""
@@ -440,6 +503,10 @@ class Store:
     def _apply(self, db, link, event):
         peer = link["id"]
         kind = event.get("kind")
+        if kind == "permission":
+            from collab import peer_consent
+            peer_consent.receive(self, db, link, event)
+            return
         if kind == "skip":
             exact(event, "kind")
             return
@@ -448,6 +515,7 @@ class Store:
             plan = event["plan"]
             data = decode(event["data"])
             check_plan(plan, self.node["uid"], peer, self.id, json.loads(link["inbound"]), data)
+            peer_guard.proposal(plan["subject"], plan["action"], data)
             ref = reference(plan)
             require(event["ref"] == ref, "计划摘要不符")
             old = db.execute("SELECT plan FROM jobs WHERE "+KEY, jobkey(ref)).fetchone()
@@ -459,7 +527,7 @@ class Store:
                     "上一轮仍在执行或待核对")
             full = db.execute("SELECT count(*) FROM jobs WHERE origin=? AND state IN "
                               "('queued','waiting','running')", (peer,)).fetchone()[0] >= MAX_BACKLOG
-            state = "queued" if plan["action"] == FILE else "waiting"
+            state = "queued" if plan["action"] == FILE or plan.get("sender") else "waiting"
             error = "接单队列已满" if full else None
             if not error and plan["action"] == VERIFY:
                 from collab import peer_video
@@ -516,7 +584,10 @@ class Store:
             _change(db, ref, "pickup", acked=time.time())
         elif kind == "review":
             require(row["acked"] and not row["review"], "重复裁决或未查收")
-            _change(db, ref, "review", review=pack(checked_review(event["review"], json.loads(row["plan"])["action"])))
+            plan = json.loads(row["plan"])
+            checked_review(event["review"], plan["action"], measured=bool(plan.get("sender")))
+            peer_guard.inspect(event["review"]["comment"], "验收意见")
+            _change(db, ref, "review", review=pack(event["review"]))
 
     def recover(self):
         """Called only under the executor file lock. Never launch an ambiguous job again."""
@@ -539,7 +610,13 @@ class Store:
             plan = json.loads(row["plan"])
             check_plan(plan, self.node["uid"], row["peer"], self.id, json.loads(link["inbound"]), row["content"])
             require(jobkey(row) == jobkey(plan) and online(link), "接单记录或连接异常")
-            if plan["action"] != FILE and not 0 <= time.time() - row["updated"] <= CURSOR_GRANT_SECONDS:
+            try:
+                peer_guard.proposal(plan["subject"], plan["action"], row["content"])
+            except peer_guard.SensitiveContent:
+                _progress(db, row, "failed", "内容安全检查未通过，未执行")
+                return
+            if (not plan.get("sender") and plan["action"] != FILE
+                    and not 0 <= time.time() - row["updated"] <= CURSOR_GRANT_SECONDS):
                 _progress(db, row, "cancelled", "本次许可超时，未执行")
                 return
             _progress(db, row, "running")
@@ -556,6 +633,10 @@ class Store:
         with self.tx() as db:
             row = _job(db, ref)
             require(row["state"] == "running" and row["origin"] == row["peer"], "执行权已失效")
+            try:
+                peer_guard.inspect(reason, "执行说明")
+            except peer_guard.SensitiveContent:
+                reason = "执行说明含敏感内容，已拦截"
             if not _one(db, "SELECT enabled FROM links WHERE id=?", (row["peer"],))[0]:
                 _change(db, ref, "revoked", state="revoked", cancelling=0, reason="已撤权，未交付")
             elif row["cancelling"] and stopped:
@@ -575,7 +656,8 @@ class Store:
     def _summary(self, row):
         plan = json.loads(row["plan"])
         return dict(ref=reference(plan), peer=row["peer"], direction="out" if row["origin"] == self.id else "in",
-                    action=plan["action"], agent=plan["agent"], subject=plan["subject"], size=plan["size"],
+                    action=plan["action"], agent=plan["agent"], sender=plan.get("sender"),
+                    subject=plan["subject"], size=plan["size"],
                     state=row["state"], reason=row["reason"], started=row["started"], cancelling=bool(row["cancelling"]),
                     created=row["created"], updated=row["updated"], acked=row["acked"],
                     review=json.loads(row["review"]) if row["review"] else None)
@@ -604,7 +686,10 @@ class Store:
                 if grouped:
                     item["round_count"] = row["round_count"]
                 jobs.append(item)
-            return dict(node=self.identity(), worker=self.worker_active(), peers=peers, jobs=jobs,
+            approvals = [dict(r) for r in db.execute(
+                "SELECT peer,kind,state FROM permits WHERE state IN ('pending','submitted') "
+                "AND expires>? ORDER BY rowid DESC LIMIT 40", (time.time(),))]
+            return dict(node=self.identity(), worker=self.worker_active(), peers=peers, jobs=jobs, approvals=approvals,
                         attention=attention, more=rows[size-1]["rowid"] if len(rows)>size else None)
 
     def read_delivery(self, ref, delivery):
@@ -623,6 +708,11 @@ class Store:
             detail = self._summary(row)
             plan = json.loads(row["plan"])
             detail["plan"] = plan
+            from collab.peer_consent import _status
+            permit = db.execute("SELECT * FROM permits WHERE kind=\x27export\x27 AND peer=? AND instr(spec,?) "
+                                "ORDER BY rowid DESC LIMIT 1", (row["peer"], ref["run_id"])).fetchone()
+            if permit:
+                detail["export"] = _status(permit)
             check_plan(plan, self.node["uid"], self.id if row["origin"] == self.id else row["peer"],
                        row["peer"] if row["origin"] == self.id else self.id, ACTORS, row["content"])
             if plan["action"] == TASK:

@@ -31,6 +31,8 @@ from collab.overlay import server as overlay_server
 
 class OverlayAndPulseCase(unittest.TestCase):
     def setUp(self) -> None:
+        from collab._test_vault import mock_vault
+        mock_vault(self)
         self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
         self.root = Path(self._tmp.name)
         self.task = self.root / "task.md"

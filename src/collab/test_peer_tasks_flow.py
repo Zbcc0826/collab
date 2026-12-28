@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from collab._test_vault import seed_pair
 from collab import peer_tasks
 from collab.peer_model import TASK, pack
 from collab.peer_store import Store
@@ -33,12 +34,14 @@ def pump(a, b):
 def connect(a, b):
     """两端显式白名单 TASK。"""
     key = secrets.token_bytes(32)
-    a.pair(b.id, b.node["label"], key, [TASK], [TASK])
-    b.pair(a.id, a.node["label"], key, [TASK], [TASK])
+    seed_pair(a, b.id, b.node["label"], key, [TASK], [TASK])
+    seed_pair(b, a.id, a.node["label"], key, [TASK], [TASK])
 
 
 class PeerTaskFlowTests(unittest.TestCase):
     def setUp(self):
+        from collab._test_vault import mock_vault
+        mock_vault(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()

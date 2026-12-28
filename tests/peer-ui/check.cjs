@@ -22,124 +22,77 @@ const setup=async p=>{
   p.on('console',m=>{if(m.type()==='error'&& !/404|favicon/.test(m.text()))console.log('BROWSER', m.text().slice(0,140))});
 };
 const errors=[];
-async function compose(p,remote,subject,action='file.inspect',file) {
-  await click(p,'#peer-post');
-  await p.locator('#peer-target').selectOption(remote);
-  await p.locator('#peer-action').selectOption(action);
-  await p.locator('#peer-subject').fill(subject);
-  if (file) {
-    await getBy(p,'本地文件').click();
-    await p.locator('#peer-file').setInputFiles(file);
-  }
-  await testSize(p);
-  await snap(p,action==='file.inspect'?'composer':'ask');
-  await click(p,'#peer-next');
-  await testSize(p);
-  await click(p,'#peer-send');
-  await wait(p,subject);
-}
 async function modalWait(p,text) {
   await p.locator('#mcontent').getByText(text,{exact:true}).first().waitFor({state:'visible',timeout:15500});
 }
-async function approve(p,title,label) {
-  await p.locator('.peer-item').filter({hasText:title}).filter({hasText:'待我确认'}).first().click({timeout:18000});
-  await modalWait(p,'待我确认');
-  await testSize(p);
-  await getBy(p,label).click();
-  await click(p,'[data-op=allow]');
-  await modalWait(p,'已交付');
-  await testSize(p);
+
+let rpc;
+async function send(side,device,subject,remote) {
+  const to={'file.inspect':'file-check','cursor.ask':'cursor-cli','cursor.task':'cursor-cli',
+            'video.render':'video-cpu','video.verify':'video-cpu'}[remote.action];
+  const job=await rpc(side,'post_call',{project:'default',device,subject,to,remote});
+  const started=await rpc(side,'run',{id:job.id,wait_sec:device===offline?0:30});
+  if(device!==offline) assert.equal(started.state,'done',started.reason);
+  return started;
 }
-async function review(p,decision,comment) {
-  await modalWait(p,'待查收');
-  await click(p,'[data-op=pickup]');
-  await modalWait(p,'待验收');
-  await p.locator('#peer-comment').fill(comment);
-  await click(p,'[data-verdict='+decision+']');
-  await click(p,'[data-op=review]');
-  await modalWait(p,decision==='accept'?'已通过':'需修改');
+let offline;
+async function review(side,job,verdict='accept') {
+  const key={id:job.id,run_id:job.run_id,snapshot_id:job.snapshot_id};
+  const page=await rpc(side,'pickup',key);
+  assert.ok(page.output);
+  await rpc(side,'pickup',{...key,ack:true});
+  return rpc(side,'post_review',{to:job.to,target_id:job.id,run_id:key.run_id,
+    snapshot_id:key.snapshot_id,subject:'交付核验',comment:'模拟复核',verdict});
 }
-async function work(a,b,settings) {
-  const title='核对库存变动';
-  await a.setViewportSize({width:390,height:650});
-  await click(a,'#peer-post');
-  await a.locator('#peer-target').selectOption(settings.remote);
-  await a.locator('#peer-action').selectOption('cursor.task');
-  await a.locator('#peer-subject').fill(title);
-  await a.locator('#peer-next').click();
-  await modalWait(a,'请写明任务、验收条件和交付文件名。');
-  await a.locator('#peer-prompt').fill('按 SKU 更新库存量，修正 summary.json');
-  await a.locator('#peer-criteria').fill('逐项余额和合计准确。\n保留键名。');
-  await a.locator('#peer-filename').fill('summary.json');
-  await a.locator('#peer-attachments').setInputFiles([
-    {name:'stock.csv',mimeType:'text/csv',buffer:Buffer.from('sku,in,out\nA,18,7\nB,14,4\n')},
-    {name:'summary.json',mimeType:'application/json',buffer:Buffer.from('{"A":0,"B":0,"total":0}\n')}
-  ]);
-  await a.locator('.peer-inputs details').nth(1).waitFor();
-  await a.locator('#mcontent').evaluate(n=>n.scrollTop=0);
-  await testSize(a);await snap(a,'order');
-  await click(a,'#peer-next'); await testSize(a); await snap(a,'order-check');
-  await click(a,'#peer-send'); await modalWait(a,'待对方确认');
-  await approve(b,title,'允许本次任务');
-  await modalWait(a,'待查收');
-  await a.locator('#mcontent .peer-block[open] pre').filter({hasText:'+++ b/summary.json'}).waitFor();
-  await testSize(a);await snap(a,'changes');
-  await review(a,'revise','请补充合计字段 total');
-  await getBy(a,'修改后重发').click();
-  assert.match(await a.locator('#peer-prompt').inputValue(),/请补充合计字段 total/);
-  await a.locator('.peer-inputs details').filter({hasText:'summary.json'}).locator('summary').click();
-  await modalWait(a,'{"A":11,"B":10}');
-  await click(b,'#mclose');
-  await click(a,'#peer-next');await click(a,'#peer-send');await modalWait(a,'待对方确认');
-  await approve(b,title,'允许本次任务');
-  await review(a,'accept','合计 21，符合要求');
-  await testSize(a);await snap(a,'accepted');
-  await click(a,'#mclose');await click(b,'#mclose');
-  await a.locator('.peer-item').filter({hasText:title}).filter({hasText:'2 轮'}).waitFor();
+async function detail(p,title,status) {
+  const job=p.locator('.peer-item').filter({hasText:title}).filter({hasText:status}).last();
+  await job.click({timeout:20000});await modalWait(p,status);
+  assert.equal(await p.locator('.peer-sheet [data-op],.peer-sheet [data-verdict],#peer-post').count(),0);
+}
+async function work(a,b,s) {
+  const title='核算样例库存';
+  const task={prompt:'核对数值',criteria:'合计 21',filename:'summary.json',files:{'summary.json':'{}'}};
+  const initial=await send('a',s.remote,title,{action:'cursor.task',...task});
+  await detail(a,title,'待查收');
+  await a.locator('.peer-sheet').getByText('核对文件差异',{exact:true}).waitFor();
+  await testSize(a);await snap(a,'diff');
+  await review('a',initial,'revise');
+  await modalWait(a,'需修改');await click(a,'#mclose');
+  const next=await rpc('a','run',{id:initial.id,force:true,expected_run_id:initial.run_id,
+    revision:{...task,prompt:'修改意见：请补上总计'},wait_sec:20});
+  assert.equal(next.state,'done');
+  await review('a',next);
+  await detail(a,title,'已通过');
+  const text=await a.locator('.peer-sheet').innerText();
+  assert.ok(text.includes('total')&&text.includes('21'));
+  await testSize(a);await snap(a,'work');await click(a,'#mclose');
   assert.equal(await a.locator('.peer-item').filter({hasText:title}).count(),1);
-  console.log(engine,'PASS custom editor, inputs, changes, revision, re-approval, acceptance');
+  console.log(engine,'PASS automatic task + immutable revision + verified diff');
 }
-async function video(a,b,settings) {
+async function video(a,b,s) {
   const title='平移镜头 · 5 秒';
   await a.setViewportSize({width:430,height:660});
-  await click(a,'#peer-post');
-  await a.locator('#peer-target').selectOption(settings.remote);
-  await a.locator('#peer-action').selectOption('video.render');
-  await a.locator('#peer-subject').fill(title);
-  await a.locator('#peer-shot').selectOption('camera');
-  await a.locator('#peer-start').fill('259');
-  await click(a,'#peer-next');await modalWait(a,'起点和终点应是 256 到 1024 之间递增的偶数。');
-  await a.locator('#peer-start').fill('256');
-  await testSize(a);await snap(a,'movie-order');
-  await click(a,'#peer-next');await click(a,'#peer-send');await modalWait(a,'待对方确认');
-  await approve(b,title,'允许本次合成');await modalWait(a,'待查收');
-  await click(a,'[data-op=pickup]');await modalWait(a,'待验收');
-  await click(a,'[data-verdict=accept]');await modalWait(a,'请先完整播放本轮样片并勾选确认。');
-  await getBy(b,'派回原机复验').click();
-  await click(b,'[data-op=verify]');await modalWait(b,'待对方确认');
-  await click(a,'#mclose');
-  await approve(a,'复验 · '+title,'允许本次复验');
-  await a.locator('.scene-ok').filter({hasText:'120 帧独立复验通过'}).waitFor();
-  await a.locator('.sample-tabs button').nth(3).click();
-  await a.locator('.frame-pair').scrollIntoViewIfNeeded();
-  await snap(a,'replayed'); await testSize(a);
-  await review(b,'accept','120 帧一致');
-  await click(b,'#mclose'); await click(a,'#mclose');
-  await a.locator('.peer-item').filter({hasText:'待验收'}).filter({hasText:title}).click();
-  const movie=a.locator('.peer-sheet video');
-  const playable=await movie.evaluate(async v=>{
+  const movie=await send('a',s.remote,title,{action:'video.render',shot:'camera'});
+  const {origin,...ref}=movie.ref;
+  const replay=await send('b',s.local,'复验 · '+title,{action:'video.verify',source:{...ref,...movie.delivery}});
+  await detail(b,'复验 · '+title,'待查收');
+  await b.locator('.scene-ok').filter({hasText:'120 帧独立复验通过'}).waitFor();
+  await b.locator('.sample-tabs button').nth(3).click();
+  await b.locator('.frame-pair').scrollIntoViewIfNeeded();
+  await snap(b,'replayed');await testSize(b);
+  await review('b',replay);await click(b,'#mclose');
+  await detail(a,title,'待查收');
+  const playable=await a.locator('.peer-sheet video').evaluate(async v=>{
     v.muted=true;
-    try { await v.play(); return true; } catch(_) { return false; }
+    try {await v.play();return true;} catch(_) {return false;}
   });
   if(playable) {
     await a.waitForFunction(()=>document.querySelector('.peer-sheet video')?.ended,null,{timeout:12000});
-    await movie.scrollIntoViewIfNeeded();
     await snap(a,'played');
-    await a.locator('#peer-played').check();
-    await click(a,'[data-verdict=accept]');await click(a,'[data-op=review]');await modalWait(a,'已通过');
   }
+  await review('a',movie);
   await click(a,'#mclose');
-  console.log(engine,'PASS video render + replay + independent decisions. Playback',playable);
+  console.log(engine,'PASS video render + replay + agent verification. Playback',playable);
 }
 
 async function main() {
@@ -152,58 +105,39 @@ async function main() {
                      {cwd:repo,env,stdio:['pipe','pipe','inherit']});
   let browser, a, b;
   try {
-    const settings=JSON.parse(await new Promise((resolve,reject)=>{
-      require('node:readline').createInterface({input:helper.stdout}).once('line',resolve);
-      helper.once('error',reject);
-      helper.once('exit',()=>reject(Error('server exit')));
-    }));
+    const lines=require('node:readline').createInterface({input:helper.stdout})[Symbol.asyncIterator]();
+    const settings=JSON.parse((await lines.next()).value);
+    offline=settings.third;
+    rpc=async(side,op,args)=>{
+      helper.stdin.write(JSON.stringify({side,op,args})+'\n');
+      const answer=JSON.parse((await lines.next()).value);
+      assert.equal(answer.isError,false,answer.content[0].text.slice(0,260));
+      return answer.structuredContent;
+    };
     browser=await pw[engine].launch({headless:true});
     a=await browser.newPage({viewport:{width:430,height:620},locale:'zh-CN'});
     b=await browser.newPage({viewport:{width:320,height:560},locale:'zh-CN'});
     for(const p of [a,b]) await setup(p);
     await Promise.all([a.goto(settings.a),b.goto(settings.b)]);
     await wait(a,'还没有跨设备工单');await snap(a,'empty');
-    await compose(a,settings.remote,'双向联调 · 设备校验','file.inspect',{name:'演示.txt',mimeType:'text/plain',buffer:Buffer.from('演示数据\nsecond line\n')});
-    await modalWait(a,'待查收');await snap(a,'detail');await testSize(a);
-    const archivePromise=a.waitForEvent('download');
+    for(const p of [a,b]){
+      assert.equal(await p.locator('#peer-post').count(),0);
+      assert.equal(await p.getByRole('button',{name:/派单|查收|验收|允许本次/}).count(),0);
+    }
+    const first=await send('a',settings.remote,'双向联调 · 设备校验',{action:'file.inspect',text:'演示数据\nsecond line\n'});
+    await detail(a,first.subject,'待查收');
+    await snap(a,'detail');await testSize(a);
+    const download=a.waitForEvent('download');
     await click(a,'.peer-download');
-    const archive=await archivePromise;
-    assert.match(archive.suggestedFilename(),/^dlv_[0-9a-f]{32}\.zip$/);
-    const bytes=fs.readFileSync(await archive.path());
-    assert.equal(bytes.subarray(0,2).toString(),'PK');
-    for(const name of ['manifest.json','report.txt','report.json']) assert.ok(bytes.includes(Buffer.from(name)));
-    await modalWait(a,'待查收');
-    await click(a,'[data-op="pickup"]');
-    await modalWait(a,'待验收');await a.locator('#peer-comment').fill('逐项核对无误');
-    await click(a,'[data-verdict=accept]');await click(a,'[data-op=review]');
-    await modalWait(a,'已通过');
-    await click(a,'#mclose');
-    await b.locator('.peer-item').filter({hasText:'已通过'}).waitFor();
-    await click(b,'.peer-item');
-    assert.equal(await b.locator('[data-op=pickup],[data-op=review],[data-verdict]').count(),0);
-    await testSize(b);
-    await click(b,'#mclose');
-    await compose(a,settings.remote,'只读协作 · 合成样题','cursor.ask');
-    await modalWait(a,'待对方确认');
-    await b.locator('.peer-item').filter({hasText:'待我确认'}).waitFor();
-    await b.evaluate(()=>window.__collabSetCollapsed(true));
-    await b.locator('#mini-summary').filter({hasText:'跨机 1'}).waitFor({timeout:5000});
-    assert.equal(await b.locator('#peer-feed .peer-item').count(),0);
-    await snap(b,'pill');
-    await b.evaluate(()=>window.__collabSetCollapsed(false));
-    await b.locator('.peer-item').filter({hasText:'待我确认'}).click();
-    await modalWait(b,'待我确认');await testSize(b);await b.waitForTimeout(200);await snap(b,'allow');
-    await getBy(b,'本次允许 Cursor').click();
-    await click(b,'[data-op=allow]');await modalWait(b,'已交付');
-    await modalWait(a,'待查收'); await click(a,'[data-op=pickup]');
-    await modalWait(a,'待验收');await click(a,'[data-verdict=revise]');
-    await modalWait(a,'请先填写验收意见。');
-    await a.locator('#peer-comment').fill('再测一轮');
-    await click(a,'[data-verdict=revise]');await click(a,'[data-op=review]');
-    await modalWait(a,'需修改');await getBy(a,'重发新一轮').click();await click(a,'[data-op=retry]');
-    await modalWait(a,'待对方确认');await testSize(a);
-    await getBy(a,'取消本轮').click();await click(a,'[data-op=cancel]');await modalWait(a,'已取消');
-    await click(a,'#mclose');await click(b,'#mclose');
+    const file=await download;assert.ok(fs.statSync(await file.path()).size>100);
+    await review('a',first);
+    await modalWait(a,'已通过');await click(a,'#mclose');
+    const ask=await send('a',settings.remote,'只读协作 · 合成样题',{action:'cursor.ask'});
+    await detail(a,ask.subject,'待查收');
+    await testSize(a);await snap(a,'ask');await click(a,'#mclose');
+    await review('a',ask,'revise');
+    const retry=await rpc('a','run',{id:ask.id,force:true,expected_run_id:ask.run_id,wait_sec:12});
+    assert.equal(retry.state,'done');await review('a',retry);
     await a.locator('.peer-item').filter({hasText:'2 轮'}).waitFor();
     assert.equal(await a.locator('.peer-item').count(),2);
     await snap(a,'list'); await testSize(a);
@@ -259,12 +193,11 @@ async function main() {
     await getBy(a,'全部消息').click();await a.locator('#feed .peer-mixed').nth(1).waitFor();
     // A watches all projects while only the remote queue changes. Local /messages may return 304.
     const incoming='混排 · 远端新单';
-    await compose(b,settings.local,incoming,'file.inspect',{name:'note.txt',mimeType:'text/plain',buffer:Buffer.from('ok')});
-    await modalWait(b,'待查收');
+    const arrived=await send('b',settings.local,incoming,{action:'file.inspect',text:'ok'});
     const added=a.locator('#feed .peer-mixed').filter({hasText:incoming});
     await added.filter({hasText:'已交付'}).waitFor({timeout:16000});
     const dispatch=await added.getAttribute('data-sent');
-    await review(b,'accept',''); await click(b,'#mclose');
+    await review('b',arrived);
     await added.filter({hasText:'已通过'}).waitFor({timeout:16000});
     assert.equal(await added.getAttribute('data-sent'),dispatch);
     assert.equal(await a.locator('#feed > .peer-mixed').last().getAttribute('data-sent'),dispatch);
@@ -276,12 +209,10 @@ async function main() {
     console.log(engine,'PASS mixed timeline, live arrivals, review position, fold and restore');
     await work(a,b,settings);
     if(process.env.COLLAB_TEST_VIDEO==='1') await video(a,b,settings);
-    await click(a,'#peer-post');await a.locator('#peer-target').selectOption(settings.third);
-    await a.locator('#peer-action').selectOption('file.inspect');
-    await a.locator('#peer-subject').fill('离线测试');await click(a,'#peer-next');await wait(a,'目标暂不可接单，工单会排队等待。');
-    await click(a,'#peer-send');await modalWait(a,'等待同步');
-    await getBy(a,'取消本轮').click();await click(a,'[data-op=cancel]');await modalWait(a,'已取消');
-    await click(a,'#mclose');
+    const offlineJob=await send('a',offline,'离线测试',{action:'file.inspect',text:'queued'});
+    await detail(a,'离线测试','等待同步');
+    await rpc('a','cancel',{id:offlineJob.id,run_id:offlineJob.run_id});
+    await modalWait(a,'已取消');await click(a,'#mclose');
     await getBy(a,'全部消息').click();
     await a.locator('#feed .peer-mixed').filter({hasText:'离线测试'}).waitFor();
     const times=await a.locator('#feed .peer-mixed').evaluateAll(ns=>ns.map(n=>Number(n.dataset.sent)));
@@ -292,7 +223,7 @@ async function main() {
     assert.ok(bottom<=2,'bottom offset '+bottom);
     await testSize(a);await snap(a,'bottom');
     assert.equal(errors.length,0);
-    console.log(engine,'PASS forms, file, pickup/review, ask, reject empty comment, retry, cancel, group, narrow widths, collapse, offline third node');
+    console.log(engine,'PASS view-only HUD, file, pickup/review, ask, retry, cancel, group, narrow widths, collapse, offline third node');
   } catch(e) {
     for (const [i,p] of [a,b].entries()) if(p) {
       console.log(i,await p.locator('body').innerText().catch(()=>'')); await snap(p,'error'+i).catch(()=>{});

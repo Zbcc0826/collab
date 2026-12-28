@@ -82,14 +82,22 @@ def check_data(action, data):
         parse(action, data)
 
 
-def make_plan(uid, origin, target, subject, action, data, call=None):
+def _sender(agent):
+    require(isinstance(agent, str) and re.fullmatch("[a-z][a-z0-9_-]{1,31}", agent), "发单身份无效")
+    return agent
+
+
+def make_plan(uid, origin, target, subject, action, data, call=None, *, sender=None):
     require(isinstance(action, str) and action in ACTORS, "未开放此动作")
     require(isinstance(data, bytes) and len(data) <= MAX_INPUT, "附件上限 512 KiB")
     check_data(action, data)
-    return dict(project_uid=uid, origin=origin, target=target, agent=ACTORS[action],
+    plan = dict(project_uid=uid, origin=origin, target=target, agent=ACTORS[action],
                 action=action, version=2, sent_us=time.time_ns()//1000, subject=text(subject).strip(),
                 call_id=call or "call_" + secrets.token_hex(16), run_id="run_" + secrets.token_hex(16),
                 size=len(data), sha256=digest(data))
+    if sender is not None:
+        plan.update(version=3, sender=_sender(sender))
+    return plan
 
 
 def check_plan(plan, uid, origin, target, allowed, data):
@@ -97,14 +105,17 @@ def check_plan(plan, uid, origin, target, allowed, data):
     # timestamp so an offline transfer cannot appear as a fresh job after reconnecting.
     keys = "project_uid origin target agent action version subject call_id run_id size sha256"
     require(isinstance(plan, dict))
-    if plan.get("version") == 2:
+    if plan.get("version") == 3:
+        keys += " sender"
+        _sender(plan.get("sender"))
+    if plan.get("version") in (2, 3):
         keys += " sent_us"
         require(type(plan.get("sent_us")) is int and 0 < plan["sent_us"] < 2**53, "派单时间无效")
     exact(plan, keys)
     action = plan["action"]
     require(isinstance(action, str) and action in ACTORS and action in allowed, "设备未授权此动作")
     require(plan["project_uid"] == uid and plan["origin"] == origin and plan["target"] == target
-            and plan["agent"] == ACTORS[action] and type(plan["version"]) is int and plan["version"] in (1, 2),
+            and plan["agent"] == ACTORS[action] and type(plan["version"]) is int and plan["version"] in (1, 2, 3),
             "项目、身份、执行器或版本不符")
     identifier(plan["call_id"], "call_")
     identifier(plan["run_id"], "run_")
@@ -180,8 +191,11 @@ def receipt(result):
     return {key: result["manifest"][key] for key in ("delivery_id", "manifest_digest")}
 
 
-def checked_review(value, action=None):
-    if action == RENDER and isinstance(value, dict) and value.get("verdict") == "accept":
+def checked_review(value, action=None, *, measured=False):
+    if measured and action == RENDER and isinstance(value, dict) and value.get("verdict") == "accept":
+        exact(value, "verdict comment decoded_frames")
+        require(type(value["decoded_frames"]) is int and value["decoded_frames"] == 120, "须完整解码 120 帧")
+    elif action == RENDER and isinstance(value, dict) and value.get("verdict") == "accept":
         exact(value, "verdict comment played")
         require(value["played"] is True, "通过前请完整播放本轮样片并确认")
     else:

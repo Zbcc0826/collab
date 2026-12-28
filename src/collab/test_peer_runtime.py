@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from collab._test_vault import seed_pair
 from collab import peer_link
 from collab.peer_model import FILE
 from collab.peer_store import Store
@@ -33,6 +34,8 @@ def until(condition, timeout=10.0, step=0.05):
 
 class RuntimeRoutes(unittest.TestCase):
     def setUp(self):
+        from collab._test_vault import mock_vault
+        mock_vault(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
@@ -59,8 +62,8 @@ class RuntimeRoutes(unittest.TestCase):
         """模拟运行中由另一个 CLI 进程完成配对：A 端登记 host，对端只登记入站。"""
         key = secrets.token_bytes(32)
         host = host or other.id
-        self.a.pair(other.id, other.node["label"], key, [FILE], [FILE], host, "preview")
-        other.pair(self.a.id, self.a.node["label"], key, [FILE], [FILE])
+        seed_pair(self.a, other.id, other.node["label"], key, [FILE], [FILE], host, "preview")
+        seed_pair(other, self.a.id, self.a.node["label"], key, [FILE], [FILE])
         self.remotes[host] = str(other.root)
 
     def fake_ssh(self, host, directory, action, peer):
@@ -72,6 +75,7 @@ class RuntimeRoutes(unittest.TestCase):
         return [sys.executable, "-B", "-c",
                 "import sys;sys.path.insert(0,sys.argv[1]);"
                 "from collab.peer_store import Store;from collab.peer_link import serve;"
+                f"from collab._test_vault import install;install({self.test_vault!r});"
                 "serve(Store(sys.argv[2]),sys.argv[3])", SRC, self.remotes[host], peer]
 
     def count(self, host):

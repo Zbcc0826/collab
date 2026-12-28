@@ -2,15 +2,16 @@
 import {workUI} from './peer_work.js';
 
 export function createPeers({$, el, svgEl, sceneButton: button, field, choices, sceneRequest: request,
-                             sizeLabel, fileList, openModal, closeModal, state, frameViewer, frameTable, watchedDeliveries, refreshMixed}) {
+                             sizeLabel, fileList, openModal, closeModal, state, frameViewer, frameTable, refreshMixed}) {
   const bar = $('peer-bar'), feed = $('peer-feed');
   const actions = {'cursor.task':'Cursor 任务','video.render':'合成样片','video.verify':'独立复验',
                    'file.inspect':'文件检查','cursor.ask':'Cursor 只读测试'};
-  const canCompose=p=>p.enabled && p.actions.some(a=>a!=='video.verify');
   const verdicts = {accept:'已通过', revise:'需修改', reject:'已拒绝'};
-  const stages = {sending:'等待同步', waiting:'待接单', queued:'已排队', running:'执行中',
+  const stages = {prepared:'待启动', sending:'等待同步', waiting:'待接单', queued:'已排队', running:'执行中',
                   done:'已交付', failed:'执行失败', cancelled:'已取消', uncertain:'需核对', revoked:'已撤权'};
   const events = {...stages, sending:'已派单', review:'已验收', pickup:'已查收',
+                  export_requested:'申请导出', export_approved:'已允许导出', exported:'已导出本轮交付',
+                  export_denied:'拒绝导出', export_expired:'申请已过期', export_invalid:'申请已失效',
                   cancel_requested:'请求取消', revoked:'已撤权'};
   const tail = id => id.slice(-8);
   const stamp = t => new Date(t*1000).toLocaleString('zh-CN', {
@@ -26,17 +27,14 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     return year+pair(date.getMonth()+1)+'-'+pair(date.getDate())+' '+clock;
   }
   const nodeLabel = p => p.label + ' · ' + tail(p.id);
-  const status = p => !p.enabled ? '已撤权' : !p.online ? '离线' : p.worker ? '在线' : '执行器未启动';
+  const status = p => !p.enabled ? '已撤权' : !p.actions.length && !p.inbound.length ? '未授权' : !p.online ? '离线' : p.worker ? '在线' : '执行器未启动';
   const sheet = () => el('div','scene-sheet peer-sheet');
   const note = s => el('p','peer-caption',s);
   const row = (...items) => {const r=el('div','m-acts'); r.append(...items); return r;};
-  const work=workUI({el,button,field,choices,note,row,sizeLabel,frameTable,frameViewer,watchedDeliveries});
+  const work=workUI({el,note,sizeLabel,frameTable,frameViewer});
   const getPeer = id => snapshot?.peers.find(p=>p.id===id);
   const local = button('本机消息', ()=>switchTo(false), 'peer-tab');
   const cross = button('跨设备', ()=>switchTo(true), 'peer-tab');
-  const post = button('＋ 派单', ()=>composer(), 'run-primary');
-  post.id='peer-post';
-  post.setAttribute('aria-label','跨设备派单');
   local.setAttribute('aria-controls','feed');
   cross.setAttribute('aria-controls','peer-feed');
   let project=null, snapshot=null, crossTab=true, todo=false, pages=[null], signature='', requestNo=0;
@@ -102,13 +100,12 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
         if(state.showPeers) try {localStorage.setItem('collab-peer-tab-'+project,'cross');} catch {}
         state.showPeers=false;
       }
-      bar.replaceChildren(local,cross,post);
+      bar.replaceChildren(local,cross);
       bar.hidden=!project;
       $('hud').classList.toggle('peer-view',!!project && crossTab);
       local.setAttribute('aria-pressed',String(!crossTab));
       cross.setAttribute('aria-pressed',String(crossTab));
       feed.hidden=!project || !crossTab;
-      post.disabled=true;
     }
     if (!project || state.deferFeed) return;
     const mixed=combined()&&!crossTab;
@@ -121,8 +118,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
       snapshot=data;
       state.peerAttention=data.attention;
       cross.textContent='跨设备'+(data.attention?' · '+data.attention:'');
-      post.disabled=!data.peers.some(canCompose);
-      const sig=JSON.stringify([mixed,projectTitle(),new Date().toDateString(),qs.toString(), data.node, data.worker, data.jobs, data.more, data.attention,
+      const sig=JSON.stringify([mixed,projectTitle(),new Date().toDateString(),qs.toString(), data.node, data.worker, data.jobs, data.more, data.attention, data.approvals,
         data.peers.map(({last_seen,...p})=>p)]);
       if (sig!==signature) {
         signature=sig;
@@ -148,7 +144,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
       } else if (!detailView?.root.isConnected) detailView=null;
     } catch (err) {
       if (n!==requestNo) return;
-      signature=''; snapshot=null; post.disabled=true;
+      signature=''; snapshot=null;
       feed.replaceChildren(el('p','scene-warn', '设备队列暂不可用，正在重试。'));
     }
   }
@@ -181,6 +177,10 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     for (const p of data.peers) {
       const item=el('div','peer-device-item');
       item.append(head('',p,status(p),p.online&&p.worker));
+      for (const permit of (data.approvals||[]).filter(item=>item.peer===p.id)) {
+        const kind={pair:'添加设备',expand:'扩大权限',export:'导出交付'}[permit.kind];
+        item.append(note(kind+' · '+(permit.state==='submitted'?'已确认，正在同步':'等待任一端通过系统验证')));
+      }
       if (p.enabled) {
         const meta=el('div','peer-device-meta');
         meta.append(el('span',p.pending?'is-pending':'','待同步 '+p.pending+' 条'),
@@ -195,9 +195,9 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
       let advice='';
       if (!p.enabled) advice='历史工单仍可查看。要恢复协作，请使用新节点重新配对。';
       else if (!p.online) advice=(p.error?p.error+'。':'')+'检查两端网络和 SSH 连接。'+
-        (p.actions.length?'此时可先派单，恢复后自动投递。':'');
+        (p.actions.length?'Agent 发出的工单会在恢复后自动投递。':'');
       else if (!p.worker) advice='请在对端启动执行器。已投递的工单会排队等待。';
-      else if (!p.actions.length) advice='对方未开放可派任务，请在接单设备核对授权。';
+      else if (!p.actions.length && p.inbound.length) advice='这台设备目前仅可向本机派单。';
       if (advice) item.append(el('p','peer-advice',advice));
       panel.append(item);
     }
@@ -219,7 +219,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     else if (j.state==='done') {
       label=j.direction==='out'?(j.acked?'待验收':'待查收'):(j.acked?'对方已查收':'已交付');
       cls=j.direction==='out'?'wait':'ok';
-    } else if (j.state==='waiting') {label=j.direction==='in'?'待我确认':'待对方确认';cls='wait';}
+    } else if (j.state==='waiting') {label='旧版待处理';cls='wait';}
     else if (['failed','uncertain'].includes(j.state)) cls='issue';
     else if (['queued','running'].includes(j.state)) cls='work';
     return el('span','peer-state '+cls,label);
@@ -266,7 +266,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
       b.append(scope);
     }
     a.append(el('strong','peer-row-title',j.subject),badge(j));
-    desc.append(route(j),el('span','peer-action',actions[j.action]));
+    desc.append(route(j),el('span','peer-action',(j.sender?j.sender+' · ':'')+actions[j.action]));
     if(!mixed) desc.append(time);
     b.append(a,desc);
     if (j.round_count>1) b.append(note(j.round_count+' 轮 · 点击切换并核对各轮交付'));
@@ -283,7 +283,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     const anchor=!stay && [...old.querySelectorAll('.peer-item')].find(n=>n.offsetTop+n.offsetHeight>scroll);
     const offset=anchor ? anchor.offsetTop-scroll : 0;
     pinLatest=false;
-    for (const [flag,name] of [[false,'全部工单'],[true,'待我处理 '+data.attention]]) {
+    for (const [flag,name] of [[false,'全部工单'],[true,'待跟进 '+data.attention]]) {
       const b=el('button','',name);
       b.setAttribute('aria-pressed',String(todo===flag));
       b.onclick=()=>{todo=flag;changePage(null);};
@@ -318,7 +318,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
       if (criteria.length) empty.append(el('h3','','没有符合条件的工单'),
         el('p','',todo?'试试切换到「全部工单」，或清除查找条件。':'换个关键词或清除查找条件。'));
       else empty.append(el('h3','',todo?'已处理完毕':'还没有跨设备工单'),
-                        el('p','',todo?'新待办会自动出现在这里。':post.disabled?'请先配对设备。':'点击右上角「派单」，选择设备和任务。'));
+                        el('p','',todo?'新待办会自动出现在这里。':data.peers.length?'Agent 发出的跨设备工单会显示在这里。':'还没有配对设备。'));
       list.append(empty);
     }
     const header=el('div','peer-head'), clip=el('div','peer-scroll');
@@ -336,147 +336,6 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     }
   }
 
-  function bytesToBase64(bytes) {
-    let binary='';
-    for (let i=0; i<bytes.length; i+=4096)
-      binary+=String.fromCharCode(...bytes.subarray(i,i+4096));
-    return btoa(binary);
-  }
-  function makeID() {
-    return 'call_'+Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
-  }
-  function composer(prior=null) {
-    const peers=snapshot?.peers.filter(p=>canCompose(p) && (!prior||p.id===prior.peer));
-    if (!peers?.length) return;
-    serial++; detailView=null;
-    const bound=project, root=sheet(), edit=sheet(), check=el('div','peer-check'), warning=el('p','scene-warn');
-    warning.setAttribute('role','alert');
-    if(combined()) edit.append(note('派单项目 · '+projectTitle()));
-    const peer=field(edit,'目标设备',choices(peers.map(p=>[p.id,nodeLabel(p)+' · '+status(p)])));
-    peer.id='peer-target';
-    if (peers.length>1) {
-      peer.insertBefore(new Option('请选择目标设备',''),peer.firstChild);
-      peer.value='';
-    }
-    const editor=work.editor(prior);
-    const action=field(edit,'任务',el('select')), subject=field(edit,'工单名称',el('input'));
-    action.id='peer-action'; subject.id='peer-subject'; subject.maxLength=80;
-    const payload=el('div','scene-sheet'), tabs=el('div','peer-tabs');
-    const input=el('textarea'), file=el('input'), size=note('');
-    file.type='file'; file.id='peer-file'; input.rows=3; input.id='peer-text';
-    input.value='Collab 跨设备检查\n这是一条 UTF-8 测试消息。';
-    const textTab=button('文本',()=>useFile(false)), fileTab=button('本地文件',()=>useFile(true));
-    tabs.append(textTab,fileTab);
-    const textBox=el('div'), fileBox=el('div');
-    field(textBox,'检查内容',input);
-    field(fileBox,'检查文件',file);
-    let isFile=false, lastDefault='', pending=false;
-    const selected=()=>getPeer(peer.value);
-    function measure() {
-      const f=file.files[0], length=isFile ? f?.size : new TextEncoder().encode(input.value).length;
-      size.textContent=(length!=null?sizeLabel(length)+' / 512 KiB · ':'')+'只发送内容，不发送文件路径。';
-      return length;
-    }
-    function useFile(flag) {
-      isFile=flag;
-      textTab.setAttribute('aria-pressed',String(!flag));
-      fileTab.setAttribute('aria-pressed',String(flag));
-      textBox.hidden=flag; fileBox.hidden=!flag;
-      warning.textContent=''; measure();
-    }
-    function changeAction() {
-      const ask=action.value==='cursor.ask';
-      const name=action.value==='cursor.task'?'':action.value==='video.render'?'5 秒样片':
-        ask?'Cursor 只读连通测试':action.value==='file.inspect'?'校验文件':'';
-      subject.placeholder='填写便于查找的任务名称';
-      if (!subject.value.trim() || subject.value===lastDefault) subject.value=name;
-      lastDefault=name;
-      if (action.value==='cursor.task') payload.replaceChildren(editor.task);
-      else if (action.value==='video.render') payload.replaceChildren(editor.video);
-      else if (!action.value) payload.replaceChildren(note('先选择设备，查看它可以接收的任务。'));
-      else if (ask) payload.replaceChildren(el('div','peer-info','由接单端生成三数求和题。Cursor 只收到样题，不会收到工单名称、文件或自定义指令。'),
-        note('对方逐单确认后才会调用已登录的 Cursor，可能消耗模型额度。'));
-      else payload.replaceChildren(tabs,textBox,fileBox,size);
-      warning.textContent='';measure();
-    }
-    function changePeer() {
-      const p=selected();
-      action.replaceChildren();
-      for (const a of Object.keys(actions)) if(a!=='video.verify' && p?.actions.includes(a)) action.add(new Option(actions[a],a));
-      action.disabled=!p;
-      changeAction();
-    }
-    input.oninput=measure; file.onchange=measure; action.onchange=changeAction; peer.onchange=changePeer;
-    changePeer();
-    if (prior) {
-      action.value='cursor.task'; changeAction(); subject.value=prior.subject;
-      peer.disabled=action.disabled=subject.disabled=true;
-    }
-    const next=button('核对派单',async()=>{
-      if (pending) return;
-      warning.textContent='';
-      try {
-        const p=selected(), a=action.value, title=subject.value.trim(), f=file.files[0];
-        if (!p?.enabled || !p.actions.includes(a)) throw new Error('当前设备不可用，请重新选择。');
-        if (!title || Array.from(title).length>80) throw new Error('请填写 1 至 80 字的工单名称。');
-        const custom=a==='cursor.task'||a==='video.render';
-        const spec=custom?editor.values(a):null;
-        const ask=a==='cursor.ask', n=(ask||custom) ? 0 : measure();
-        if (n==null || (!isFile && !ask && !custom && !n)) throw new Error('请填写文本或选择文件。');
-        if (n>524288) throw new Error('内容超过 512 KiB，请选择较小的文件。');
-        pending=true; next.disabled=true;
-        const mode=isFile ? '文件 · '+f?.name : '文本';
-        const compiled=custom ? await api('compile',{action:a,spec},bound) : null;
-        const bytes=ask||custom ? new Uint8Array() : isFile ? new Uint8Array(await f.arrayBuffer()) : new TextEncoder().encode(input.value);
-        if (!root.isConnected || n!==bytes.length || selected()?.id!==p.id || a!==action.value || subject.value.trim()!==title ||
-            (custom && JSON.stringify(spec)!==JSON.stringify(editor.values(a))) ||
-            (!custom && !ask && (mode!==(isFile?'文件 · '+file.files[0]?.name:'文本') || (isFile && f!==file.files[0]))))
-          throw new Error('输入已变化，请重新核对。');
-        const order={request_id:makeID(),peer:p.id,action:a,subject:title,data:compiled?.data||bytesToBase64(bytes)};
-        const summary=el('div','peer-info');
-        if(combined()) summary.append(note('所属项目 · '+projectTitle()));
-        summary.append(el('strong','peer-title',title),el('div','',nodeLabel(p)+' · '+status(p)),
-          el('div','',actions[a]+(ask?' · 需对方确认':' · '+sizeLabel(compiled?.size||bytes.length))));
-        if (custom) {
-          summary.append(a==='cursor.task'?work.describeTask(spec):work.describeVideo(spec));
-          summary.append(note(a==='cursor.task'?'对方确认后将以上文本送入 Cursor 并保存独立副本。原项目保持不变。':
-            '对方确认后合成。跨机复验另行授权。'));
-        } else summary.append(note(ask?'将发送内置样题请求，确认后接单端才可选择是否运行。':mode+'。文件检查会把以上内容传到所选设备并保存在两端。'));
-        if (!p.online || !p.worker) summary.append(el('p','scene-warn','目标暂不可接单，工单会排队等待。'));
-        const back=button('返回编辑',()=>{edit.hidden=false;check.replaceChildren();warning.textContent='';});
-        const send=button('确认派单',async()=>{
-          if (pending) return;
-          pending=true; send.disabled=back.disabled=true; warning.textContent='';
-          try {
-            let result;
-            if (prior) {
-              const {token}=await api('detail',{ref:prior.ref},bound);
-              result=await api('revise',{ref:prior.ref,token,data:order.data},bound);
-            } else result=await api('send',order,bound);
-            if (bound!==project) return;
-            if (root.isConnected) {
-              todo=false; filters={}; pages=[null]; newest();
-              switchTo(true);
-              showDetail(result.ref);
-            }
-            await sync(bound);
-          } catch(e) {
-            warning.textContent=e.message+'。如未收到确认，可重试同一单。';
-            send.disabled=back.disabled=false;
-          } finally {pending=false;}
-        },'run-primary');
-        send.id='peer-send';
-        edit.hidden=true; check.replaceChildren(summary,row(send,back));
-        $('mcontent').scrollTop=0;
-      } catch(e) {
-        warning.textContent=e.message||'文件读取失败，请重选。';
-      } finally {pending=false;next.disabled=false;}
-    },'run-primary');
-    next.id='peer-next';
-    edit.append(payload,row(next,button('取消',closeModal)));
-    root.append(edit,check,warning);
-    openModal(prior?'修改后重发':'跨设备派单',root); $('mcontent').scrollTop=0;
-  }
   function evidence(j) {
     const d=el('details'), box=el('div','peer-data');
     d.append(el('summary','peer-summary','轮次、校验记录与时间线'),box);
@@ -510,7 +369,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
       return;
     }
     if (!valid()) return;
-    const {job:j,token}=details, remote=getPeer(j.peer), origin=j.direction==='out';
+    const {job:j}=details, remote=getPeer(j.peer), origin=j.direction==='out';
     const update=el('p','scene-warn'), refresh=button('刷新此轮',reload);
     update.setAttribute('role','alert');
     const active=!['done','failed','cancelled','uncertain','revoked'].includes(j.state);
@@ -520,7 +379,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     head.append(route(j),badge(j));
     if(combined()) title.append(note('跨设备 · '+projectTitle()));
     title.append(head,el('div','peer-title',j.subject),
-      note(actions[j.action]+' · '+(j.action==='cursor.ask'?'Ask':'输入 '+sizeLabel(j.size))+' · '+stamp(j.created)),
+      note((j.sender?j.sender+' → '+j.agent+' · ':'')+actions[j.action]+' · '+(j.action==='cursor.ask'?'Ask':'输入 '+sizeLabel(j.size))+' · '+stamp(j.created)),
       note('轮次 '+tail(ref.run_id)+(j.delivery?'　交付 '+tail(j.delivery.delivery_id):'')));
     root.replaceChildren(title);
     if (j.rounds.length>1) {
@@ -536,8 +395,6 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     if (origin && j.state==='uncertain') root.append(note('等待执行设备核对当前进程是否已退出。'));
     if (j.task) {
       root.append(work.describeTask(j.task));
-      if (j.state==='waiting') root.append(el('p','peer-advice',origin?'等待对方核对并批准本轮。':
-        '仅本次使用已登录的 Cursor。任务、条件和输入文件将送到模型服务，可能消耗额度。确认后 5 分钟未开工则失效。'));
     }
     if (j.video) {
       root.append(work.describeVideo(j.video));
@@ -552,8 +409,6 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
       question.append(el('summary','peer-summary','查看发给 Cursor 的完整样题'), el('p','peer-answer',j.question));
       const counts = j.question.match(/\d+/g) || [];
       root.append(note('只读求和 · '+counts.join(' + ')),question);
-      if (j.state==='waiting') root.append(note(origin?'对方确认后才会调用 Cursor。':
-        '仅本次使用当前设备的 Cursor，可能消耗额度。五分钟内未开工则许可失效。'));
     }
     if (j.delivery) {
       const report=el('div','peer-info');
@@ -586,102 +441,15 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
       verdict.append(el('strong','',verdicts[j.review.verdict]),note(j.review.comment||'无补充意见'));
       root.append(verdict);
     }
-    const controls=el('div','peer-verdict'), confirm=el('div','peer-check');
-    function opButton(label,op,cls='',extra={}) {
-      const b=button(label,async()=>{
-        if (view.busy) return;
-        view.busy=true; update.textContent='';
-        const items=Array.from(root.querySelectorAll('button,input,select,textarea'));
-        items.forEach(n=>n.disabled=true);
-        try {
-          const res=await api(op,{ref,token,...extra},bound);
-          if (valid()) showDetail(res.ref);
-          if (bound===project) sync(bound);
-        } catch(e) {
-          if (!valid()) return;
-          view.busy=false; view.dirty=true;
-          update.textContent=e.message;
-          refresh.disabled=false;refresh.hidden=false;
-          refresh.scrollIntoView({block:'nearest'});
-        }
-      },cls);
-      b.dataset.op=op;
-      return b;
-    }
-    function prepare(label,op,explain,extra={},danger=false) {
-      view.dirty=true; controls.hidden=true;
-      const back=button('返回',()=>{controls.hidden=false;confirm.replaceChildren();reload();});
-      confirm.replaceChildren(el('strong','',label+' · '+tail(ref.run_id)),el('div','',explain),
-        row(opButton('确认'+label,op,danger?'confirm':'run-primary',extra),back));
-      confirm.scrollIntoView({block:'nearest'});
-    }
-    if (remote?.enabled) {
-      if (!origin && j.state==='uncertain') {
-        const settle=button('已核实进程退出',()=>prepare('结束本轮','reconcile',
-          '只在核实执行已结束且没有可交付结果后确认。本轮记为失败，不会自动再调用模型，已用额度不退回。',{},true));
-        settle.disabled=!remote.online;
-        controls.append(note('若无法确认进程是否仍在执行，请保留当前状态。'),row(settle));
-      }
-      if (!origin && j.state==='waiting') {
-        const label=j.task?'允许本次任务':j.video?(j.video.ref?'允许本次复验':'允许本次合成'):'本次允许 Cursor';
-        const explain=j.task?'任务和所选文本交给 Cursor，仅写入本轮副本。不会执行或合入。':
-          j.video?'本次只用 CPU 和本机媒体工具，交付将发回 '+nodeLabel(remote)+'。':
-          '只运行上面这道题，结果将发回 '+nodeLabel(remote)+'。';
-        const allow=button(label,()=>prepare('运行','allow',explain),'run-primary');
-        allow.disabled=!remote.online || !snapshot?.worker;
-        controls.append(row(allow,button('拒绝接单',()=>prepare('拒绝接单','decline','本次不会调用模型。',{},true))));
-      }
-      if (!origin && j.movie && remote.actions.includes('video.verify')) {
-        const verify=button('派回原机复验',()=>prepare('派回复验','verify',
-          '向 '+nodeLabel(remote)+' 发送这一轮的原片引用。对方需另行确认，原片的验收状态不变。',
-          {delivery:j.delivery,request_id:makeID()}),'run-primary');
-        verify.disabled=j.checks?.some(c=>!['done','failed','cancelled'].includes(c.state));
-        controls.append(row(verify));
-      }
-      if (origin && active && !j.cancelling) {
-        controls.append(row(button('取消本轮',()=>prepare('取消本轮','cancel','已发送的工单需要对端确认停止，已发生的模型调用不一定能撤回。',{},true))));
-      } else if (j.cancelling) controls.append(note('正在等待执行端确认，完成与取消以执行端的实际结果为准。'));
-      if (origin && j.delivery && !j.acked) {
-        controls.append(row(opButton('标记已查收','pickup','run-primary',{delivery:j.delivery})),note('查收后，可以对本次交付作出验收决定。'));
-      }
-      if (origin && j.delivery && j.acked && !j.review) {
-        if (j.movie) {
-          const label=el('label','scene-check');
-          label.append(view.played,document.createTextNode('已完整播放本轮成片，画面和运动符合要求'));
-          controls.append(label);
-        }
-        const comment=field(controls,'验收意见',el('input'));
-        comment.id='peer-comment'; comment.placeholder='要求修改或拒绝时请写明原因'; comment.maxLength=500;
-        comment.oninput=()=>{view.dirty=true;};
-        const decisions=row();
-        for (const [verdict,label] of [['accept','通过本轮'],['revise','要求修改'],['reject','拒绝']]) {
-          const b=button(label,()=>{
-            const text=comment.value.trim();
-            if (j.movie && verdict==='accept' && !view.played.checked) {
-              update.textContent='请先完整播放本轮样片并勾选确认。';return;
-            }
-            if (!text && verdict!=='accept') {update.textContent='请先填写验收意见。';comment.focus();return;}
-            update.textContent='';
-            prepare(label,'review','只对交付 '+tail(j.delivery.delivery_id)+' 作出决定。'+
-              (text?'意见为「'+text+'」。':'')+(verdict==='revise'?'不会自动重跑。':'提交后不可更改。'),
-              {delivery:j.delivery,review:{verdict,comment:text,...(j.movie&&verdict==='accept'?{played:true}:{})}},verdict==='reject');
-          },verdict==='accept'?'run-primary':verdict==='reject'?'danger':'');
-          b.disabled=!remote.online; b.dataset.verdict=verdict; decisions.append(b);
-        }
-        controls.append(decisions);
-        if (!remote.online) controls.append(note('请等待连接恢复后验收。'));
-      }
-      if (origin && ['done','failed','cancelled'].includes(j.state) && ref.run_id===j.rounds[0].ref.run_id
-          && (!j.delivery || j.review)) {
-        if(j.task && j.review?.verdict==='revise') {
-          controls.append(row(button('修改后重发',()=>composer(j),'run-primary')),
-            note('沿用这张工单，修改输入后另开一轮。接单端将重新确认。'));
-        } else controls.append(row(button('重发新一轮',()=>prepare('重发','retry','保留原工单和交付，使用同一输入另开一轮。'+
-          (j.action==='cursor.ask'?'对方需重新确认新的只读样题。':'')))));
-      }
+    if (j.sender && !j.review && j.state==='done')
+      root.append(note('查收与验收由 '+j.sender+' 负责。'));
+    if (j.export) {
+      const labels={pending:'等待系统授权',submitted:'确认同步中',approved:'已允许导出',expired:'授权已过期',
+        revoked:'已撤权',invalid:'申请已失效',denied:'已拒绝导出'};
+      root.append(note(j.export.exported?'已导出至发单设备的交付目录':labels[j.export.state]||''));
     }
     refresh.hidden=!active && !j.video;
-    root.append(controls,confirm,update,evidence(j),row(refresh,button('返回列表',closeModal)));
+    root.append(update,evidence(j),row(refresh,button('返回列表',closeModal)));
   }
   return {sync, collapse};
 }

@@ -16,6 +16,14 @@ COLLAB='./bin/collab'
 
 运行下方示例前，将 `<sender_id>` 换成自己的注册 ID，确保发件人和收件人都在同一项目。需要自定义 runner 时先注册对应执行器，例如 `echo-cli`。
 
+## 跨设备协作
+
+发单 Agent 在锁定会话里读取 `collab_guide.remote`，按绑定项目、可用动作和执行器选择目标。显式传完整设备 ID，或用 `device="auto"` 从已授权且在线的执行器里选择。调用 `collab_post_call(project, device, to, subject, remote)` 后，用 `collab_run(id)` 启动。超时先用 `collab_wait(id, run_id)` 查询既有轮次。
+
+逐页 `collab_pickup` 后复核交付和差异，带 `run_id, snapshot_id, ack=true` 查收，再用 `collab_post_review` 验收同一份成果。需修改时沿用原工单号和上一轮 ID。仅在需要合入时申请 `request_export=true`。添加设备、扩权和导出都由用户在任一参与端确认。不要替用户点确认。导出后校验清单和目标文件，再由发单 Agent 判断并处理替换。
+
+详见[跨设备派单和验收](../docs/peers.zh-CN.md)。旧会话可用 `collab peer agent --agent <已绑定身份> <操作>`，参数通过标准输入传入 JSON。
+
 ## 一、新 Agent 自助接入（拿到 `collab` 路径即可）
 
 1. **查看当前协作台全貌**（成员、可用 runner、活跃项目与示例命令）：

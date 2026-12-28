@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 
+from collab import peer_guard, peer_vault
 from collab.peer_model import CURSOR, FILE, TASK, VIDEO, decode, encode, exact, identifier, pack, require
 from collab.peer_store import Store
 from collab.peer_wire import Wire, WireError
@@ -36,18 +37,17 @@ def ssh_command(host, directory, action, peer=None):
 
 
 def enroll(store):
-    """Owner-only bootstrap entered over a previously authenticated SSH login."""
+    """SSH bootstrap establishes transport only. Grants follow a separate native decision."""
     raw = sys.stdin.buffer.readline(4097)
     require(len(raw) <= 4096 and raw.endswith(b"\n"), "配对参数不完整")
     try:
         message = json.loads(raw)
     except (ValueError, RecursionError):
         raise ValueError("配对格式无效") from None
-    exact(message, "version target origin uid key label send receive")
-    require(message["version"] == 1 and message["target"] == store.id and message["uid"] == store.node["uid"],
+    exact(message, "version target origin uid key label")
+    require(message["version"] == 2 and message["target"] == store.id and message["uid"] == store.node["uid"],
             "远端节点或项目不符")
-    store.pair(message["origin"], message["label"], decode(message["key"], 32),
-               message["receive"], message["send"])
+    store._register(message["origin"], message["label"], decode(message["key"], 32))
     return store.identity()
 
 
@@ -58,13 +58,18 @@ def pair(store, host, directory, expected, send_cursor=False, receive_cursor=Fal
     require(expected != store.id, "不能与本机配对")
     require(not (receive_cursor or receive_task) or store.node["cursor"], "本机未启用 Cursor")
     with store.tx(False) as db:
-        require(not db.execute("SELECT 1 FROM links WHERE id=?", (expected,)).fetchone(), "此节点已登记")
+        old = db.execute("SELECT * FROM links WHERE id=?", (expected,)).fetchone()
+    peer_guard.inspect(store.node["label"], "设备名称")
     key = secrets.token_bytes(32)
     fixed = (list(VIDEO) if video else []) + [FILE]
     send = ([TASK] if send_task else []) + fixed + ([CURSOR] if send_cursor else [])
     receive = ([TASK] if receive_task else []) + fixed + ([CURSOR] if receive_cursor else [])
-    message = dict(version=1, target=expected, origin=store.id, uid=store.node["uid"], key=encode(key),
-                   label=store.node["label"], send=send, receive=receive)
+    from collab import peer_consent
+    if old:
+        require((old["host"], old["remote_dir"]) == (host, directory), "设备地址已变更，无法复用")
+        return peer_consent.request(store, expected, "pair", dict(send=send, receive=receive))
+    message = dict(version=2, target=expected, origin=store.id, uid=store.node["uid"], key=encode(key),
+                   label=store.node["label"])
     try:
         response = subprocess.run(ssh_command(host, directory, "enroll"), input=(pack(message)+"\n").encode(),
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=18)
@@ -74,13 +79,12 @@ def pair(store, host, directory, expected, send_cursor=False, receive_cursor=Fal
     identity = json.loads(response.stdout)
     exact(identity, "id label project uid")
     require(identity["id"] == expected and identity["uid"] == store.node["uid"], "远端登记结果不符")
-    store.pair(expected, identity["label"], key, send, receive, host, directory)
-    return identity
+    store._register(expected, identity["label"], key, host, directory)
+    return peer_consent.request(store, expected, "pair", dict(send=send, receive=receive))
 
 
 def exchange(store, peer, wire, *, initiator, stop=None, once=False):
-    link = store.link(peer)
-    wire.handshake(store.id, peer, link["secret"], initiator=initiator)
+    wire.handshake(store.id, peer, store.pair_key(peer), initiator=initiator)
     if initiator:
         while not stop.is_set():
             offered = store.outgoing(peer)
@@ -140,6 +144,10 @@ def dial(store, peer, stop, *, once=False, track=None):
             except (OSError, ValueError, EOFError, sqlite3.Error) as exc:
                 if isinstance(exc, WireError) and exc.code in ("auth", "version", "protocol"):
                     reason = "身份或协议不匹配，已停止传输"
+                elif isinstance(exc, peer_vault.VaultError):
+                    reason = "设备密钥不可用，请核对登录状态与系统凭据库"
+                elif isinstance(exc, peer_guard.SensitiveContent):
+                    reason = "旧队列包含疑似凭据，传输已暂停"
                 elif isinstance(exc, ValueError) and not isinstance(exc, WireError):
                     reason = "项目权限、事件或交付检查失败"
                 else:
@@ -272,8 +280,11 @@ class Runtime:
                 pass  # 队列暂时不可读：保留现有路由，下一轮再核对
             self.wake.wait(self.scan)
 
-    def start(self):
+    def start(self, *, desktop=False):
         self.threads.append(self._launch(executor))
+        if desktop:
+            from collab.peer_prompt import supervisor
+            self.threads.append(self._launch(supervisor))
         self.sync()
         watcher = threading.Thread(target=self._watch, daemon=True)
         watcher.start()

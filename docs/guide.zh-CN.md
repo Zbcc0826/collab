@@ -439,7 +439,7 @@ EOF
 
 - 服务商单模型 / 独立站点：为每个 alias 绑定各自的 `--base-url`、`--model` 与 `--key-env`（或 `--key-stdin`）。
 - 同一服务商单 Key 对多模型：多个 alias 复用同一个 `--key-env MY_PROVIDER_KEY`，分别绑定各自的 `--model` 与 `--base-url`。
-- 密钥永远只保留在环境变量或仓库外 `~/.local/share/collab`（`0600` 权限），不会进入项目目录的 `helper_models.json`。
+- 环境变量绑定保留原引用。通过标准输入提供的密钥存入 macOS 钥匙串或 Linux Secret Service。`~/.local/share/collab` 下的 `0600` 文件仅保存端点和引用，旧版用 `collab peer secure` 迁移。
 
 ### 子命令
 
@@ -469,7 +469,7 @@ export PROVIDER_A_KEY="your-api-key-a"
   --key-env PROVIDER_A_KEY
 ```
 
-另一家服务商的模型可通过 stdin 接收密钥并存入 `~/.local/share/collab`。
+另一家服务商的模型可通过 stdin 接收密钥并存入本机系统凭据库。
 
 ```zsh
 printf '%s\n' "your-api-key-b" | ./bin/collab api add-model alt-model \

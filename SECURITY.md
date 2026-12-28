@@ -12,13 +12,13 @@ Do not expose a workspace, the HUD, or the API bridge to other users or to a net
 
 ### Paired devices
 
-The optional [device inbox](docs/peers.zh-CN.md) assumes one owner controls both accounts and their SSH configuration. Keep the HUD on loopback. Pair only verified hosts. SSH carries framed messages in both directions. This feature never grants or revokes SSH access itself.
+The optional [device inbox](docs/peers.zh-CN.md) assumes one owner controls both accounts and their SSH configuration. Keep the HUD on loopback. Each pair uses a verified SSH host, a separate device key and authenticated, sequenced events in both directions. SSH access is managed separately. No transit through a third node is implied.
 
-Treat the entire private `.collab_peers/` directory as sensitive. Its SQLite database contains a per-pair key, local routing information, job inputs, results and decisions. It is protected by filesystem permissions, without application-level encryption at rest. Do not sync, share or commit it. Removing a link stops future transfers. Copies already delivered and any separate SSH access remain.
+The locked initiating agent selects the device, starts work, checks the delivery and reviews the exact round. Previously permitted actions can run unattended, including paid Cursor tasks. Opening a route, widening its capabilities and exporting an accepted delivery require a native system confirmation on one participating device. The HUD, CLI and MCP expose no approval operation. The request binds the devices, project and exact scope or delivery. The first decision recorded by the origin wins. Export writes only a verified, per-run delivery directory. Replacing files is a separate decision by the initiating agent.
 
-Paired file checks can run automatically. Cursor and CPU video jobs require approval for each run. A custom Cursor task sends the instructions, acceptance criteria, target filename and selected text to the configured model service and may consume quota. Inspect the content on both devices before confirming. Linux runs Cursor Ask in Bubblewrap with a temporary home, an empty read-only job directory and read-only mounts for the CLI and current sign-in. The client has network access. Treat the client and the local account as trusted.
+Collab keeps pairing and private API keys in the OS credential store. On Linux this requires a running user session, Secret Service and an unlocked default collection. Keep prior backups confidential. The private `.collab_peers/` database still contains routes, inputs, results and decisions in plaintext. Do not sync, share or commit it. Revocation blocks future access on this node. Copies already delivered and separate SSH access remain.
 
-Collab saves the returned text in a private copy. Acceptance records a decision and leaves your project files untouched. Treat downloaded work as untrusted, especially scripts, patches and HTML. Video verification checks a fixed synthetic shot and its recorded outputs. It cannot establish the trustworthiness of the other computer.
+A Cursor task submits the instructions, criteria, output filename and selected text to the model service. Linux runs Cursor Ask in Bubblewrap with a temporary home, an empty read-only work directory and read-only mounts for the CLI and current sign-in. The client has network access. The credential scan is a best-effort check on outbound content, with no cloud scanner. Review the scope of data you permit agents to send. Treat delivery content as untrusted. Agents with arbitrary shell access as the owner can still access local files, modify code or use the owner’s OS session. The application protocol cannot protect against a compromised user account.
 
 ### What Collab does to limit damage
 
@@ -27,7 +27,7 @@ Collab saves the returned text in a private copy. Acceptance records a decision 
 - **Paths stay in your home directory.** Task, output, and working-directory paths outside your home directory and the workspace are rejected.
 - **Loopback-only HUD.** The overlay binds `127.0.0.1`. `GET` requests are checked against `Host` and `Origin`; write requests require a strict same-origin match.
 - **Safe previews.** File previews refuse symbolic links, hard links, and binary files, are size-capped, and are redacted. Output previews read only inside the workspace.
-- **Secret handling.** API keys are read from an environment variable or stored under `~/.local/share/collab` with `0600` permissions, never in the workspace. Reports, logs, summaries, and MCP responses redact common credential patterns.
+- **Secret handling.** Environment references stay references. The OS store holds stdin keys. A private binding file records the origin and a reference. Reports and MCP responses redact common credential patterns.
 - **Conservative defaults.** `setup` is a dry run until you add `--apply`. `watch` only notifies until you add `--dispatch`, and then runs read-only tasks only.
 
 ### What it does not protect against
@@ -69,13 +69,13 @@ Please do not open a public issue for a security problem. Use **Report a vulnera
 
 ### 设备配对
 
-[跨设备收件箱](docs/peers.zh-CN.md)适用于同一所有者管理的可信账号和 SSH 配置。浮窗只监听本机。先核对 SSH 主机身份，再配对。双向事件通过同一条 SSH 会话传输。配对与撤权都不会调整 SSH 登录权限。
+[跨设备协作](docs/peers.zh-CN.md)适用于同一所有者控制的账号、电脑和 SSH 配置。浮窗只监听本机。每对设备经核实的 SSH 主机身份和独立配对密钥连接，双向事件有完整性校验与序号。不会通过第三台设备隐式转发。SSH 访问权限单独管理。
 
-请保管好整个 `.collab_peers/`。里面的 SQLite 队列保存配对密钥、路由、工单输入、交付和裁决。数据依靠文件权限保护，没有额外的应用层落盘加密。不要同步、共享或提交该目录。撤权可以阻止后续传输，已经交付的副本和独立的 SSH 登录权限仍然存在。
+已获准的能力会自动执行，Cursor 也可能消耗额度。发单 Agent 选设备、派单、查收并验收指定轮次。新增设备、扩大权限和导出已验收交付时，任一参与端经系统验证即可确认。浮窗网页、CLI 和 MCP 均没有批准接口。申请绑定设备、项目和具体权限或交付摘要，由发起端记录唯一结果。获准后仅发布到本轮交付目录，由发单 Agent 另行判断文件替换。
 
-已授权的文件检查可自动执行。Cursor 和 CPU 视频工单逐轮确认。自定义 Cursor 单会把任务说明、验收条件、目标文件名和所选文本发给模型服务，可能消耗额度。请在两端确认前核对内容。Linux 用 Bubblewrap 运行 Cursor Ask，使用临时家目录、空白只读任务目录，只读挂载 CLI 和本机登录文件。客户端保留联网能力，请使用可信的客户端和系统账号。
+配对密钥和私有模型密钥使用系统凭据库。Linux 需要用户会话、Secret Service 与已解锁的默认密钥环。旧备份可能含明文。请保护 `.collab_peers/`，其中的路由、业务输入、结果和裁决仍是明文，禁止共享、同步或提交。撤权不收回已送达的副本，也不取消独立的 SSH 权限。
 
-Collab 把返回的文本写入独立副本。验收只记录结论，不自动改项目文件。下载的脚本、补丁和网页等都需要人工审阅。视频复验只核对约定的合成镜头和交付记录，不能证明对端系统本身可信。
+自定义 Cursor 单会把任务、条件、输出名与所选文本传给模型服务。Linux 以 Bubblewrap 隔离 Cursor Ask，仅挂载临时目录、客户端和只读登录资料，客户端保留网络访问。外发敏感内容检查在本地进行，可能漏报或误报。只允许传输可外发的资料。请将交付视为不可信数据。能以相同系统账号任意执行命令的程序仍可读文件、改代码、使用当前系统会话，应用协议无法防御已失陷的账号。
 
 ### Collab 做了哪些限制
 
@@ -84,7 +84,7 @@ Collab 把返回的文本写入独立副本。验收只记录结论，不自动�
 - **路径限制在主目录内**：任务、产出和工作目录的路径超出用户主目录和工作区会被拒绝。
 - **浮层只监听本机**：浮层绑定 `127.0.0.1`。读取请求校验 `Host` 和 `Origin`，写请求要求严格同源。
 - **预览有保护**：文件预览拒绝符号链接、硬链接和二进制文件，有大小上限并做脱敏。产出预览只读取工作区内的文件。
-- **密钥处理**：API 密钥来自环境变量，或存放在 `~/.local/share/collab`（权限 `0600`），不进入工作区。回执、日志、摘要和 MCP 响应会对常见凭据格式脱敏。
+- **密钥处理**。环境变量保留引用，通过标准输入提供的密钥写入系统凭据库。私有绑定文件只记录端点与引用，日志和 MCP 响应会遮盖常见凭据格式。
 - **默认保守**：`setup` 不加 `--apply` 只预览。`watch` 不加 `--dispatch` 只通知，加了也只自动执行只读任务。
 
 ### 防不住的情况

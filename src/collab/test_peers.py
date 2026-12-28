@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from collab._test_vault import seed_pair
 from collab import peer_link, peer_store, peer_worker
 from collab._test_http import socketpair_http
 from collab.overlay import peer_api, server
@@ -39,12 +40,14 @@ def pump(a, b):
 def connect(a, b, cursor=False):
     key = secrets.token_bytes(32)
     allowed = [FILE, CURSOR] if cursor else [FILE]
-    a.pair(b.id, b.node["label"], key, allowed, [FILE])
-    b.pair(a.id, a.node["label"], key, [FILE], allowed)
+    seed_pair(a, b.id, b.node["label"], key, allowed, [FILE])
+    seed_pair(b, a.id, a.node["label"], key, [FILE], allowed)
 
 
 class Nodes(unittest.TestCase):
     def setUp(self):
+        from collab._test_vault import mock_vault
+        mock_vault(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
@@ -288,7 +291,8 @@ class PeerStoreTests(Nodes):
             return [sys.executable, "-B", "-c",
                     "import sys;sys.path.insert(0,sys.argv[1]);"
                     "from collab.peer_store import Store;from collab.peer_link import serve;"
-                    "serve(Store(sys.argv[2]),sys.argv[3])", src, routes[host], peer]
+                    f"from collab._test_vault import install;install({self.test_vault!r});"
+                "serve(Store(sys.argv[2]),sys.argv[3])", src, routes[host], peer]
 
         def flush(other):
             peer_link.dial(self.a, other.id, threading.Event(), once=True)
@@ -550,33 +554,25 @@ class PeerAPITests(Nodes):
         self.request(dict(form, data=encode(bytes(MAX_INPUT+1))), expected=400)
         self.assertFalse(self.a.dashboard()["jobs"])
 
-    def test_byte_limit_and_browser_request_id(self):
+    def test_browser_cannot_send_even_with_a_valid_request_id(self):
         form = dict(self.order(), data=encode(bytes(MAX_INPUT)))
-        ref = self.request(form)["ref"]
-        self.assertEqual(self.request(form)["ref"], ref)
-        self.request(dict(form,data=""),expected=400)
+        self.request(form, expected=400)
         self.request(dict(form,data="a"*(712*1024)),expected=413)
-        self.assertEqual(len(self.a.dashboard()["jobs"]),1)
+        self.assertFalse(self.a.dashboard()["jobs"])
 
-    def test_delivery_token_is_single_use_and_bound_to_state_and_round(self):
+    def test_detail_endpoint_is_read_only_and_issues_no_grants(self):
         ref, delivery = self.delivered()
-        ref2, delivery2 = self.delivered()
-        def read():
-            return self.request(dict(op="detail",project="default",ref=ref))["token"]
-        body = dict(op="pickup",project="default",ref=ref,delivery=delivery,token=read())
-        self.request(dict(body, ref=ref2, delivery=delivery2),expected=400)
-        self.request(body,expected=400)
-        body["token"] = read()
-        stale = read()
-        self.request(body)
-        review = dict(body,op="review",token=stale,review=ACCEPT)
-        self.request(review,expected=400)
-        self.request(dict(review, token=read(), delivery=delivery2),expected=400)
-        self.request(dict(review, token=read(), review={"verdict":"reject","comment":""}),expected=400)
-        self.request(dict(review,token=read()))
-        self.sync()
-        self.assertEqual(self.b.detail(ref)["review"], ACCEPT)
-        self.assertIsNone(self.b.detail(ref2)["review"])
+        view = self.request(dict(op="detail",project="default",ref=ref))
+        self.assertNotIn("token", view)
+        self.assertEqual(view["job"]["delivery"], delivery)
+        for op in ("compile","send","allow","decline","approve","review","pickup","verify","revise",
+                   "retry","reconcile","cancel","enable","export","vote"):
+            self.request(dict(op=op, project="default", ref=ref), expected=400)
+            self.request(dict(op=op, project="default", ref=ref, token="fake", delivery=delivery), expected=400)
+        self.assertIsNone(self.a.detail(ref)["acked"])
+        self.assertIsNone(self.a.detail(ref)["review"])
+        self.assertNotIn(b"peer-post", self.request(path="/peers.js"))
+        self.assertNotIn(b"composer(", self.request(path="/peers.js"))
 
     def test_approvals_do_not_bypass_origin_restrictions(self):
         ref = self.b.post(self.a.id, "incoming", FILE, b"sample")
@@ -585,7 +581,7 @@ class PeerAPITests(Nodes):
         self.sync()
         data = self.request(dict(op="detail",project="default",ref=ref))
         self.request(dict(op="pickup",project="default",ref=ref,delivery=data["job"]["delivery"],
-                          token=data["token"]), expected=400)
+                          token="forged"), expected=400)
 
 
 if __name__ == "__main__":

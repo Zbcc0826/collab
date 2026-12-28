@@ -5,7 +5,7 @@ import json
 import re
 import unicodedata
 
-from collab import deliveries
+from collab import deliveries, peer_guard
 from collab.peer_model import digest, exact, pack, reference, require
 
 MAX_TASK = 48 * 1024
@@ -45,6 +45,7 @@ def build(prompt, criteria, filename, files):
         require(seen.setdefault(name.lower(), name) == name, "不能使用只差大小写的文件名")
         _text(value, MAX_TASK, empty=True)
     item = dict(prompt=_text(prompt, 8000), criteria=_text(criteria, 2000), filename=target, files=files)
+    peer_guard.task(item)
     raw = json.dumps(item, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode()
     require(len(raw) <= MAX_TASK, "任务、条件和所选文本合计不能超过 48 KiB")
     return raw
@@ -85,6 +86,7 @@ def output(plan, data, answer):
     item = parse(data)
     raw = _text(answer, MAX_REPLY).encode()
     require(len(raw) <= MAX_REPLY, "单个交付文件不能超过 48 KiB")
+    peer_guard.inspect(answer, "交付内容")
     name = item["filename"]
     proof = dict(ref=reference(plan), input=digest(data), name=name, sha256=digest(raw),
                  agent="cursor-cli", mode="ask", executed=False, merged=False)

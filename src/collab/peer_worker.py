@@ -13,6 +13,7 @@ import time
 import tempfile
 from pathlib import Path
 
+from collab import peer_guard
 from collab.peer_actions import inspect_file
 from collab.peer_cursor import invocation
 from collab.peer_model import CURSOR, FILE, TASK, VIDEO, challenge, cursor_files, reference, require
@@ -43,6 +44,10 @@ def cursor_binary():
 
 class Interrupted(Exception):
     pass
+
+
+class DeadlineReached(Interrupted):
+    """Only raised out of _collect after its finally block reaps the owned process."""
 
 
 class Stopped(Interrupted):
@@ -119,7 +124,7 @@ def _collect(child, cancelled, *, task=False):
                 if cancelled():
                     raise Stopped()
                 if time.monotonic() >= deadline:
-                    raise Interrupted("Cursor 运行超时，进程已停止，请核对用量和交付")
+                    raise DeadlineReached("Cursor 运行超时，进程已停止，请核对用量和交付")
                 for key, _ in selector.select(timeout=0.35):
                     chunk = os.read(key.fd, 8192)
                     if chunk:
@@ -194,11 +199,15 @@ def work_one(store, *, ask_fn=ask, task_fn=transform, stop=None):
         else:
             files = ask_fn(store, plan, cancelled)
         store.finish(ref, files=files)
+    except peer_guard.SensitiveContent:
+        store.finish(ref, reason="交付含疑似凭证，已拦截，未写入副本或发送")
     except SetupFailure as exc:
         store.finish(ref, reason=str(exc))
     except Stopped:
         # Distinguish a requested cancellation from just shutting down the local HUD.
         store.finish(ref, reason="执行器已停止，请核对 Cursor 用量", uncertain=True, stopped=True)
+    except DeadlineReached as exc:
+        store.finish(ref, reason=str(exc), uncertain=not plan.get("sender"))
     except Interrupted as exc:
         store.finish(ref, reason=str(exc) or "Cursor 中断或未返回，请核对登录和额度，不会自动重试", uncertain=True)
     except (OSError, subprocess.SubprocessError):

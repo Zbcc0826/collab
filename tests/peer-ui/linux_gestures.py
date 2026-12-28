@@ -60,6 +60,8 @@ def child():
 
 def _exercise_title():
     sys.path[:0] = [str(ROOT / "linux"), str(ROOT / "src")]
+    from collab._test_vault import install, seed_pair
+    install(str(Path.home() / "test-vault"))
     from collab.overlay.server import OverlayServer
     from collab_overlay import GLib, LinuxOverlay, PILL_H, PILL_W, WebKit2
 
@@ -153,8 +155,8 @@ def _exercise_title():
     a = Store.init(Path.home(), "A", "default")
     b = Store.init(other, "B", "default", uid=a.node["uid"])
     key = os.urandom(32)
-    a.pair(b.id, "B", key, [FILE], [])
-    b.pair(a.id, "A", key, [], [FILE])
+    seed_pair(a, b.id, "B", key, [FILE], [])
+    seed_pair(b, a.id, "A", key, [], [FILE])
     ref = a.post(b.id, "本机下载验证", FILE, b"sample")
     pump(a, b)
     assert peer_worker.work_one(b)

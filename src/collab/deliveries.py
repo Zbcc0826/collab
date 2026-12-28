@@ -444,6 +444,7 @@ def publish(
     run_id: str,
     plan_id: str,
     files: dict[str, bytes],
+    *, verified_manifest: dict | None = None,
 ) -> dict:
     """将本轮多文件写入临时目录后原子发布；同一 run 禁止二次发布。"""
     trusted_root = _validate_root(root)
@@ -458,7 +459,8 @@ def publish(
         "call_id": clean_call,
         "run_id": clean_run,
         "plan_id": clean_plan,
-        "delivery_id": "dlv_" + uuid.uuid4().hex,
+        "delivery_id": ("dlv_" + uuid.uuid4().hex if verified_manifest is None
+                        else verified_manifest.get("delivery_id")),
         "files": _file_entries(items),
     }
     manifest = dict(unsigned)
@@ -469,6 +471,8 @@ def publish(
         call_id=clean_call,
         run_id=clean_run,
     )
+    if verified_manifest is not None and manifest != verified_manifest:
+        _fail("交付内容或授权摘要已改变")
     manifest_bytes = _canonical_json(manifest) + b"\n"
     rel_run = _run_rel_parts(clean_project, clean_call, clean_run)
     tmp_name: str | None = None

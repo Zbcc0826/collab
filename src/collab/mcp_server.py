@@ -1161,6 +1161,8 @@ class CollabMCPServer:
         self.default_wait_sec, self.max_wait_sec = validate_wait_budget(default_wait_sec, max_wait_sec)
         self._tls = threading.local()
         self._tools: list[dict[str, Any]] = self._build_tool_definitions()
+        from collab import peer_agents
+        peer_agents.extend(self._tools)
         self._input_schemas = {tool["name"]: tool["inputSchema"] for tool in self._tools}
         self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "collab_guide": self._tool_guide,
@@ -1206,6 +1208,8 @@ class CollabMCPServer:
             "Specify dispatch_mode='manual' on collab_post_call when human pre-approval is required before execution "
             "(background watch --dispatch skips 'manual' calls). "
             "Omit cli to deliver an inbox-only task for the recipient to handle. "
+            "For authorized devices use collab_guide.remote, then collab_post_call(device, remote, project, to, subject). "
+            "The locked initiator runs, picks up and reviews that exact round. Never confirm a human permission prompt. "
             "For scene projects use collab_guide(include_scenes=true). A locked agent may propose a scene intent. "
             "Only a local owner can approve its execution or issue a formal verdict. Pickup is a receipt only. "
             "Project memory: query via collab_context include_memory/memory_search/memory_ref; "
@@ -1834,6 +1838,11 @@ class CollabMCPServer:
             lines.append("已配置外部 API 模型别名 (api_models):")
             for row in models_public:
                 lines.append(f"  - {row['alias']} -> {row['model_id']} ({row['base_url']}, key={row['key_ref']})")
+        from collab import peer_agents
+        view = peer_agents.overview(self)
+        if view is not None:
+            guide["remote"] = view
+            lines.extend(["", peer_agents.describe(view)])
         return _tool_ok("\n".join(lines), guide)
 
     def _want_memory_query(self, args: dict[str, Any]) -> bool:
@@ -1921,6 +1930,11 @@ class CollabMCPServer:
         if memory_text:
             # digest 保持时间线原样；text 通道追加有界记忆，供无 structuredContent 的客户端
             text_out = f"{text_out.rstrip()}\n\n{memory_text}\n"
+        from collab import peer_agents
+        view = peer_agents.overview(self, project)
+        if view is not None:
+            payload["remote"] = view
+            text_out += "\n" + peer_agents.describe(view)
         return _tool_ok(text_out, payload)
 
     def _tool_list_messages(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -2672,6 +2686,14 @@ class CollabMCPServer:
             if not isinstance(arguments, dict):
                 raise ValueError("tools/call 的 arguments 必须是 JSON 对象")
             _validate_tool_args(arguments, self._input_schemas[name])
+            from collab import peer_agents
+            if peer_agents.routed(name, arguments):
+                data = peer_agents.execute(self, name, arguments)
+                return _redact_obj(_tool_ok(json.dumps(data, ensure_ascii=False), data))
+            if ({"request_export","revision"} & set(arguments)
+                    or name == "collab_post_review" and {"run_id","snapshot_id"} & set(arguments)
+                    or name == "collab_show_message" and "run_id" in arguments):
+                raise ValueError("跨机字段不能用于本机留言")
             return _redact_obj(handler(arguments))
         except Exception as exc:
             try:

@@ -4,11 +4,12 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import stat
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from collab import registry, schema
+from collab import peer_vault, registry, schema
 
 
 def origin(url):
@@ -97,6 +98,130 @@ def valid_key(value):
     return value
 
 
+def _account(path, binding):
+    token = binding.get("vault")
+    if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token):
+        raise ValueError("模型绑定缺少有效的系统凭据引用")
+    return peer_vault.name("model", path.stem, json.dumps(binding["origin"]), token)
+
+
+def _store(path, binding, secret):
+    updated = {k: binding[k] for k in ("origin", "key_ref")}
+    updated["vault"] = secrets.token_hex(16)
+    account = _account(path, updated)
+    peer_vault.put(account, valid_key(secret).encode("ascii"))
+    try:
+        registry.write_json(path, updated)
+    except BaseException:
+        peer_vault.forget(account)
+        raise
+    return updated
+
+
+def _binding(path, row):
+    check_existing(path)
+    with registry.directory_fd(path.parent) as parent:
+        check_permissions(os.fstat(parent), directory=True)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path.name, flags, dir_fd=parent)) as stream:
+            check_permissions(os.fstat(stream.fileno()))
+            binding = json.load(stream)
+    if (not isinstance(binding, dict) or binding.get("key_ref") != row["key_ref"]
+            or binding.get("origin") != origin(row["base_url"])):
+        raise ValueError("凭据与获准端点不匹配")
+    return binding
+
+
+def _prior_path(root, alias, old_root):
+    """An explicitly specified former path must now be this owner's alias for the same workspace."""
+    prior = Path(old_root).expanduser()
+    if (not prior.is_absolute() or ".." in prior.parts or not prior.is_symlink()
+            or prior.lstat().st_uid != os.getuid() or prior.resolve(strict=True) != root.resolve(strict=True)):
+        raise ValueError("原路径必须是当前账号指向同一工作区的绝对符号链接")
+    token = hashlib.sha256(f"{prior}\0{alias}".encode()).hexdigest()
+    return credential_path(root, alias).with_name(token + ".json")
+
+
+def binding_status(root, old_root=None):
+    """Check only names derived from registered aliases. Never enumerate or open external bindings."""
+    counts = dict(current=0, previous=0, missing=0, env=0)
+    for alias, row in metadata(root).items():
+        if not row["key_ref"].startswith("private:"):
+            counts["env"] += 1
+        elif credential_path(root, alias).exists():
+            counts["current"] += 1
+        elif old_root and _prior_path(root, alias, old_root).exists():
+            counts["previous"] += 1
+        else:
+            counts["missing"] += 1
+    return counts
+
+
+def _source(root, alias, old_root):
+    target = credential_path(root, alias)
+    if target.exists():
+        return target, target
+    if old_root:
+        previous = _prior_path(root, alias, old_root)
+        if previous.exists():
+            return previous, target
+    return None, target
+
+
+def checkpoint(root, backup_id, old_root=None):
+    """Create vault-backed references for an upgrade backup, never a second plaintext binding."""
+    saved = {}
+    with registry.locked(root):
+        for alias, row in metadata(root).items():
+            if not row["key_ref"].startswith("private:"):
+                continue
+            path, _ = _source(root, alias, old_root)
+            if path is None:
+                continue
+            binding = _binding(path, row)
+            value = (valid_key(binding["secret"]).encode("ascii") if "secret" in binding
+                     else peer_vault.get(_account(path, binding)))
+            account = peer_vault.name("backup", backup_id, "model", path.stem)
+            peer_vault.put(account, value)
+            saved[path.name] = dict(origin=binding["origin"], key_ref=binding["key_ref"], account=account)
+    return saved
+
+
+def secure(root, old_root=None):
+    """Only matching private bindings of this workspace. Environment references stay references."""
+    count = 0
+    with registry.locked(root):
+        for alias, row in metadata(root).items():
+            if not row["key_ref"].startswith("private:"):
+                continue
+            source, path = _source(root, alias, old_root)
+            if source is None:
+                continue
+            binding = _binding(source, row)
+            key = (valid_key(binding["secret"]) if "secret" in binding
+                   else valid_key(peer_vault.get(_account(source, binding)).decode("ascii")))
+            if source != path or "secret" in binding:
+                _store(path, binding, key)
+                count += 1
+            if old_root:
+                previous = _prior_path(root, alias, old_root)
+                if previous.exists():
+                    prior = _binding(previous, row)
+                    if prior.get("migrated") == path.stem and "secret" not in prior:
+                        continue
+                    before = (valid_key(prior["secret"]) if "secret" in prior
+                              else valid_key(peer_vault.get(_account(previous, prior)).decode("ascii")))
+                    if not secrets.compare_digest(before, key):
+                        raise ValueError("新旧模型绑定不一致，保留原路径的绑定")
+                    # Verify the new binding and credential before retiring the previous plaintext.
+                    verified = _binding(path, row)
+                    if not secrets.compare_digest(peer_vault.get(_account(path, verified)), key.encode("ascii")):
+                        raise ValueError("新绑定回读不符，保留原路径的绑定")
+                    registry.write_json(previous, dict(origin=prior["origin"], key_ref=prior["key_ref"],
+                                                       migrated=path.stem))
+    return count
+
+
 def add(root, alias, model, base, env, secret):
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", alias) or not re.fullmatch(r"[A-Za-z0-9._/:-]{1,160}", model):
         raise ValueError("模型别名或模型 ID 无效")
@@ -105,15 +230,16 @@ def add(root, alias, model, base, env, secret):
         raise ValueError("环境变量名无效")
     ref = f"env:{env}" if env is not None else "private:" + alias
     binding = dict(origin=endpoint, key_ref=ref)
-    if env is None:
-        binding["secret"] = valid_key(secret)
     with registry.locked(root):
         rows = metadata(root)
         if alias in rows:
             raise ValueError("模型别名已存在")
         path = credential_path(root, alias)
         check_existing(path)
-        registry.write_json(path, binding)
+        if env is None:
+            _store(path, binding, secret)
+        else:
+            registry.write_json(path, binding)
         rows[alias] = dict(alias=alias, model_id=model, base_url=base, key_ref=ref, protocol="openai")
         registry.write_json(root / "helper_models.json", list(rows.values()))
 
@@ -125,6 +251,10 @@ def remove(root, alias):
             raise ValueError("模型别名不存在")
         path = credential_path(root, alias)
         check_existing(path)
+        if path.exists():
+            binding = _binding(path, rows[alias])
+            if "vault" in binding:
+                peer_vault.forget(_account(path, binding))
         path.unlink(missing_ok=True)
         del rows[alias]
         registry.write_json(root / "helper_models.json", list(rows.values()))
@@ -135,17 +265,13 @@ def resolve(root, alias):
         row = metadata(root).get(alias)
         if row is None:
             return None
-        endpoint = origin(row["base_url"])
         path = credential_path(root, alias)
-        check_existing(path)
-        with registry.directory_fd(path.parent) as parent:
-            check_permissions(os.fstat(parent), directory=True)
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            with os.fdopen(os.open(path.name, flags, dir_fd=parent)) as stream:
-                check_permissions(os.fstat(stream.fileno()))
-                binding = json.load(stream)
+        binding = _binding(path, row)
         ref = row["key_ref"]
-        if not isinstance(binding, dict) or binding.get("key_ref") != ref or binding.get("origin") != endpoint:
-            raise ValueError("凭据与获准端点不匹配")
-        key = os.environ.get(ref[4:]) if ref.startswith("env:") else binding.get("secret")
+        if ref.startswith("env:"):
+            key = os.environ.get(ref[4:])
+        else:
+            if "secret" in binding:
+                binding = _store(path, binding, binding["secret"])
+            key = peer_vault.get(_account(path, binding)).decode("ascii")
         return row, valid_key(key)

@@ -10,10 +10,10 @@ All notable changes to Collab are recorded here. The format follows [Keep a Chan
 
 ### Device collaboration / 跨设备协作
 
-- Pair trusted nodes over SSH. Send a named order, confirm one run, download its verified delivery and review it. The overlay groups retries and lets you search by device, direction or title.
+- Locked agents select a paired executor over SSH, dispatch, collect and review an exact round. The read-only device HUD groups retries and supports device, direction and title filters.
 - 「全部项目」按时间混排本机和跨设备工单，标注所属项目。最新派单在底部，重发移到最新，回复、查收和验收保持原位。
-- 指定设备派单，按轮次批准。自定义 Cursor 单只接收明确选择的文本，写独立副本，支持查看差异、要求修改和重新派单。验收不合入文件。
-- Send a five-second CPU shot for rendering. A separately authorized return job can replay the same delivery with a different local toolchain and compare all 120 frames.
+- 新增设备、扩权和合入导出由任一参与设备经系统验证确认。Cursor 自定义任务仅写独立副本，批准导出后由发单 Agent 判断文件替换。
+- Pair keys and private model credentials use the OS credential store. Outbound task text and deliverables pass through a local credential check. The video workflow measures all 120 frames before acceptance.
 - Linux 浮窗支持标题双击、拖动与保存交付包。保留本机每周单窗口额度识别和 4 小时的显式工单超时上限。
 - See [device setup and limits](docs/peers.zh-CN.md). Pairing and new execution actions are opt-in. Existing inboxes stay in place.
 

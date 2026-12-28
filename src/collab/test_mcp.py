@@ -52,6 +52,8 @@ _PONG = {"jsonrpc": "2.0", "id": 99, "result": {}}
 
 class McpServerTests(unittest.TestCase):
     def setUp(self) -> None:
+        from collab._test_vault import mock_vault
+        mock_vault(self)
         self._repo = Path(__file__).resolve().parents[2]
         self._tmp = tempfile.TemporaryDirectory(dir=self._repo)
         self.root = Path(self._tmp.name)

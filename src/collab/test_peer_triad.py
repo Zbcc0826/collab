@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+from collab._test_vault import seed_pair
 from collab import peer_link, peer_worker
 from collab.peer_actions import inspect_file, verify_inspection
 from collab.peer_model import FILE, digest, encode
@@ -62,8 +63,8 @@ def sha256_hex(data):
 def pair_dialer(local, remote):
     """发起端登记路由；对端只登记身份。配对密钥当场生成，不落测试夹具。"""
     key = secrets.token_bytes(32)
-    local.pair(remote.id, remote.node["label"], key, [FILE], [FILE], remote.id, "preview")
-    remote.pair(local.id, local.node["label"], key, [FILE], [FILE])
+    seed_pair(local, remote.id, remote.node["label"], key, [FILE], [FILE], remote.id, "preview")
+    seed_pair(remote, local.id, local.node["label"], key, [FILE], [FILE])
 
 
 def report_sha(detail):
@@ -78,6 +79,8 @@ def running_count(detail):
 
 class PeerTriadTests(unittest.TestCase):
     def setUp(self):
+        from collab._test_vault import mock_vault
+        mock_vault(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
@@ -128,6 +131,7 @@ class PeerTriadTests(unittest.TestCase):
         return [sys.executable, "-B", "-c",
                 "import sys;sys.path.insert(0,sys.argv[1]);"
                 "from collab.peer_store import Store;from collab.peer_link import serve;"
+                f"from collab._test_vault import install;install({self.test_vault!r});"
                 "serve(Store(sys.argv[2]),sys.argv[3])",
                 SRC_DIR, str(self.b.root), peer]
 

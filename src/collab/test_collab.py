@@ -1242,6 +1242,8 @@ class RegistryTests(CollabCase):
 
 class HelperModelTests(CollabCase):
     def setUp(self):
+        from collab._test_vault import mock_vault
+        mock_vault(self)
         super().setUp()
         from collab import helper_models
         self.models = helper_models
@@ -1292,6 +1294,67 @@ class HelperModelTests(CollabCase):
         self.assertEqual(cli.main(["api", "remove-model", "custom"]), 0)
         self.assertFalse(path.exists())
         self.assertNotIn(self.key, self.stdout.getvalue() + self.stderr.getvalue())
+
+    def test_vault_only_after_verified_migration_and_no_plaintext_fallback(self):
+        from collab import peer_vault
+        self.assertEqual(self.add(), 0)
+        path = self.models.credential_path(self.root, "custom")
+        self.assertNotIn(self.key, path.read_text())
+        current = json.loads(path.read_text())
+        account = self.models._account(path, current)
+        old = dict(origin=current["origin"],key_ref=current["key_ref"],secret=self.key)
+        path.write_text(json.dumps(old))
+        with patch.object(peer_vault, "_backend", side_effect=RuntimeError(self.key)):
+            with self.assertRaises(peer_vault.VaultError) as err:
+                self.models.secure(self.root)
+            self.assertNotIn(self.key,str(err.exception))
+            self.assertEqual(json.loads(path.read_text()),old)
+        saved = self.models.checkpoint(self.root, "isolated-test")
+        self.assertNotIn(self.key, json.dumps(saved))
+        self.assertEqual(peer_vault.get(saved[path.name]["account"]).decode(),self.key)
+        self.assertEqual(self.models.secure(self.root),1)
+        self.assertEqual(self.models.secure(self.root),0)
+        self.assertNotIn(self.key,path.read_text())
+        self.assertEqual(self.models.resolve(self.root,"custom")[1], self.key)
+        with patch.object(peer_vault, "_backend", side_effect=RuntimeError(self.key)):
+            with self.assertRaises(peer_vault.VaultError):
+                self.models.resolve(self.root,"custom")
+        self.assertEqual(self.add("byenv",env=True),0)
+        self.assertEqual(self.models.secure(self.root),0)
+        peer_vault.forget(account)
+        self.assertEqual(self.models.resolve(self.root,"byenv")[1], self.key)
+
+    def test_explicit_migration_from_owned_alias_of_same_moved_workspace(self):
+        self.assertEqual(self.add(),0)
+        old = Path(os.environ["HOME"]) / "formerly-here"
+        old.symlink_to(self.root,target_is_directory=True)
+        target = self.models.credential_path(self.root, "custom")
+        prior = self.models._prior_path(self.root,"custom",old)
+        self.assertNotEqual(target,prior)
+        prior_data = json.loads(target.read_text())
+        del prior_data["vault"]
+        prior_data["secret"] = self.key
+        target.rename(prior)
+        prior.write_text(json.dumps(prior_data))
+        self.assertEqual(self.models.binding_status(self.root)["missing"],1)
+        self.assertEqual(self.models.binding_status(self.root,old)["previous"],1)
+        self.assertEqual(self.models.secure(self.root),0)
+        self.assertFalse(target.exists())
+        with self.assertRaises(ValueError):
+            self.models.secure(self.root,old.parent)
+        wrong = dict(prior_data,origin=["https","unexpected.invalid",443])
+        prior.write_text(json.dumps(wrong))
+        with self.assertRaises(ValueError):
+            self.models.secure(self.root,old)
+        self.assertFalse(target.exists())
+        prior.write_text(json.dumps(prior_data))
+        backup = self.models.checkpoint(self.root,"test",old)
+        self.assertNotIn(self.key,json.dumps(backup))
+        self.assertEqual(self.models.secure(self.root,old),1)
+        self.assertEqual(self.models.resolve(self.root,"custom")[1], self.key)
+        self.assertEqual(self.models.secure(self.root,old),0)
+        self.assertNotIn(self.key,prior.read_text()+target.read_text())
+        self.assertEqual(self.models.binding_status(self.root,old)["current"],1)
 
     def test_tampering_blocked_before_network_for_both_key_sources(self):
         from collab import api_channel

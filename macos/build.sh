@@ -35,6 +35,13 @@ swiftc -O -target "${ARCH}-apple-macos13" \
   Sources/main.swift \
   -framework AppKit -framework WebKit
 
+mkdir -p "$TMP_APP/Contents/Helpers"
+swiftc -O -target "${ARCH}-apple-macos13" \
+  -o "$TMP_APP/Contents/Helpers/CollabConsent" \
+  Sources/Consent.swift \
+  -framework AppKit -framework LocalAuthentication
+codesign --force --sign - "$TMP_APP/Contents/Helpers/CollabConsent"
+
 cat > "$TMP_APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

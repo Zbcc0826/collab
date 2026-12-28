@@ -10,7 +10,9 @@ import tempfile
 import threading
 from pathlib import Path
 
+from collab._test_vault import seed_pair
 from collab import schema
+from collab.mcp_server import CollabMCPServer
 from collab.overlay.server import OverlayServer
 from collab.peer_model import CURSOR, FILE, TASK, RENDER, VERIFY, challenge, cursor_files
 from collab.peer_store import Store
@@ -20,8 +22,8 @@ from collab.peer_worker import exclusive, work_one
 def pair(a, b):
     key = secrets.token_bytes(32)
     actions = [FILE, CURSOR, TASK, RENDER, VERIFY]
-    a.pair(b.id, b.node["label"], key, actions, actions)
-    b.pair(a.id, a.node["label"], key, actions, actions)
+    seed_pair(a, b.id, b.node["label"], key, actions, actions)
+    seed_pair(b, a.id, a.node["label"], key, actions, actions)
 
 
 def reply(_store, plan, _cancelled):
@@ -61,6 +63,8 @@ def serve(server):
 
 def main():
     with tempfile.TemporaryDirectory() as home:
+        from collab._test_vault import install
+        install(str(Path(home) / "test-vault"))
         os.environ.update(HOME=home, COLLAB_CODEX_PROBE="0", COLLAB_AGY_LIVE_QUOTA_DISABLE="1",
                           COLLAB_CODEX_SESSIONS_DIR=str(Path(home)/"none"))
         def node(label, uid=None):
@@ -79,7 +83,11 @@ def main():
             data = dict(a=serve(left), b=serve(right), local=a.id, remote=b.id, third=c.id)
             try:
                 print(json.dumps(data), flush=True)
-                sys.stdin.readline()
+                clients = {side: CollabMCPServer(node.root, default_agent="codex") for side, node in (("a",a),("b",b))}
+                for raw in sys.stdin:
+                    packet = json.loads(raw)
+                    answer = clients[packet["side"]].call_tool("collab_"+packet["op"], packet["args"])
+                    print(json.dumps(answer), flush=True)
             finally:
                 stop.set()
                 wire.join(3)

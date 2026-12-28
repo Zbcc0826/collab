@@ -1,9 +1,9 @@
-"""Local owner controls. Pairing credentials, routes, file paths and generic commands stay out of HTTP."""
+"""Read-only overlay. Pairing credentials, routes, file paths and generic commands stay out of HTTP."""
 from __future__ import annotations
 
 import sqlite3
 
-from collab.peer_model import CURSOR, TASK, RENDER, challenge, decode, encode, exact, identifier, require
+from collab.peer_model import CURSOR, challenge, exact, require
 from collab.peer_store import REF, Store, enabled
 from collab.overlay import scene_api
 
@@ -50,68 +50,12 @@ def serve_file(handler, root, params):
     scene_api.serve_verified(handler, manifest, files, params["slot"][0])
 
 
-def _scope(store, item):
-    scope = dict(kind="peer", node=store.id, uid=store.node["uid"], ref=item["ref"],
-                 state=item["state"], delivery=item.get("delivery"), cancelling=item["cancelling"])
-    # A remote read receipt must not cancel an in-flight request to replay this exact movie.
-    if item["direction"] != "in" or item["action"] != RENDER or item["state"] != "done":
-        scope.update(acked=item["acked"], review=item["review"])
-    return scope
-
-
-def post(root, body, approvals):
-    store = _open(root, body.get("project"))
-    op = body.get("op")
-    if op == "compile":
-        # Canonicalize locally. No prompt or file leaves the sender before the separate send.
-        exact(body, "project op spec action")
-        item = body["spec"]
-        if body["action"] == TASK:
-            from collab import peer_tasks
-            exact(item, "prompt criteria filename files")
-            data = peer_tasks.build(**item)
-        elif body["action"] == RENDER:
-            from collab import peer_video
-            exact(item, "shot start_x end_x")
-            data = peer_video.render(**item)
-        else:
-            raise ValueError("请选择 Agent 或视频合成")
-        return dict(ok=True, data=encode(data), size=len(data))
-    if op == "send":
-        exact(body, "project op peer subject action data request_id")
-        ref = store.post(body["peer"], body["subject"], body["action"], decode(body["data"]),
-                         request_id=identifier(body["request_id"], "call_"))
-        return {"ok": True, "ref": ref}
-    ref = body.get("ref")
-    item = store.detail(ref)
-    scope = _scope(store, item)
-    if op == "detail":
-        exact(body, "op project ref")
-        if item["action"] == CURSOR:
-            item["question"] = challenge(item["plan"])[0]
-        return dict(ok=True, job=item, token=approvals.issue(scope))
-    additions = {"pickup":" delivery", "review":" delivery review", "verify":" delivery request_id",
-                 "revise":" data"}
-    require(isinstance(op, str))
-    exact(body, "op project ref token" + additions.get(op, ""))
-    approvals.consume(scope, body["token"])
-    if op in ("allow","decline"):
-        store.decide_incoming(ref, op=="allow")
-    elif op == "reconcile":
-        store.reconcile(ref)
-    elif op == "cancel":
-        store.cancel(ref)
-    elif op in ("pickup","review"):
-        require("delivery" in item and item["delivery"] == body["delivery"], "交付已变化")
-        if op == "review":
-            require(isinstance(body["review"], dict), "缺少本轮裁决")
-        store.pickup(ref, body["delivery"], body.get("review"))
-    elif op == "verify":
-        ref = store.request_verification(ref, body["delivery"], body["request_id"])
-    elif op == "revise":
-        ref = store.revise(ref, decode(body["data"]))
-    elif op == "retry":
-        ref = store.retry(ref)
-    else:
-        raise ValueError("不支持此操作")
-    return {"ok": True, "ref": ref}
+def post(root, body):
+    """Only detail reads use POST. Never mint a bearer token or accept a browser decision."""
+    exact(body, "project op ref")
+    require(body["op"] == "detail", "跨设备工单由发单 Agent 管理，授权请使用本机系统对话框")
+    store = _open(root, body["project"])
+    item = store.detail(body["ref"])
+    if item["action"] == CURSOR:
+        item["question"] = challenge(item["plan"])[0]
+    return dict(ok=True, job=item)

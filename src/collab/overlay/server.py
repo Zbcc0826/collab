@@ -371,7 +371,7 @@ def make_handler_class(
             try:
                 body = self._read_json_body()
                 if path == "/api/peer":
-                    self._send_json(200, peer_api.post(root, body, approvals))
+                    self._send_json(200, peer_api.post(root, body))
                     return
                 if path == "/api/scene-call":
                     self._send_json(200, scene_api.post(root, body))
@@ -691,7 +691,7 @@ def serve_overlay(root: Path, port: int | None = None) -> int:
         if peer_api.project(resolved_root):
             from collab.peer_link import Runtime
             peer_runtime = Runtime(resolved_root)
-            peer_runtime.start()
+            peer_runtime.start(desktop=True)
         server.serve_forever()
     except KeyboardInterrupt:
         pass

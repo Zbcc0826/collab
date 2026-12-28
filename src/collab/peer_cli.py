@@ -4,10 +4,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from pathlib import Path
+import sys
 
-from collab import deliveries, peer_link, peer_worker, registry
-from collab.peer_model import ACTORS, CURSOR, FILE, TASK, RENDER, MAX_INPUT, VERDICTS, require
+from collab import peer_link, peer_worker
+from collab.peer_model import ACTORS, require
 from collab.peer_store import Store
 
 
@@ -19,7 +19,7 @@ def configure(sub):
     init.add_argument("--label", required=True)
     init.add_argument("--uid", help="加入已知项目 UID")
     init.add_argument("--enable-cursor-test", "--enable-cursor", action="store_true",
-                      help="允许本机作为 Cursor 执行端，仍须单独授权每个动作和每轮执行")
+                      help="允许本机作为 Cursor 执行端，各项能力需先授权")
     pair = ops.add_parser("pair", help="经已验证 SSH 邀请已初始化的设备")
     pair.add_argument("--host", required=True)
     pair.add_argument("--directory", required=True)
@@ -27,13 +27,16 @@ def configure(sub):
     pair.add_argument("--send-cursor-test", action="store_true")
     pair.add_argument("--receive-cursor-test", action="store_true")
     pair.add_argument("--send-task", action="store_true", help="可向对方发送自定义 Cursor 单")
-    pair.add_argument("--receive-task", action="store_true", help="可在本机逐单确认自定义 Cursor 单")
+    pair.add_argument("--receive-task", action="store_true", help="申请在本机自动处理 Cursor 任务")
     pair.add_argument("--video", action="store_true", help="双向开放基准片合成与复验")
-    enable = ops.add_parser("enable", help="为已有设备添加动作，需在对端显式开通对应方向")
+    enable = ops.add_parser("enable", help="申请扩大设备权限，任一端完成身份验证后生效")
     enable.add_argument("--peer", required=True)
     enable.add_argument("--send", action="append", default=[], choices=ACTORS)
     enable.add_argument("--receive", action="append", default=[], choices=ACTORS)
-    enable.add_argument("--owner-confirm", action="store_true", required=True)
+    secure = ops.add_parser("secure", help="将旧版凭据迁移到本机系统凭据库")
+    secure.add_argument("--check", action="store_true", help="仅统计当前工作区的模型绑定是否存在")
+    secure.add_argument("--previous-workspace", help="可选，已变为符号链接的原工作区绝对路径，仅限同一工作区")
+    ops.add_parser("requests", help="查看授权状态，不可在命令行确认")
     ops.add_parser("enroll", help="仅供已验证的 SSH 配对入口使用")
     for name in ("serve", "sync", "revoke"):
         op = ops.add_parser(name)
@@ -47,37 +50,15 @@ def configure(sub):
     listing.add_argument("--device", help="只看此设备的工单")
     listing.add_argument("--direction", choices=("in", "out"), help="收到或发出的工单")
     listing.add_argument("--query", help="按工单名称、工单号或轮次号查找")
-    post = ops.add_parser("post", help="向指定设备派单")
-    post.add_argument("--peer", required=True)
-    post.add_argument("--subject", required=True)
-    group = post.add_mutually_exclusive_group(required=True)
-    group.add_argument("--file", type=Path)
-    group.add_argument("--text")
-    group.add_argument("--cursor-test", action="store_true")
-    group.add_argument("--task", help="给 Cursor 的任务说明，须另填 --criteria")
-    group.add_argument("--shot", choices=("camera","subject"), help="5 秒镜头")
-    post.add_argument("--start-x", type=int, default=256)
-    post.add_argument("--end-x", type=int, default=1024)
-    post.add_argument("--criteria")
-    post.add_argument("--output-name", default="result.md")
-    post.add_argument("--input-file", type=Path, action="append", default=[])
-    post.add_argument("--request-id")
-    post.add_argument("--confirm-send", action="store_true", required=True)
-    for name in ("show", "allow", "decline", "retry", "cancel", "pickup", "review", "reconcile", "verify"):
-        op = ops.add_parser(name)
-        for key in ("origin", "call-id", "run-id", "plan-id"):
-            op.add_argument("--"+key, required=True)
-        if name in ("pickup", "review", "verify"):
-            op.add_argument("--delivery-id", required=True)
-            op.add_argument("--manifest-digest", required=True)
-        if name == "verify":
-            op.add_argument("--request-id", required=True, help="独立 call_ 派单标识")
-        if name == "review":
-            op.add_argument("--played", action="store_true", help="我已完整播放这一轮样片")
-            op.add_argument("--verdict", choices=VERDICTS, required=True)
-            op.add_argument("--comment", default="")
-        if name in ("allow", "review", "retry", "reconcile", "verify"):
-            op.add_argument("--owner-confirm", action="store_true", required=True)
+    show = ops.add_parser("show", help="查看指定轮次")
+    reconcile = ops.add_parser("reconcile", help="执行端核实异常进程已退出后标记为失败，不重启也不授予权限")
+    for key in ("origin", "call-id", "run-id", "plan-id"):
+        for operation in (show, reconcile):
+            operation.add_argument("--" + key, required=True)
+    bridge = ops.add_parser("agent", help="本机 Agent 兼容入口，从标准输入读取跨设备 MCP 参数 JSON")
+    bridge.add_argument("--agent", required=True)
+    bridge.add_argument("operation", choices=("guide", "context", "post_call", "show_message",
+                                               "run", "wait", "pickup", "post_review", "cancel"))
 
 
 def execute(root, args):
@@ -86,7 +67,29 @@ def execute(root, args):
         if args.enable_cursor_test:
             require(peer_worker.cursor_binary(), "找不到 Cursor CLI，无法开启只读样题")
         return Store.init(root, args.label, args.project, args.enable_cursor_test, args.uid).identity()
+    if mode == "secure":
+        from collab import helper_models, peer_store
+        if args.check:
+            return helper_models.binding_status(root, args.previous_workspace)
+        return dict(pairs=Store(root).secure() if peer_store.enabled(root) else 0,
+                    models=helper_models.secure(root, args.previous_workspace))
     store = Store(root)
+    if mode == "requests":
+        from collab import peer_consent
+        return peer_consent.statuses(store)
+    if mode == "agent":
+        from collab.mcp_server import CollabMCPServer
+        from collab.peer_agents import routed
+        raw = sys.stdin.buffer.read(800001)
+        require(len(raw) <= 800000, "Agent 请求过大")
+        payload = json.loads(raw or b"{}")
+        tool = "collab_" + args.operation
+        require(isinstance(payload, dict) and (args.operation in ("guide", "context") or routed(tool, payload)),
+                "此入口仅处理跨设备工单")
+        value = CollabMCPServer(root, default_agent=args.agent).call_tool(tool, payload)
+        if value.get("isError"):
+            raise ValueError(value["content"][0]["text"][:500])
+        return value.get("structuredContent", {})
     if mode == "info":
         return store.identity()
     if mode == "pair":
@@ -119,49 +122,10 @@ def execute(root, args):
     if mode == "revoke":
         store.deactivate(args.peer)
         return {"revoked":args.peer}
-    if mode == "post":
-        action = CURSOR if args.cursor_test else FILE
-        if args.task is not None:
-            from collab import peer_tasks
-            require(len(args.input_file) <= peer_tasks.MAX_FILES, "每轮最多 8 个文件")
-            files = {}
-            for source in args.input_file:
-                path = source.absolute()
-                require(path.name not in files, "重复文件名")
-                with registry.directory_fd(path.parent, create=False) as fd:
-                    files[path.name] = deliveries._read_regular_file(
-                        fd, path.name, max_bytes=peer_tasks.MAX_TASK).decode("utf8")
-            action, data = TASK, peer_tasks.build(args.task, args.criteria, args.output_name, files)
-        elif args.shot:
-            from collab import peer_video
-            action, data = RENDER, peer_video.render(args.shot, args.start_x, args.end_x)
-        elif args.file:
-            path = args.file.absolute()
-            with registry.directory_fd(path.parent, create=False) as fd:
-                data = deliveries._read_regular_file(fd, path.name, max_bytes=MAX_INPUT)
-        else:
-            data = (args.text or "").encode()
-        return store.post(args.peer, args.subject, action, data, request_id=args.request_id)
+    require(mode in ("show", "reconcile"))
     ref = {k:vars(args)[k] for k in ("origin","call_id","run_id","plan_id")}
-    if mode == "cancel":
-        store.cancel(ref)
-    elif mode == "reconcile":
+    if mode == "reconcile":
         store.reconcile(ref)
-    elif mode == "retry":
-        return store.retry(ref)
-    elif mode in ("allow", "decline"):
-        store.decide_incoming(ref, mode=="allow")
-    elif mode == "verify":
-        delivery = dict(delivery_id=args.delivery_id, manifest_digest=args.manifest_digest)
-        return store.request_verification(ref, delivery, args.request_id)
-    elif mode in ("pickup","review"):
-        delivery = dict(delivery_id=args.delivery_id, manifest_digest=args.manifest_digest)
-        review = dict(verdict=args.verdict, comment=args.comment) if mode == "review" else None
-        if review and args.played:
-            review["played"] = True
-        store.pickup(ref, delivery, review)
-    else:
-        require(mode == "show")
     return store.detail(ref)
 
 
