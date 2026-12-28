@@ -137,7 +137,12 @@ def _collect(child, cancelled, *, task=False, project=None):
                                               "Cursor 输出过大，已中止并等待核对")
                     else:
                         selector.unregister(key.fileobj)
-        if child.wait(timeout=3) != 0:
+        status = child.wait(timeout=3)
+        if project == CODEX:
+            # Record only aggregate event counts, never a transcript, provider ID or diagnostic text.
+            with contextlib.suppress(OSError, ValueError, RecursionError):
+                print(_codex_diagnostics(status, out), file=sys.stderr, flush=True)
+        if status != 0:
             if project:
                 _project_error(bytes(err)+bytes(out))
             _classify(bytes(err)+bytes(out))
@@ -145,8 +150,9 @@ def _collect(child, cancelled, *, task=False, project=None):
             try:
                 return _project_answer(project, bytes(out))
             except (ValueError, TypeError, KeyError, RecursionError):
-                # Reuse the redacted provider diagnostics; raw stream data never crosses the link.
-                _project_error(bytes(err)+bytes(out))
+                # Exit status was zero. Never classify a parser rejection from words
+                # that may appear in a successful answer or a nonfatal CLI warning.
+                raise SetupFailure("Agent 已退出，事件流缺少有效的最终答复或出现不允许的操作，未交付") from None
         return _task_answer(bytes(out)) if task else _answer(bytes(out))
     finally:
         _stop(child)
@@ -227,6 +233,38 @@ def _project_error(raw):
     raise Interrupted("Agent 未正常返回，请在接单端核实登录、网络和用量")
 
 
+def _codex_diagnostics(status, raw):
+    counts = dict(warnings=0, errors=0, messages=0, completed=0, failed=0, other_items=0, invalid=0)
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError):
+            counts["invalid"] += 1
+            continue
+        if not isinstance(obj, dict):
+            counts["invalid"] += 1
+            continue
+        kind = obj.get("type")
+        if kind == "item.completed":
+            item = obj.get("item")
+            name = item.get("type") if isinstance(item, dict) else None
+            if name == "error":
+                counts["warnings" if item.get("severity") == "warning" else "errors"] += 1
+            elif name == "agent_message":
+                counts["messages"] += 1
+            elif name not in ("reasoning", "todo_list"):
+                counts["other_items"] += 1
+        elif kind == "turn.completed":
+            counts["completed"] += 1
+        elif kind in ("turn.failed", "turn.cancelled"):
+            counts["failed"] += 1
+        elif kind == "error":
+            counts["errors"] += 1
+    return "[collab-peer] codex exit=%d " % status + " ".join(f"{k}={v}" for k,v in counts.items())
+
+
 def _project_answer(action, raw):
     """Take one provider final message only. Never transmit diagnostic or reasoning events."""
     if action not in (CODEX, AGY):
@@ -240,14 +278,21 @@ def _project_answer(action, raw):
         require(isinstance(obj, dict))
         if action == CODEX:
             kind = obj.get("type")
-            require(kind not in ("turn.failed", "turn.cancelled"))
+            require(not complete and kind not in ("turn.failed", "turn.cancelled"))
             if kind in ("item.started", "item.completed", "item.updated"):
                 item = obj.get("item")
-                require(isinstance(item, dict) and item.get("type") in ("agent_message", "reasoning", "todo_list"))
+                require(isinstance(item, dict))
+                # Codex CLI can emit a nonfatal diagnostic as an error item before
+                # turn.started, followed by a valid final answer and turn.completed.
+                if item.get("type") == "error" and item.get("severity") == "warning":
+                    continue
+                require(item.get("type") in ("agent_message", "reasoning", "todo_list"))
                 if item["type"] == "agent_message" and kind == "item.completed":
+                    if item.get("phase") == "commentary":
+                        continue
+                    require(item.get("phase") in (None, "final_answer") and answer is None)
                     answer = item.get("text")
             if kind == "turn.completed":
-                require(not complete)
                 complete = True
         else:
             event = obj.get("event")

@@ -117,6 +117,27 @@ class Protocol(unittest.TestCase):
                        dict(HTTPSPort="2000)"), dict(HTTPSPort="00000004200")):
             self.assertIsNone(peer_mac._loopback_port(dict(good, **change)))
 
+    def test_codex_warning_can_precede_a_completed_answer_but_cannot_replace_it(self):
+        def event(kind, **item):
+            return json.dumps(dict(type=kind, item=item)).encode()+b"\n"
+        warn = event("item.completed", type="error", severity="warning", message="diagnostic")
+        final = event("item.completed", type="agent_message", phase="final_answer", text="OK")
+        progress = event("item.completed", type="agent_message", phase="commentary", text="not final")
+        done = b'{"type":"turn.completed","usage":{}}\n'
+        valid = b'{"type":"thread.started"}\n'+warn+b'{"type":"turn.started"}\n'+progress+final+done
+        self.assertEqual(peer_worker._project_answer(CODEX, valid), "OK")
+        self.assertEqual(peer_worker._codex_diagnostics(0, valid),
+                         "[collab-peer] codex exit=0 warnings=1 errors=0 messages=2 completed=1 "
+                         "failed=0 other_items=0 invalid=0")
+        self.assertNotIn("private", peer_worker._codex_diagnostics(1, b"private data\n"+warn))
+        for raw in (warn+done, warn+progress+done, warn+final, final+final+done, valid+done, valid+final,
+                    event("item.completed", type="error", severity="error")+final+done,
+                    event("item.completed", type="error")+final+done,
+                    event("item.started", type="command_execution", severity="warning")+final+done,
+                    warn+final+b'{"type":"turn.failed"}\n'+done):
+            with self.assertRaises(ValueError):
+                peer_worker._project_answer(CODEX, raw)
+
     def test_adapter_returns_only_final_text(self):
         def parse(action, *items):
             return peer_worker._project_answer(action, b"\n".join(json.dumps(x).encode() for x in items))
