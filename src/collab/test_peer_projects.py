@@ -90,6 +90,33 @@ class Protocol(unittest.TestCase):
         with self.assertRaises(ValueError):
             project._results(SPEC, rows()[:-1])
 
+    @unittest.skipUnless(sys.platform == "darwin", "Mac CLI profile")
+    def test_cursor_short_private_home_ignores_long_tmpdir(self):
+        from collab import peer_mac
+        with tempfile.TemporaryDirectory() as parent, patch.object(peer_mac, "binary",
+                return_value=Path("/usr/bin/false")), patch.object(Path, "home", return_value=Path(parent)):
+            with patch.object(tempfile, "tempdir", parent + "/long-" + "q"*100):
+                with peer_mac.invocation(GROK) as (cmd, flags, env, job):
+                    home = Path(env["HOME"])
+                    self.assertTrue(home.is_dir())
+                    self.assertEqual(home.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(job.stat().st_mode & 0o777, 0o500)
+                    self.assertEqual(env["TMPDIR"], str(home))
+                    self.assertLessEqual(len(str(home/".cursor").encode()), 83)
+                    self.assertNotIn("/tmp/.cursor", cmd[cmd.index("-p")+1])
+                    self.assertEqual(flags[flags.index("--model")+1], peer_mac.MODELS[GROK])
+                self.assertFalse(home.exists())
+                self.assertFalse(job.exists())
+
+    def test_codex_proxy_is_only_a_system_loopback_port(self):
+        from collab import peer_mac
+        good = dict(HTTPSEnable="1", HTTPSProxy="127.0.0.1", HTTPSPort="18080")
+        self.assertEqual(peer_mac._loopback_port(good), 18080)
+        for change in (dict(HTTPSEnable="0"), dict(HTTPSProxy="example.org"),
+                       dict(HTTPSProxy="user@localhost"), dict(HTTPSPort="1"), dict(HTTPSPort="65536"),
+                       dict(HTTPSPort="2000)"), dict(HTTPSPort="00000004200")):
+            self.assertIsNone(peer_mac._loopback_port(dict(good, **change)))
+
     def test_adapter_returns_only_final_text(self):
         def parse(action, *items):
             return peer_worker._project_answer(action, b"\n".join(json.dumps(x).encode() for x in items))

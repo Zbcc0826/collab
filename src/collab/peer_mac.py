@@ -6,6 +6,7 @@ import json
 import os
 import pwd
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -112,11 +113,50 @@ _CODEX = """(allow file-read* (literal (param "LOGIN")) (subpath "/private/etc/c
 """
 
 
+def _loopback_port(properties):
+    # No URL, command, credentials or remote host from the job or environment.
+    if properties.get("HTTPSEnable") != "1" or properties.get("HTTPSProxy") not in ("127.0.0.1", "localhost"):
+        return None
+    port = properties.get("HTTPSPort", "")
+    if port.isascii() and port.isdigit() and len(port) <= 5 and 1024 <= int(port) <= 65535:
+        return int(port)
+    return None
+
+
+def _codex_network(env):
+    # The CLI cannot use all system keychain APIs in this profile. Give its TLS
+    # implementation the verified system CA bundle without disabling validation.
+    ca = Path("/private/etc/ssl/cert.pem")
+    if ca.is_file():
+        info = ca.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                "系统 CA 文件权限不符")
+        env["SSL_CERT_FILE"] = str(ca)
+    try:
+        raw = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], timeout=3,
+                                      env={"PATH":"/usr/bin:/bin", "LANG":"C"}, stdin=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, text=True, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    props = {}
+    for line in raw.splitlines():
+        key, _, value = line.strip().partition(" : ")
+        if key in ("HTTPSEnable", "HTTPSProxy", "HTTPSPort"):
+            props[key] = value
+    port = _loopback_port(props)
+    if port is None:
+        return ""
+    env["HTTPS_PROXY"] = env["https_proxy"] = f"http://127.0.0.1:{port}"
+    return f'(allow network-outbound (remote tcp "localhost:{port}"))\n'
+
+
 @contextlib.contextmanager
 def invocation(action):
     tool = binary(action)
-    with tempfile.TemporaryDirectory(prefix="collab-mac-") as runtime, \
-            tempfile.TemporaryDirectory(prefix="collab-input-") as work:
+    # Keep private paths short enough for Cursor's local IPC filenames. Long
+    # macOS TMPDIR paths make the CLI fall back to a shared /tmp/.cursor.
+    with tempfile.TemporaryDirectory(prefix="collab-mac-", dir="/private/tmp") as runtime, \
+            tempfile.TemporaryDirectory(prefix="collab-input-", dir="/private/tmp") as work:
         home, job = Path(runtime).resolve(), Path(work).resolve()
         profile = _PROFILE
         args = [SANDBOX, "-D", f"TOOL={tool}", "-D", f"JOB={job}", "-D", f"RUNTIME={home}"]
@@ -140,7 +180,7 @@ def invocation(action):
             (location/"auth.json").symlink_to(login.resolve(strict=True))
             env["CODEX_HOME"] = str(location)
             args.extend(["-D", f"LOGIN={login.resolve(strict=True)}"])
-            profile += _CODEX
+            profile += _CODEX + _codex_network(env)
             flags = ["--ask-for-approval", "never", "exec", "--ephemeral", "--ignore-user-config",
                      "--no-subagents", "--no-read-memories", "--web-search", "disabled",
                      "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-"]
