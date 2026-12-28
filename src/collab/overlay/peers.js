@@ -4,7 +4,9 @@ import {workUI} from './peer_work.js';
 export function createPeers({$, el, svgEl, sceneButton: button, field, choices, sceneRequest: request,
                              sizeLabel, fileList, openModal, closeModal, state, frameViewer, frameTable, historyPager, refreshLocal}) {
   const bar = $('peer-bar'), feed = $('peer-feed');
-  const actions = {'cursor.task':'Cursor 任务','video.render':'合成样片','video.verify':'独立复验',
+  const actions = {'cursor.task':'Cursor 任务','cursor.project':'Cursor 多文件','codex.project':'Codex','agy.project':'agy',
+                   'cursor-grok.project':'Cursor Grok','cursor-claude.project':'Cursor Claude',
+                   'video.render':'合成样片','video.verify':'独立复验',
                    'file.inspect':'文件检查','cursor.ask':'Cursor 只读测试'};
   const verdicts = {accept:'已通过', revise:'需修改', reject:'已拒绝'};
   const stages = {prepared:'待启动', sending:'等待同步', waiting:'待接单', queued:'已排队', running:'执行中',
@@ -447,7 +449,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
                       note('输入 SHA-256'),el('code','scene-hash',result.sha256),reportText);
       }
       const raw=el('details');
-      const json=j.files['proof.json']||j.files['report.json']||j.files['task-receipt.json']||JSON.stringify(j.manifest,null,2);
+      const json=j.files['project-report.json']||j.files['proof.json']||j.files['report.json']||j.files['task-receipt.json']||JSON.stringify(j.manifest,null,2);
       raw.append(el('summary','peer-summary',j.video?'查看交付清单':'查看 JSON 记录'),el('pre','peer-answer',json));
       const archive=el('a','cbtn peer-download','保存交付包');
       const params=new URLSearchParams({project:bound, ...ref, ...j.delivery, slot:'bundle'});

@@ -89,7 +89,10 @@ def task(item):
 def proposal(subject, action, content):
     from collab import peer_model
     inspect(subject, "工单标题")
-    if action == peer_model.TASK:
+    if action in peer_model.PROJECTS:
+        from collab import peer_project
+        peer_project.parse(content)
+    elif action == peer_model.TASK:
         from collab.peer_tasks import parse
         task(parse(content))
     elif action == peer_model.FILE:

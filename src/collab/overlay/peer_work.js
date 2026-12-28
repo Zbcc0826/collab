@@ -1,4 +1,4 @@
-// Evidence for the two user-facing workflows. Imported only by the peer panel.
+// Read-only evidence for work delivered by paired devices.
 export function workUI({el,note,sizeLabel,frameTable,frameViewer}) {
   const shotName=s=>s==='camera'?'镜头平移':'主体横移';
   function textBlock(title,text,open=false) {
@@ -10,6 +10,18 @@ export function workUI({el,note,sizeLabel,frameTable,frameViewer}) {
   function describeTask(task) {
     const box=el('div','peer-task-desc');
     box.append(el('h4','','任务'),el('p','',task.prompt),el('h4','','验收条件'),el('p','',task.criteria));
+    if (task.tests) {
+      const inputs=el('details','peer-block');
+      const tests=Object.entries(task.tests);
+      inputs.append(el('summary','peer-summary','输入 '+Object.keys(task.files).length+
+        ' 个文件 · 只读测试 '+tests.length+' 个'));
+      for (const [name,text] of Object.entries(task.files)) {
+        inputs.append(textBlock(name+(task.writable.includes(name)?' · 可改动':' · 只读'),text));
+      }
+      for (const [name,text] of tests) inputs.append(textBlock(name+' · 只读测试',text));
+      box.append(inputs,textBlock('可增删改的路径 · '+task.writable.length,task.writable.join('\n')));
+      return box;
+    }
     for (const [name,text] of Object.entries(task.files)) {
       const size=sizeLabel(new TextEncoder().encode(text).length);
       box.append(textBlock(name+' · '+size,text));
@@ -26,8 +38,31 @@ export function workUI({el,note,sizeLabel,frameTable,frameViewer}) {
       note('CPU 合成，前后各停留 12 帧，中间横移 96 帧。'));
     return box;
   }
+  function projectResult(j,report) {
+    const {passed,results}=j.test_report;
+    const count=results.reduce((n,r)=>n+r.passed,0);
+    const labels={failed:'未通过',empty:'无用例',timeout:'超时',error:'运行异常',limit:'资源超限',passed:'通过'};
+    const tests=el('details','peer-block');
+    tests.open=!passed;
+    tests.append(el('summary','peer-summary','查看测试记录 · '+results.length+' 个文件'));
+    for (const r of results) {
+      const counts=r.total?' · '+r.passed+'/'+r.total+(r.skipped?' · 跳过 '+r.skipped:''):'';
+      tests.append(note((r.runner==='node'?'Node':'unittest')+' · '+r.file+' · '+labels[r.state]+counts));
+    }
+    const changes=Object.entries(JSON.parse(j.files['project-changes.json']).changes);
+    const names=changes.map(([name,value])=>{
+      const kind=value===null?'删除':Object.hasOwn(j.task.files,name)?'修改':'新增';
+      return kind+'  '+name;
+    });
+    report.append(el('strong',passed?'scene-ok':'scene-warn',passed?'测试通过 · '+count+' 项':'测试未全部通过'),
+      tests,note('独立副本 · '+names.length+' 个文件改动 · 未合入'),
+      el('pre','peer-answer',names.join('\n')),textBlock('核对完整差异',j.files['project.patch']),
+      textBlock('查看完整改动',JSON.stringify(Object.fromEntries(changes),null,2)));
+  }
   function result(j,report,view,params) {
-    if (j.task) {
+    if (j.test_report) {
+      projectResult(j,report);
+    } else if (j.task) {
       const name=j.task.filename;
       report.append(el('strong','peer-title',name),note('本轮独立副本 · 尚未合入'),
         textBlock('查看文件内容',j.files[name],!j.task.files[name]),

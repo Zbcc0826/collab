@@ -9,19 +9,20 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from unittest.mock import patch
 
 from collab._test_vault import seed_pair
 from collab import schema
 from collab.mcp_server import CollabMCPServer
 from collab.overlay.server import OverlayServer
-from collab.peer_model import CURSOR, FILE, TASK, RENDER, VERIFY, challenge, cursor_files
+from collab.peer_model import CURSOR, FILE, TASK, RENDER, VERIFY, PROJECTS, challenge, cursor_files
 from collab.peer_store import Store
 from collab.peer_worker import exclusive, work_one
 
 
 def pair(a, b):
     key = secrets.token_bytes(32)
-    actions = [FILE, CURSOR, TASK, RENDER, VERIFY]
+    actions = [FILE, CURSOR, TASK, RENDER, VERIFY, *PROJECTS]
     seed_pair(a, b.id, b.node["label"], key, actions, actions)
     seed_pair(b, a.id, a.node["label"], key, actions, actions)
 
@@ -35,6 +36,18 @@ def mock_task(_store, plan, content, _cancelled):
     data = peer_tasks.parse(content)
     return peer_tasks.output(plan, content, '{"A":11,"B":10,"total":21}\n' if '修改意见' in data['prompt']
                              else '{"A":11,"B":10}\n')
+
+
+def mock_project(_store, _plan, data, _cancelled):
+    total = "21" if json.loads(data)["prompt"] == "求和" else "20"
+    return json.dumps({"changes": {"a.txt":"11", "sum.txt":total, "old.txt":None}})
+
+
+def mock_checks(_data, changes, _cancelled):
+    ok = changes["sum.txt"] == "21"
+    return [dict(file=path, runner=name, state="passed" if ok else "failed", total=1,
+                 passed=int(ok), failed=int(not ok), skipped=0)
+            for path, name in [("sum.test.js","node"), ("test_sum.py","unittest")]]
 
 
 def exchange(a, b, stop):
@@ -52,7 +65,8 @@ def exchange(a, b, stop):
                 job["created_at"] = datetime.now(timezone.utc).isoformat()
                 schema.write_message(path,job)
             for store in (a, b):
-                work_one(store, ask_fn=reply, task_fn=mock_task)
+                with patch("collab.peer_checks.run", mock_checks):
+                    work_one(store, ask_fn=reply, task_fn=mock_task, project_fn=mock_project)
             stop.wait(0.1)
 
 

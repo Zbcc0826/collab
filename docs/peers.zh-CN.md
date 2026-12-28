@@ -11,7 +11,7 @@ Collab 1.0 通过 SSH 在可信电脑间双向派单。每台电脑有自己的�
 | 操作 | 核对范围 |
 | --- | --- |
 | 添加设备 | 双方节点、项目以及每个方向允许的动作 |
-| 扩大权限 | 仅新增的动作和方向。开通 Cursor 后可能消耗模型额度 |
+| 扩大权限 | 仅新增的动作和方向。调用已登录的 Agent 可能消耗模型额度 |
 | 申请合入 | 已验收的具体轮次、文件清单和摘要。授权后只导出至发单端本轮的交付目录 |
 
 在任一端点「验证并允许」并完成本机身份验证。另一端自动收起，已处理的申请无法再次生效。稍后处理会暂缓提示。申请 30 分钟后过期，断线或失效时不新增权限。两端碰巧同时处理时，由发起端串行记录一次结果。申请由两端同步后才会展示，只有这两台参与设备能处理。
@@ -56,6 +56,49 @@ printf '%s\n' '{}' | ./bin/collab peer agent --agent codex guide
 
 任务、标题、意见、文件名和指定文本会做本地敏感信息筛查。命中时先移除敏感数据。请勿发送令牌、登录材料、私钥、环境变量文件或任何未获准外发的资料。不要把项目目录、外部 shell、任意程序或本机 CLI 参数放入跨机请求。
 
+### 多文件工单
+
+每个动作只对应一个执行器。发单时从 `collab_guide.remote.devices[].actions` 选已获准的动作，按 `remote.executors` 填 `to`。可以让 Collab 用 `device="auto"` 选择在线且负载较低的设备。旧的 `cursor.task` 权限仍只处理单文件。
+
+| 接单端 | remote.action | to |
+| --- | --- | --- |
+| Mac | `codex.project` | `codex` |
+| Mac | `agy.project` | `agy` |
+| Mac | `cursor-grok.project` | `cursor-grok` |
+| Mac | `cursor-claude.project` | `cursor-claude` |
+| Linux | `cursor.project` | `cursor-cli` |
+
+例如 Linux 上的发单 Agent 可以用下面的 `collab_post_call` 参数，请 Mac 上的 Codex 修改两个函数，新增说明并删除旧稿。只传可外发的合成内容。
+
+```json
+{
+  "project": "default",
+  "device": "auto",
+  "to": "codex",
+  "subject": "修正两个加法函数",
+  "remote": {
+    "action": "codex.project",
+    "prompt": "修正 Python 和 JS 函数，加一行用法到 README.md，删除 draft.txt。",
+    "criteria": "两个函数都正确相加，保留其他文件，两套测试全部通过。",
+    "files": {
+      "calc.py": "def add(a,b): return a-b\n",
+      "calc.js": "exports.add=(a,b)=>a-b;\n",
+      "draft.txt": "旧稿"
+    },
+    "writable": ["calc.py","calc.js","README.md","draft.txt"],
+    "tests": {
+      "tests/test_calc.py": "import unittest\nfrom calc import add\nclass Test(unittest.TestCase):\n    def test_add(self): self.assertEqual(add(2,3),5)\n",
+      "tests/calc.test.cjs": "const test=require('node:test'),assert=require('node:assert/strict');\ntest('add',()=>assert.equal(require('../calc.js').add(2,3),5));\n"
+    }
+  }
+}
+```
+
+- 用 UTF-8 相对路径和完整文本。最多 32 个输入文件、16 个可写路径、8 个只读测试。单文件上限 48 KiB，整个请求上限 96 KiB，改动上限 80 KiB。缺少的可写路径允许新增，已有路径允许修改或删除。未列入 `writable` 的文件保持原样。
+- `tests` 至少有一个入口，支持 `test_*.py` 和 `*.test.js`、`*.test.cjs`、`*.test.mjs` 或对应的 `.spec.` 文件。Python 使用标准库 unittest，JavaScript 使用 node:test。每个入口在新的只读副本运行，断网，无依赖安装。严禁传入执行命令、解释器参数和主机绝对路径。每个入口最多 10 秒，跳过、无用例、失败或超限均无法验收通过。
+- 发单 Agent 用 `collab_run` 开工。完成后按 `run_id` 和 `snapshot_id` 读完 `collab_pickup` 的所有分页，比较 `project-changes.json`、`project.patch` 和 `project-report.json`。改动表中字符串是变更后的完整文件，`null` 表示删除。交付包还包含 `project-files.zip`，里面是变更后的完整项目和原测试。收件端会根据输入和改动重建包并核对内容。没有自动解压或合入。
+- 核实任务条件与所有改动，再查收和裁决。测试通过只证明本轮记录中的用例通过，仍须检查遗漏和意外改动。失败时用 `revise` 或 `reject`。退回后重发可在 `revision` 重填任务字段，保留原测试、设备和执行器。若要改测试，另开一单。
+
 ## 在浮窗里找到工单
 
 - 「全部项目 → 全部消息」按派单时间混排本机消息和跨设备工单，标出项目、方向和设备。切到指定 Agent 视角时只显示本机消息。
@@ -71,6 +114,7 @@ printf '%s\n' '{}' | ./bin/collab peer agent --agent codex guide
 只需 A 可以使用系统 OpenSSH 以已验证的别名免交互登录 B。可连接的局域网、Tailscale 或其他私网均可。示例中 B 的 SSH 别名为 `lab-node`，安装在 `~/collab`。两端应有 `/usr/bin/python3`。请核对主机指纹，保留主机身份校验。浮窗 HTTP 只监听回环地址。
 
 - Linux 浮窗需要桌面会话、PyGObject、GTK 3 和 WebKitGTK 4.1。Cursor 任务需要 Linux 上已登录的标准用户级 Cursor CLI 和可用的 Bubblewrap，客户端需联网。CLI 和登录文件只读挂载，使用临时家目录，不挂载现有工作区、插件或 SSH 目录。
+- 多文件任务在接单端需要 Python 标准库和 Node 24 或更高版本。可使用标准 Cursor CLI 附带的 Node。Mac 需要系统进程隔离工具 sandbox-exec，以及已登录且在本项目启用的对应 CLI。两个 Cursor 型号分别授权，都依赖本地 `cursor-cli` 项目成员。Linux 需要系统 Python、Bubblewrap 和 libseccomp。执行器不可用时停止该单，不能转用其他模型。
 - 视频需要本机 FFmpeg、ffprobe 和进程隔离。Linux 使用系统工具和 Bubblewrap。macOS 构建 App 时可设置 `COLLAB_MEDIA_BIN` 指向受支持的两个工具所在目录。参见[本机场景](local-scenes.zh-CN.md)。
 - 每次打开终端，先进入对应安装目录并执行 `export COLLAB_ROOT="$PWD"`。已初始化的节点用 `./bin/collab peer info` 查看身份，不重复初始化。
 
@@ -107,6 +151,16 @@ NODE_B="替换为 B 的 id"
 
 该命令申请双向文件检查、双向视频和 A 向 B 的 Cursor 任务。仅做文件检查时省略 `--send-task --video`。SSH 只建立传输，设备和各项能力需在任一端完成系统确认。以后逐项申请扩权可用 `./bin/collab peer enable --peer "$NODE_B" --send video.render`。不再接受 `--owner-confirm`。
 
+### 一次申请两个方向的多文件任务
+
+若 A 为 Mac，B 为 Linux，已有配对，可在 A 发起一张申请。先启动双方浮窗并确认设备在线。在任一端完成系统验证。命令只提交申请，已有权限自动排除。
+
+```sh
+./bin/collab peer enable --peer "$NODE_B" --send cursor.project \
+  --receive codex.project --receive agy.project \
+  --receive cursor-grok.project --receive cursor-claude.project
+```
+
 ### 启动与查询
 
 两端都先在对应安装目录设置 `COLLAB_ROOT`。可直接运行浮窗。无图形桌面时用 `peer daemon` 保持连接和接单，从另一端的浮窗做必要的系统确认。
@@ -130,7 +184,7 @@ NODE_B="替换为 B 的 id"
 
 设备会自动重连，按方向顺序确认，先同步取消记录再接收新工作。工单与待发送事件同一事务提交。丢失确认不会重复执行。未发送的单可直接取消，已发出的单等待执行端确认。连接存在但执行器未启动时，打开对应浮窗或启动前台执行器。
 
-Cursor 任务默认运行上限 140 秒。已回收的超时进程可由 Agent 发起新一轮。进程崩溃或执行状态不明时禁止盲目重跑，执行端核实进程已退出、没有可交付结果后才能用 `peer reconcile` 绑定原轮次标记失败。失败不表示模型用量一定为零。
+单文件 Cursor 任务运行上限 140 秒，多文件模型请求上限 180 秒。已回收的超时进程可由 Agent 发起新一轮。进程崩溃或执行状态不明时禁止盲目重跑，执行端核实进程已退出、没有可交付结果后才能用 `peer reconcile` 绑定原轮次标记失败。失败不表示模型用量一定为零。
 
 撤权用 `./bin/collab peer revoke --peer "$NODE_B"`。此操作终止本端追踪并移除本机密钥。另一台机器已收到的副本和独立的 SSH 访问权限仍需分别处理。
 
@@ -139,7 +193,13 @@ Cursor 任务默认运行上限 140 秒。已回收的超时进程可由 Agent �
 仓库中的专项用例使用临时工作区和本机管道。下面的命令不会拨真实 SSH 或调用模型。
 
 ```sh
-PYTHONPATH=src python3 -B -m unittest collab.test_peer_actions collab.test_peer_wire collab.test_peer_cursor collab.test_peers collab.test_peer_inbox collab.test_peer_triad collab.test_peer_work
+PYTHONPATH=src python3 -B -m unittest collab.test_peer_actions collab.test_peer_wire collab.test_peer_cursor collab.test_peers collab.test_peer_inbox collab.test_peer_triad collab.test_peer_work collab.test_peer_projects
+```
+
+在已配置的 Mac 或 Linux 上运行真实的离线测试沙箱，仍只使用合成数据和模拟模型。
+
+```sh
+COLLAB_PEER_PROJECT_TESTS=1 PYTHONPATH=src /usr/bin/python3 -B -m unittest collab.test_peer_projects
 ```
 
 界面回归需要 Node.js，以及能被 Node.js 解析到的 Playwright 和对应浏览器。它启动两个回环浮窗，用模拟的 Cursor 适配器验证同名设备选择、时间混排、离线、折叠、查收、退回、重发和取消。额外设置 `COLLAB_TEST_VIDEO=1` 会在本机使用真实 CPU 媒体工具。可用 `COLLAB_UI_SCREENSHOTS` 指定独立截图目录。

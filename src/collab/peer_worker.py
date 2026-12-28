@@ -9,14 +9,16 @@ import os
 import selectors
 import signal
 import subprocess
+import sys
 import time
 import tempfile
 from pathlib import Path
 
-from collab import peer_guard
+from collab import peer_checks, peer_guard, peer_mac, peer_project
 from collab.peer_actions import inspect_file
 from collab.peer_cursor import invocation
-from collab.peer_model import CURSOR, FILE, TASK, VIDEO, challenge, cursor_files, reference, require
+from collab.peer_model import (AGY, CODEX, CURSOR, FILE, LINUX_PROJECT, MAC_TASKS, PROJECTS,
+                               TASK, VIDEO, challenge, cursor_files, reference, require)
 
 
 @contextlib.contextmanager
@@ -113,8 +115,8 @@ def _task_answer(raw):
     return answer
 
 
-def _collect(child, cancelled, *, task=False):
-    deadline = time.monotonic()+140
+def _collect(child, cancelled, *, task=False, project=None):
+    deadline = time.monotonic() + (180 if project else 140)
     out, err = bytearray(), bytearray()
     try:
         with selectors.DefaultSelector() as selector:
@@ -124,17 +126,27 @@ def _collect(child, cancelled, *, task=False):
                 if cancelled():
                     raise Stopped()
                 if time.monotonic() >= deadline:
-                    raise DeadlineReached("Cursor 运行超时，进程已停止，请核对用量和交付")
+                    raise DeadlineReached("Agent 运行超时，进程已停止，请核对用量和交付" if project else
+                                          "Cursor 运行超时，进程已停止，请核对用量和交付")
                 for key, _ in selector.select(timeout=0.35):
                     chunk = os.read(key.fd, 8192)
                     if chunk:
                         key.data.extend(chunk)
-                        if len(out)+len(err) > (512*1024 if task else 196608):
-                            raise Interrupted("Cursor 输出过大，已中止并等待核对")
+                        if len(out)+len(err) > (1024*1024 if project else 512*1024 if task else 196608):
+                            raise Interrupted("Agent 输出过大，已中止并等待核对" if project else
+                                              "Cursor 输出过大，已中止并等待核对")
                     else:
                         selector.unregister(key.fileobj)
         if child.wait(timeout=3) != 0:
+            if project:
+                _project_error(bytes(err)+bytes(out))
             _classify(bytes(err)+bytes(out))
+        if project:
+            try:
+                return _project_answer(project, bytes(out))
+            except (ValueError, TypeError, KeyError, RecursionError):
+                # Reuse the redacted provider diagnostics; raw stream data never crosses the link.
+                _project_error(bytes(err)+bytes(out))
         return _task_answer(bytes(out)) if task else _answer(bytes(out))
     finally:
         _stop(child)
@@ -174,7 +186,109 @@ def transform(store, plan, content, cancelled):
     return peer_tasks.output(plan, content, peer_tasks.normalized(content, answer))
 
 
-def work_one(store, *, ask_fn=ask, task_fn=transform, stop=None):
+def supports(store, action):
+    """Only local configuration can make a named executor available."""
+    try:
+        if action in MAC_TASKS:
+            if not peer_mac.available(store, action):
+                return False
+        elif action == LINUX_PROJECT:
+            from collab import peer_cursor, projects, registry
+            if not (sys.platform.startswith("linux") and store.node["cursor"] and cursor_binary()
+                    and os.access(peer_cursor.BWRAP, os.X_OK)
+                    and registry.read(store.root).get("cursor-cli", {}).get("enabled")):
+                return False
+            projects.require_collaborators(store.root, store.node["project"], "cursor-cli")
+            with peer_checks._stdin():
+                pass
+        else:
+            return False
+        for suite in ("unittest", "node"):
+            peer_checks._runtime(suite)
+        return True
+    except (AttributeError, OSError, ValueError, RuntimeError):
+        return False
+
+
+def _project_error(raw):
+    text = raw.lower()
+    if any(key in text for key in (b"not logged in", b"not signed in", b"authentication required")):
+        raise SetupFailure("接单 Agent 需要在本机完成登录")
+    if any(key in text for key in (b"unavailable model", b"unknown model", b"invalid model")):
+        raise SetupFailure("本机未提供指定模型，未切换到其他模型")
+    if any(key in text for key in (b"quota", b"rate limit", b"usage limit")):
+        raise Interrupted("接单 Agent 报告用量限制，不会自动重试")
+    if any(key in text for key in (b"unexpected argument", b"unknown flag", b"unknown option", b"invalid option")):
+        raise SetupFailure("本机 Agent 版本与隔离参数不兼容，未切换执行器")
+    if any(key in text for key in (b"connection", b"timed out", b"network", b"getaddrinfo", b"dns lookup")):
+        raise Interrupted("接单 Agent 网络请求未完成，请在接单设备核对，未自动重试")
+    if b"bwrap:" in text or b"sandbox-exec:" in text or b"operation not permitted" in text:
+        raise SetupFailure("本机无法建立模型隔离，未转为普通执行")
+    raise Interrupted("Agent 未正常返回，请在接单端核实登录、网络和用量")
+
+
+def _project_answer(action, raw):
+    """Take one provider final message only. Never transmit diagnostic or reasoning events."""
+    if action not in (CODEX, AGY):
+        return _task_answer(raw)
+    answer = None
+    complete = False
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        require(isinstance(obj, dict))
+        if action == CODEX:
+            kind = obj.get("type")
+            require(kind not in ("turn.failed", "turn.cancelled"))
+            if kind in ("item.started", "item.completed", "item.updated"):
+                item = obj.get("item")
+                require(isinstance(item, dict) and item.get("type") in ("agent_message", "reasoning", "todo_list"))
+                if item["type"] == "agent_message" and kind == "item.completed":
+                    answer = item.get("text")
+            if kind == "turn.completed":
+                require(not complete)
+                complete = True
+        else:
+            event = obj.get("event")
+            if event == "step_update":
+                update = obj.get("step_update")
+                require(isinstance(update, dict) and update.get("step_type") != "tool" and not update.get("tool_info"))
+            if event == "result":
+                result = obj.get("result")
+                require(not complete and isinstance(result, dict) and result.get("status") == "SUCCESS"
+                        and not result.get("denied_actions"))
+                answer = result.get("response")
+                complete = True
+    require(complete and isinstance(answer, str) and answer.strip())
+    return answer
+
+
+def project_answer(store, plan, content, cancelled):
+    action = plan["action"]
+    if not supports(store, action):
+        raise SetupFailure("本机 Agent 未启用、已离开项目或隔离测试环境未就绪")
+    prompt = peer_project.instruction(content)
+    with contextlib.ExitStack() as stack:
+        if action == LINUX_PROJECT:
+            args, env, cwd = stack.enter_context(invocation(cursor_binary(), None))
+        else:
+            base, flags, env, cwd = stack.enter_context(peer_mac.invocation(action))
+            args = [*base, *flags]
+        if action == AGY:
+            # One documented stdin event, not a free-form prompt in argv.
+            prompt = json.dumps({"event":"user", "message":{"content":prompt}}, ensure_ascii=False)+"\n"
+        stream = stack.enter_context(tempfile.TemporaryFile())
+        stream.write(prompt.encode())
+        stream.seek(0)
+        if cancelled():
+            raise Stopped()
+        child = subprocess.Popen(args, cwd=cwd, env=env, start_new_session=True, stdin=stream,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return _collect(child, cancelled, project=action)
+
+
+def work_one(store, *, ask_fn=ask, task_fn=transform, project_fn=None, stop=None):
     job = store.claim()
     if not job:
         return False
@@ -186,6 +300,26 @@ def work_one(store, *, ask_fn=ask, task_fn=transform, stop=None):
     try:
         if plan["action"] == FILE:
             files = inspect_file(content)
+        elif plan["action"] in PROJECTS:
+            answer = (project_fn or project_answer)(store, plan, content, cancelled)
+            if cancelled():
+                raise Stopped()
+            try:
+                changes = peer_project.parse_answer(peer_project.parse(content), answer)
+            except peer_guard.SensitiveContent:
+                raise
+            except (ValueError, TypeError, RecursionError):
+                raise SetupFailure("模型返回的改动无效，请核对 JSON、文件内容和可改动范围，未运行测试") from None
+            try:
+                results = peer_checks.run(content, changes, cancelled)
+            except InterruptedError:
+                raise Stopped() from None
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise SetupFailure("测试环境准备或完整性检查失败，请核对本机隔离条件") from None
+            if cancelled():
+                raise Stopped()
+            files = peer_project.output(plan, content, changes, results)
+            peer_project.save(store, plan, content, files)
         elif plan["action"] == TASK:
             from collab import peer_tasks, peer_copy
             files = task_fn(store, plan, content, cancelled)
@@ -205,21 +339,23 @@ def work_one(store, *, ask_fn=ask, task_fn=transform, stop=None):
         store.finish(ref, reason=str(exc))
     except Stopped:
         # Distinguish a requested cancellation from just shutting down the local HUD.
-        store.finish(ref, reason="执行器已停止，请核对 Cursor 用量", uncertain=True, stopped=True)
+        store.finish(ref, reason="执行器已停止，请核对模型用量", uncertain=True, stopped=True)
     except DeadlineReached as exc:
         store.finish(ref, reason=str(exc), uncertain=not plan.get("sender"))
     except Interrupted as exc:
-        store.finish(ref, reason=str(exc) or "Cursor 中断或未返回，请核对登录和额度，不会自动重试", uncertain=True)
+        store.finish(ref, reason=str(exc) or "Agent 中断或未返回，请核对登录和额度，不会自动重试", uncertain=True)
     except (OSError, subprocess.SubprocessError):
         if plan["action"] in VIDEO:
             store.finish(ref, reason="请核对接单设备的 FFmpeg、ffprobe 路径和可用空间")
         else:
-            store.finish(ref, reason="Cursor 中断或未返回，请核对登录和额度，不会自动重试", uncertain=True)
+            store.finish(ref, reason="Agent 中断或未返回，请核对登录和额度，不会自动重试", uncertain=True)
     except (TypeError, ValueError, RecursionError, KeyError) as exc:
         if plan["action"] in VIDEO:
             # Include only local fixed diagnostics, never raw subprocess output.
             reason = ("视频处理失败，请检查隔离、编码工具和逐帧证据" if not isinstance(exc, ValueError)
                       else "视频处理失败 · " + str(exc).replace("\n", " ")[:125])
+        elif plan["action"] in PROJECTS:
+            reason = "无法完成项目交付，请核对模型输出、可改路径、测试环境和包大小"
         elif plan["action"] == TASK:
             reason = "未能保存独立副本，请核对 Cursor 最终回复、交付长度和本机目录"
         else:

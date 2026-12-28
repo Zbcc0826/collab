@@ -13,9 +13,9 @@ import stat
 import time
 from pathlib import Path
 
-from collab import peer_guard, peer_inbox, peer_vault, projects
-from collab.peer_model import (ACTORS, FILE, MODEL, TASK, VIDEO, RENDER, VERIFY, TERMINAL, check_plan, checked_review, decode,
-                               digest, encode, exact, identifier, make_plan, make_result, pack, receipt,
+from collab import peer_guard, peer_inbox, peer_project, peer_vault, projects
+from collab.peer_model import (ACTORS, FILE, MODEL, PROJECTS, TASK, TASKS, VIDEO, RENDER, VERIFY, TERMINAL,
+                               check_plan, checked_review, decode, digest, encode, exact, identifier, make_plan, make_result, pack, receipt,
                                reference, require, text, verify_result)
 
 FOLDER = ".collab_peers"
@@ -335,6 +335,9 @@ class Store:
                 require(old["origin"] == self.id and old["peer"] == peer and old["state"] in
                         ("done", "cancelled", "failed"), "上一轮未确认停止，不能重跑")
                 require(json.loads(old["plan"])["action"] == action, "重发不能更换动作")
+                if action in PROJECTS:
+                    require(peer_project.parse(old["content"])["tests"] == peer_project.parse(data)["tests"],
+                            "同一工单不能替换测试文件")
                 require(json.loads(old["plan"]).get("sender") == sender, "仅原发单 Agent 可以重发")
                 if sender and old["review"]:
                     require(json.loads(old["review"])["verdict"] == "revise", "已通过或拒绝的交付不能重发")
@@ -386,9 +389,9 @@ class Store:
         with self.tx(False) as db:
             row = _job(db, ref)
             plan = json.loads(row["plan"])
-            require(plan["action"] == TASK and row["review"]
+            require(plan["action"] in TASKS and row["review"]
                     and json.loads(row["review"])["verdict"] == "revise", "请先打回本轮 Agent 交付")
-        return self.post(row["peer"], plan["subject"], TASK, data, previous=ref, sender=sender)
+        return self.post(row["peer"], plan["subject"], plan["action"], data, previous=ref, sender=sender)
 
     def cancel(self, ref, *, sender=None):
         with self.tx() as db:
@@ -440,9 +443,12 @@ class Store:
             require(row["origin"] == self.id and row["state"] == "done", "仅发单设备可以查收和验收")
             require(json.loads(row["plan"]).get("sender") == sender, "仅原发单 Agent 可以查收或验收")
             require(receipt(json.loads(row["result"])) == delivery, "交付编号或摘要不匹配")
-            _validate(self.node, row)
+            files = _validate(self.node, row)
             if review is not None:
-                checked_review(review, json.loads(row["plan"])["action"], measured=bool(sender))
+                action = json.loads(row["plan"])["action"]
+                checked_review(review, action, measured=bool(sender))
+                if action in PROJECTS:
+                    peer_project.require_pass(files, review)
                 peer_guard.inspect(review["comment"], "验收意见")
                 require(online(link) and row["acked"] and not row["review"], "需在线、已查收且未裁决")
                 _change(db, ref, "review", review=pack(review))
@@ -460,6 +466,10 @@ class Store:
             event = json.loads(row["payload"]) if row else None
             if event:
                 peer_guard.outgoing(event)
+                if event["kind"] == "progress" and event.get("result"):
+                    record = _job(db, event["ref"])
+                    if json.loads(record["plan"])["action"] in PROJECTS:
+                        _validate(self.node, record, event["result"])
             if row and not row["sent"]:
                 db.execute("UPDATE outbox SET sent=1 WHERE peer=? AND seq=?", (peer, row["seq"]))
             return dict(uid=self.node["uid"], worker=self.worker_active(), ack=link["received"],
@@ -525,6 +535,16 @@ class Store:
             require(not db.execute("SELECT 1 FROM jobs WHERE origin=? AND call_id=? AND state NOT IN "
                                    "('cancelled','failed','done')", (peer,plan["call_id"])).fetchone(),
                     "上一轮仍在执行或待核对")
+            # A peer retry may change task data, never the issuing Agent or the executor.
+            first = db.execute("SELECT plan,content FROM jobs WHERE origin=? AND call_id=? ORDER BY rowid LIMIT 1",
+                               (peer, plan["call_id"])).fetchone()
+            if first:
+                initial = json.loads(first["plan"])
+                if initial["action"] in PROJECTS or plan["action"] in PROJECTS:
+                    require(plan["action"] == initial["action"] and plan.get("sender") == initial.get("sender"),
+                            "同一工单不能更换发单 Agent 或执行器")
+                    require(peer_project.parse(first["content"])["tests"] == peer_project.parse(data)["tests"],
+                            "同一工单不能替换测试文件")
             full = db.execute("SELECT count(*) FROM jobs WHERE origin=? AND state IN "
                               "('queued','waiting','running')", (peer,)).fetchone()[0] >= MAX_BACKLOG
             state = "queued" if plan["action"] == FILE or plan.get("sender") else "waiting"
@@ -579,13 +599,15 @@ class Store:
         require(kind in ("review", "pickup") and row["state"] == "done", "无效操作或尚未交付")
         exact(event, "kind ref delivery review" if kind=="review" else "kind ref delivery")
         require(receipt(json.loads(row["result"])) == event["delivery"], "对端指定的交付不符")
-        _validate(self.node, row)
+        files = _validate(self.node, row)
         if kind == "pickup" and not row["acked"]:
             _change(db, ref, "pickup", acked=time.time())
         elif kind == "review":
             require(row["acked"] and not row["review"], "重复裁决或未查收")
             plan = json.loads(row["plan"])
             checked_review(event["review"], plan["action"], measured=bool(plan.get("sender")))
+            if plan["action"] in PROJECTS:
+                peer_project.require_pass(files, event["review"])
             peer_guard.inspect(event["review"]["comment"], "验收意见")
             _change(db, ref, "review", review=pack(event["review"]))
 
@@ -716,6 +738,8 @@ class Store:
                 detail["export"] = _status(permit)
             check_plan(plan, self.node["uid"], self.id if row["origin"] == self.id else row["peer"],
                        row["peer"] if row["origin"] == self.id else self.id, ACTORS, row["content"])
+            if plan["action"] in PROJECTS:
+                detail["task"] = peer_project.parse(row["content"])
             if plan["action"] == TASK:
                 from collab import peer_tasks
                 detail["task"] = peer_tasks.parse(row["content"])
@@ -741,6 +765,9 @@ class Store:
                             "ORDER BY rowid DESC LIMIT 10", (row["peer"], row["origin"], row["run_id"].encode()))
                             if json.loads(r["plan"])["action"] == VERIFY
                             and peer_video.parse(VERIFY, r["content"])["ref"] == ref]
+                elif plan["action"] in PROJECTS:
+                    detail["files"] = {k: v.decode("utf8") for k, v in files.items() if k != peer_project.ARCHIVE}
+                    detail["test_report"] = json.loads(files[peer_project.REPORT])
                 else:
                     detail["files"] = {k:v.decode("utf8") for k,v in files.items()}
                 if plan["action"] == TASK:

@@ -28,7 +28,7 @@ async function modalWait(p,text) {
 
 let rpc;
 async function send(side,device,subject,remote) {
-  const to={'file.inspect':'file-check','cursor.ask':'cursor-cli','cursor.task':'cursor-cli',
+  const to={'file.inspect':'file-check','cursor.ask':'cursor-cli','cursor.task':'cursor-cli','cursor-grok.project':'cursor-grok',
             'video.render':'video-cpu','video.verify':'video-cpu'}[remote.action];
   const job=await rpc(side,'post_call',{project:'default',device,subject,to,remote});
   const started=await rpc(side,'run',{id:job.id,wait_sec:device===offline?0:30});
@@ -68,6 +68,40 @@ async function work(a,b,s) {
   await testSize(a);await snap(a,'work');await click(a,'#mclose');
   assert.equal(await a.locator('.peer-item').filter({hasText:title}).count(),1);
   console.log(engine,'PASS automatic task + immutable revision + verified diff');
+}
+async function projects(p,s) {
+  for(const passed of [true,false]) {
+    const title=passed?'多文件核算':'核算未通过';
+    const job=await send('a',s.remote,title,{action:'cursor-grok.project',prompt:passed?'求和':'少算一项',
+      criteria:'合计 21',files:{'a.txt':'0','old.txt':'<img alt="test">'},
+      writable:['a.txt','old.txt','sum.txt'],tests:{'test_sum.py':'import unittest','sum.test.js':'// demo'}});
+    await detail(p,title,'待查收');
+    await modalWait(p,passed?'测试通过 · 2 项':'测试未全部通过');
+    const sheet=p.locator('.peer-sheet');
+    assert.equal(await sheet.locator('img[alt=test]').count(),0);
+    for (const text of ['新增  sum.txt','修改  a.txt','删除  old.txt','只读测试 2 个','Cursor Grok']) {
+      assert.ok((await sheet.textContent()).includes(text),text);
+    }
+    assert.ok(!(await sheet.textContent()).includes('undefined'));
+    if (passed) await sheet.getByText('查看测试记录 · 2 个文件',{exact:true}).click();
+    await sheet.getByText('核对完整差异',{exact:true}).click();
+    assert.ok((await sheet.innerText()).includes('diff --git'));
+    for (const width of [320,430]) {
+      await p.setViewportSize({width,height:640});
+      await testSize(p);
+      await sheet.locator('strong').filter({hasText:'测试'}).first().scrollIntoViewIfNeeded();
+      await snap(p,'project-'+passed+'-'+width);
+    }
+    if (passed) {
+      const download=p.waitForEvent('download');
+      await click(p,'.peer-download');
+      const file=await download;
+      assert.ok(fs.statSync(await file.path()).size>500);
+    }
+    await review('a',job,passed?'accept':'reject');
+    await click(p,'#mclose');
+  }
+  console.log(engine,'PASS project changes, immutable tests, pass and fail, download at narrow widths');
 }
 async function video(a,b,s) {
   const title='平移镜头 · 5 秒';
@@ -208,6 +242,7 @@ async function main() {
     await added.waitFor();
     console.log(engine,'PASS mixed timeline, live arrivals, review position, fold and restore');
     await work(a,b,settings);
+    await projects(a,settings);
     if(process.env.COLLAB_TEST_VIDEO==='1') await video(a,b,settings);
     const offlineJob=await send('a',offline,'离线测试',{action:'file.inspect',text:'queued'});
     await detail(a,'离线测试','等待同步');

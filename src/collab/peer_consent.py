@@ -11,7 +11,8 @@ import secrets
 import time
 
 from collab import deliveries
-from collab.peer_model import ACTORS, MODEL, digest, exact, identifier, pack, receipt, require
+from collab.peer_model import (ACTORS, AGY, CLAUDE, CODEX, CURSOR, GROK, LINUX_PROJECT, MODEL, PROJECTS, TASK,
+                               digest, exact, identifier, pack, receipt, require)
 from collab.peer_store import _change, _enqueue, _job, _link, _one, _validate, online
 
 LIFETIME = 30 * 60
@@ -53,7 +54,7 @@ def _check_export(store, db, spec):
     return result["manifest"], _validate(store.node, job, result)
 
 
-def _validate_spec(store, db, link, spec):
+def _validate_spec(store, db, link, spec, *, check_runtime=False):
     exact(spec, "kind origin target uid nonce created data")
     identifier(spec["nonce"], "nonce_")
     require(spec["kind"] in KINDS and spec["uid"] == store.node["uid"]
@@ -72,7 +73,15 @@ def _validate_spec(store, db, link, spec):
     paired = bool(json.loads(link["inbound"]) or json.loads(link["outbound"]))
     require(paired == (spec["kind"] == "expand"), "设备的配对状态不符")
     inbound = data["receive" if spec["origin"] == store.id else "send"]
-    require(not set(inbound).intersection(MODEL) or store.node["cursor"], "接单设备未配置 Cursor")
+    require(not set(inbound).intersection((CURSOR, TASK, LINUX_PROJECT)) or store.node["cursor"],
+            "接单设备未配置 Cursor")
+    # Test readiness while proposing a grant and again in the worker. A missing binary
+    # after a vote must not interrupt replication of that decision.
+    if not check_runtime:
+        return
+    for action in set(inbound).intersection(PROJECTS):
+        from collab import peer_worker
+        require(peer_worker.supports(store, action), "接单设备未启用对应 Agent 或不支持隔离测试")
 
 
 def _insert(db, peer, spec, ready):
@@ -102,7 +111,7 @@ def request(store, peer, kind, data):
                     "receive": [a for a in data["receive"] if a not in json.loads(link["inbound"])]}
         spec = dict(kind=kind, origin=store.id, target=peer, uid=store.node["uid"],
                     nonce="nonce_" + secrets.token_hex(16), created=int(time.time()), data=data)
-        _validate_spec(store, db, link, spec)
+        _validate_spec(store, db, link, spec, check_runtime=True)
         old = db.execute("SELECT * FROM permits WHERE peer=? AND kind=? AND origin=? "
                          "AND (state IN ('pending','submitted') AND expires>? OR (kind='export' AND state='approved'))",
                          (peer, kind, store.id, time.time())).fetchall()
@@ -164,7 +173,7 @@ def receive(store, db, link, event):
         require(_fingerprint(spec) == rid and spec.get("origin") == peer, "授权申请编号无效")
         require(not db.execute("SELECT 1 FROM permits WHERE id=?", (rid,)).fetchone(), "重复的授权申请")
         try:
-            _validate_spec(store, db, link, spec)
+            _validate_spec(store, db, link, spec, check_runtime=True)
             require(spec["created"] + LIFETIME > time.time())
             require(_one(db, "SELECT count(*) FROM permits WHERE peer=? AND state IN ('pending','submitted') "
                          "AND expires>?", (peer, time.time()))[0] < 12)
@@ -254,11 +263,17 @@ def pending(store, rid=None):
                 title = "允许添加协作设备？" if row["kind"] == "pair" else "允许扩大设备权限？"
                 labels = {"file.inspect":"文件检查", "cursor.ask":"Cursor 样题", "cursor.task":"Cursor 自定义任务",
                           "video.render":"视频合成", "video.verify":"跨机复验"}
-                for key, direction in (("send", "发起端 → 对端"), ("receive", "对端 → 发起端")):
+                labels.update({CODEX: "Codex", AGY: "agy", GROK: "Cursor Grok", CLAUDE: "Cursor Claude",
+                               LINUX_PROJECT: "Linux Cursor"})
+                for key, direction in (("send", f"{src['label']} → {dest['label']}"),
+                                       ("receive", f"{dest['label']} → {src['label']}")):
                     if data[key]:
                         lines.append(direction + "  " + "、".join(labels[a] for a in data[key]))
-                lines.append("此后这些能力可自动执行。" + ("Cursor 会使用模型额度。" if
-                             set(data["send"] + data["receive"]).intersection(MODEL) else ""))
+                requested = set(data["send"] + data["receive"])
+                if requested.intersection(PROJECTS):
+                    lines.extend(["多文件任务可在独立副本增删改文件，在离线环境隔离运行 Python unittest 和 Node 测试。",
+                                  "测试文件只读，模型会收到随单内容。导出交付仍须另行授权。"])
+                lines.append("此后这些能力可自动执行。" + ("会消耗模型额度。" if requested.intersection(MODEL) else ""))
             lines.append("任一端确认一次即生效。请核对设备和范围。")
             return dict(id=row["id"], title=title, body="\n".join(lines), expires=row["expires"])
 

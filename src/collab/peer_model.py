@@ -18,9 +18,19 @@ CURSOR = "cursor.ask"
 TASK = "cursor.task"
 RENDER = "video.render"
 VERIFY = "video.verify"
-MODEL = (CURSOR, TASK)
+# A permission identifies one destination executor. In particular, the original
+# cursor.task grant must never confer permission to spend on any named Mac model.
+CODEX = "codex.project"
+AGY = "agy.project"
+GROK = "cursor-grok.project"
+CLAUDE = "cursor-claude.project"
+MAC_TASKS = {CODEX: "codex", AGY: "agy", GROK: "cursor-grok", CLAUDE: "cursor-claude"}
+LINUX_PROJECT = "cursor.project"
+PROJECTS = (LINUX_PROJECT, *MAC_TASKS)
+TASKS = (TASK, *PROJECTS)
+MODEL = (CURSOR, *TASKS)
 VIDEO = (RENDER, VERIFY)
-ACTORS = {FILE: "file-check", CURSOR: "cursor-cli", TASK: "cursor-cli",
+ACTORS = {FILE: "file-check", CURSOR: "cursor-cli", TASK: "cursor-cli", LINUX_PROJECT: "cursor-cli", **MAC_TASKS,
           RENDER: "video-cpu", VERIFY: "video-cpu"}
 MAX_INPUT = 512 * 1024
 MAX_OUTPUT = 32 * 1024
@@ -74,6 +84,9 @@ def decode(value, limit=MAX_INPUT):
 def check_data(action, data):
     if action == CURSOR:
         require(not data, "只读样题不接受文件和提示词")
+    elif action in PROJECTS:
+        from collab.peer_project import parse
+        parse(data)
     elif action == TASK:
         from collab.peer_tasks import parse
         parse(data)
@@ -89,6 +102,7 @@ def _sender(agent):
 
 def make_plan(uid, origin, target, subject, action, data, call=None, *, sender=None):
     require(isinstance(action, str) and action in ACTORS, "未开放此动作")
+    require(action not in PROJECTS or sender is not None, "多文件任务须由已锁定的 Agent 派发")
     require(isinstance(data, bytes) and len(data) <= MAX_INPUT, "附件上限 512 KiB")
     check_data(action, data)
     plan = dict(project_uid=uid, origin=origin, target=target, agent=ACTORS[action],
@@ -114,6 +128,7 @@ def check_plan(plan, uid, origin, target, allowed, data):
     exact(plan, keys)
     action = plan["action"]
     require(isinstance(action, str) and action in ACTORS and action in allowed, "设备未授权此动作")
+    require(action not in PROJECTS or plan["version"] == 3, "缺少发单 Agent")
     require(plan["project_uid"] == uid and plan["origin"] == origin and plan["target"] == target
             and plan["agent"] == ACTORS[action] and type(plan["version"]) is int and plan["version"] in (1, 2, 3),
             "项目、身份、执行器或版本不符")
@@ -170,6 +185,9 @@ def verify_result(plan, data, result):
     if plan["action"] in VIDEO:
         from collab.peer_video import unpack
         files = unpack(plan, data, result["files"])
+    elif plan["action"] in PROJECTS:
+        from collab import peer_project
+        files = peer_project.unpack(plan, data, result["files"])
     else:
         limit = 52 * 1024 if plan["action"] == TASK else MAX_OUTPUT
         require(len(result["files"]) == 2, "交付文件数量不符")
