@@ -262,7 +262,11 @@ body:not(.collapsed) #hud.narrow-bar #topbar{padding:0 6px 0 9px;gap:3px}
 .pill,.qtab{border-radius:99px}
 .ibtn.on,.pill.on,.qtab.on{color:var(--accent);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent-line);font-weight:600}
 /* 消息流。状态集中在文字标签，只有当前运行和异常需要额外边缘提示。 */
-#feed{flex:1;min-height:0;overflow-y:auto;padding:10px 11px 12px;display:flex;flex-direction:column;gap:8px}
+#feed{flex:1;min-height:0;overflow-y:auto;overflow-anchor:none;padding:10px 11px 12px;display:flex;flex-direction:column;gap:8px}
+.history-more{flex:none;display:block;align-self:center;margin:0 auto;padding:5px 12px;min-height:30px;border:0;border-radius:9px;font:inherit;font-size:12px;color:var(--accent);background:transparent;cursor:pointer}
+.history-more:hover,.history-more:focus-visible{background:var(--card)}
+.history-more[aria-disabled=true]{color:var(--fg2);cursor:progress}
+.peer-scroll>.history-more{margin-bottom:8px}
 #feed,.rbar-list,.mcontent,#qpop,#fpop,.qmodels{scrollbar-width:thin;scrollbar-color:var(--steel) transparent;overscroll-behavior:contain}
 .empty{margin:auto;color:var(--fg3);font-size:13px;text-align:center;line-height:1.6;white-space:pre-line}
 .msg{
@@ -594,14 +598,17 @@ button:enabled:active{transform:scale(.96)}
     document.body.classList.toggle('collapsed', Boolean(flag));
     syncResponsiveLayout();
     // 收起时消息区是 display:none，滚动位置会丢；展开后落到最新一条。
-    // 布局和窗口尺寸可能还要一两帧才稳定，所以下一帧和稍后各补一次。
+    // 窗口尺寸会在下一帧稳定，用户已上翻时不再抢回滚动位置。
     state.deferFeed = Boolean(flag);
-    peerUI?.collapse(Boolean(flag));
     if (wasCollapsed !== Boolean(flag)) {
+      resetMessages();
+      peerUI?.collapse(Boolean(flag));
       if (flag) {
-        if (state.feedLoaded) $('feed').replaceChildren();
-      } else if (state.feedLoaded) {
-        renderMessages(state.allMessages, {scrollToBottom: true});
+        $('feed').replaceChildren();
+        $('recent-bar').replaceChildren();
+        state.recentDeliveries = [];
+      } else {
+        fetchMessages();
       }
       clearInterval(state.miniTimer);
       if (flag) {
@@ -613,8 +620,7 @@ button:enabled:active{transform:scale(.96)}
     if (wasCollapsed && !flag) {
       const toBottom = () => { const feed = $('feed'); feed.scrollTop = feed.scrollHeight; };
       toBottom();
-      requestAnimationFrame(toBottom);
-      setTimeout(toBottom, 260);
+      requestAnimationFrame(() => { if (!state.history.busy && !state.history.through) toBottom(); });
     }
   };
 
@@ -1042,6 +1048,7 @@ button:enabled:active{transform:scale(.96)}
         updateFilterBtn();
         renderPickupBar();
         renderMessages(state.allMessages, { scrollToBottom: true });
+        if (state.history) fetchMessages();
       });
       pNotice.append(pFilter);
       pop.append(pNotice);
@@ -1175,6 +1182,8 @@ button:enabled:active{transform:scale(.96)}
         target = [...$('channels').children].find(b => b.dataset.channel === active.dataset.channel);
       } else if (!target.isConnected && active.dataset.run) {
         target = [...document.querySelectorAll('.peer-item')].find(n=>n.dataset.run===active.dataset.run && n.offsetWidth);
+      } else if (!target.isConnected && active.classList.contains('history-more')) {
+        target = $('feed').querySelector('button:not(.history-more)') || $('feed').querySelector('.history-more');
       } else if (!target.isConnected && id) {
         const current = [...$('feed').querySelectorAll('.msg')].find(m => m.dataset.message === id);
         target = current?.querySelectorAll('button')[index];
@@ -1724,8 +1733,8 @@ button:enabled:active{transform:scale(.96)}
     file.type='file';
     file.accept='video/mp4,.mp4';
     const sources = [];
-    for (const msg of state.allMessages || []) {
-      if (msg.project!==project.id || msg.plan?.action!=='video.render') continue;
+    for (const msg of state.videoSources || state.allMessages || []) {
+      if (!state.videoSources && (msg.project!==project.id || msg.plan?.action!=='video.render')) continue;
       (msg.runs||[]).forEach((run,i)=>{
         if (run.delivery_id) sources.push([refFor(msg,run), msg.subject+' · 第 '+(i+1)+' 轮 · '+run.run_id.slice(-8)]);
       });
@@ -2172,6 +2181,7 @@ button:enabled:active{transform:scale(.96)}
       updateFilterBtn();
       renderPickupBar();
       renderMessages(state.allMessages, { scrollToBottom: true });
+      if (state.history) fetchMessages();
     });
     bar.append(allPill);
     for (const [agent, cnt] of entries) {
@@ -2182,6 +2192,7 @@ button:enabled:active{transform:scale(.96)}
         updateFilterBtn();
         renderPickupBar();
         renderMessages(state.allMessages, { scrollToBottom: true });
+        if (state.history) fetchMessages();
       });
       bar.append(p);
     }
@@ -2224,9 +2235,19 @@ button:enabled:active{transform:scale(.96)}
       const rActs = el('div', 'rbar-acts');
       const bView = el('button', 'cbtn', '详情');
       bView.type = 'button';
-      bView.addEventListener('click', () => {
-        const matched = state.allMessages.find(x => x.id === d.id);
-        openDeliveryDrawer(matched || d, d.run_id || null);
+      bView.addEventListener('click', async () => {
+        let matched = state.allMessages.find(x => x.id === d.id);
+        if (!matched) {
+          const p = new URLSearchParams({history:'item', item:d.id});
+          if (!isAllProjects()) p.set('project', state.project);
+          try {
+            const result = await sceneRequest('/api/messages?' + p);
+            if (!bView.isConnected || state.deferFeed) return;
+            matched = result.messages.find(x => x.id === d.id);
+          } catch {}
+        }
+        if (!matched) { bView.textContent = '重试'; return; }
+        openDeliveryDrawer(matched, d.run_id || null);
       });
       const bCopy = el('button', 'cbtn', '口令');
       bCopy.type = 'button';
@@ -2333,6 +2354,114 @@ button:enabled:active{transform:scale(.96)}
     return error;
   }
 
+  // Both timelines load older *cards*, not individual messages. No observer on an empty list:
+  // it would keep fetching history without any action from the user.
+  function historyPager(load) {
+    let page = {}, generation = 0, busy = false, failed = false, control;
+    const key = node => node.dataset.message || node.dataset.historyKey;
+    const cards = box => [...box.querySelectorAll(':scope > .msg, :scope > .peer-item, :scope > .peer-list > .peer-item')];
+    function label() {
+      if (!control) return;
+      control.textContent = busy ? '正在加载…' : failed ? '加载失败，点击重试' : '加载更早的 ' + page.count + ' 条';
+      control.setAttribute('aria-disabled', String(busy));
+    }
+    async function more() {
+      if (!page.next || busy || state.deferFeed) return;
+      const request = generation;
+      busy = true;
+      failed = false;
+      label();
+      try { await load(); }
+      catch { if (request === generation) failed = true; }
+      finally {
+        if (request === generation) {
+          busy = false;
+          label();
+        }
+      }
+    }
+    return {
+      get busy() { return busy; },
+      get more() { return !!page.next; },
+      get through() { return page.through || ''; },
+      get order() { return page.order; },
+      reset() {
+        generation++;
+        page = {};
+        control = null;
+        busy = failed = false;
+      },
+      params(params, older, compact = false) {
+        params.set('history', compact ? 'compact' : older ? 'older' : 'week');
+        const after = older ? page.next : page.through;
+        if (!compact && after) params.set('cursor', after);
+      },
+      accept(data, older) {
+        const previous = page;
+        page = {...data, through: data?.through || previous.through};
+        if (older) {
+          page.order = [...new Set([...(data?.order || []), ...(previous.order || [])])];
+        }
+      },
+      capture(box) {
+        if (!box || !box.clientHeight) return null;
+        const top = box.getBoundingClientRect().top;
+        const node = cards(box).find(n => n.getBoundingClientRect().bottom > top);
+        if (!node) return null;
+        const id = key(node), offset = node.getBoundingClientRect().top - top, y = box.scrollTop;
+        return target => {
+          const next = cards(target).find(n => key(n) === id);
+          if (next) target.scrollTop += next.getBoundingClientRect().top - target.getBoundingClientRect().top - offset;
+          else target.scrollTop = y;
+        };
+      },
+      prefix(box, entries, identify) {
+        if (!busy || !box) return null;
+        const current = cards(box), count = entries.length - current.length;
+        if (!current.length || count <= 0 || current.some((n,i) => key(n) !== identify(entries[count+i]))) return null;
+        return entries.slice(0,count);
+      },
+      insert(box) {
+        control = null;
+        if (!page.next) return;
+        control = el('button','history-more');
+        control.type = 'button';
+        control.title = '向上滚动或点击加载更早的工单';
+        control.setAttribute('aria-live','polite');
+        control.onclick = more;
+        label();
+        box.prepend(control);
+      },
+      listen(box) {
+        let last = box.scrollTop;
+        box.onscroll = () => {
+          const y = Math.max(0, box.scrollTop);
+          if (y < last && y <= 24 && !failed && box.clientHeight) more();
+          last = y;
+        };
+        box.onwheel = event => {
+          if (!event.ctrlKey && event.deltaY < 0 && box.scrollTop <= 24 && !failed) more();
+        };
+        box.onkeydown = event => {
+          if (box.scrollTop <= 24 && ['PageUp', 'ArrowUp', 'Home'].includes(event.key)) more();
+        };
+      }
+    };
+  }
+
+  function resetMessages() {
+    state.msgSeq++;
+    state.history.reset();
+    state.feedKey = state.feedTag = null;
+    state.pinBottom = true;
+    state.openThreads.clear();
+    state.allMessages = [];
+    state.peerMix = null;
+    state.videoSources = null;
+    state.historyScope = null;
+  }
+  state.history = historyPager(() => fetchMessages(false, true));
+
   // 只跟随同项目内明确的引用。被筛掉的父消息、坏引用和循环不能让消息消失。
   function groupMessages(list) {
     const byId = new Map(list.map(m => [m.id, m]));
@@ -2432,6 +2561,9 @@ button:enabled:active{transform:scale(.96)}
         if (st in counts) counts[st]++;
       }
     }
+    if (state.filteredCounts) {
+      for (const key of Object.keys(counts)) counts[key] = state.filteredCounts[key] || 0;
+    }
     const activeRunCnt = counts.running + counts.starting;
     const sum = `待办 ${counts.pending} · 运行 ${activeRunCnt} · 完成 ${counts.done} · 出错 ${counts.error}${counts.cancelling ? ` · 已请求中止 ${counts.cancelling}` : ''}${counts.cancelled ? ` · 已中止 ${counts.cancelled}` : ''}`;
     $('stats').textContent = sum;
@@ -2463,6 +2595,7 @@ button:enabled:active{transform:scale(.96)}
         if (as > bs) latestCall = m;
       }
     }
+    if (state.latestCall) latestCall = state.latestCall;
     const latestSt = latestCall ? String(latestCall.state || latestCall.status || '').toLowerCase() : '';
     const nextState = (latestSt === 'error' && !latestCall.accepted_partial) ? 'state-err'
       : (latestSt === 'running' || latestSt === 'starting') ? 'state-busy'
@@ -2479,7 +2612,10 @@ button:enabled:active{transform:scale(.96)}
         : 'COLLAB · 暂无工单') + '\n双击收起/展开';
     }
 
-    if (state.deferFeed) return;
+    if (state.deferFeed || state.peerTab) {
+      if (state.history && $('feed').childElementCount) $('feed').replaceChildren();
+      return;
+    }
     const visibleList = state.pickupFromFilter
       ? matches.filter(m => m.kind === 'call' && m.from === state.pickupFromFilter &&
           (m.pending_count>0 || m.delivery_state === 'awaiting_pickup'))
@@ -2504,24 +2640,32 @@ button:enabled:active{transform:scale(.96)}
       threads.sort((a,b)=>a.dispatch-b.dispatch);
     }
     const feed = $('feed');
-    const keepBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 28;
-    feed.replaceChildren();
-    if (mix?.more && peerRows.length) {
-      const older=el('button','peer-pager','查看更早的跨设备工单');
-      older.type='button'; older.onclick=mix.open;
-      feed.append(older);
+    const past = state.history;
+    if (past?.order && (!state.viewer || state.pickupFromFilter)) {
+      const order = new Map(past.order.map((key,i)=>[key,i]));
+      const index = t => order.get(t.peer ? 'p:'+t.peer.ref.origin+'/'+t.peer.ref.call_id : 'l:'+t.root.id) ?? 0;
+      threads.sort((a,b)=>index(a)-index(b));
     }
+    const keepBottom = !past?.busy && feed.scrollHeight - feed.scrollTop - feed.clientHeight < 28;
+    const anchor = !scrollToBottom && !keepBottom && past?.capture(feed);
+    // A clean history prepend must not rebuild the open Call cards below it.
+    const prefix = !state.viewer && past?.prefix(feed, threads, t=>t.peer
+      ? t.peer.ref.origin+'/'+t.peer.ref.call_id : t.root.id);
+    const target = prefix ? document.createDocumentFragment() : feed;
+    if (prefix) feed.querySelector('.history-more')?.remove();
+    else feed.replaceChildren();
     if (!threads.length) {
       const filtered = state.pickupFromFilter || state.viewer || Object.values(state.filters || {}).some(Boolean);
-      feed.append(el('div', 'empty', filtered ? '没有符合筛选条件的消息' : '暂无协作消息'));
+      feed.append(el('div', 'empty', past?.more ? (filtered ? '近 7 天没有符合条件的消息' : '近 7 天暂无消息')
+        : filtered ? '没有符合筛选条件的消息' : '暂无协作消息'));
     }
 
     const now = Date.now();
     const laneName = { received: '收到', sent: '发出', other: '项目里其他人的往来' };
     let lastLane = '';
-    for (const thread of threads) {
+    for (const thread of prefix || threads) {
       if (thread.peer) {
-        feed.append(mix.card(thread.peer,true));
+        target.append(mix.card(thread.peer,true));
         continue;
       }
       const m = thread.root;
@@ -2529,8 +2673,10 @@ button:enabled:active{transform:scale(.96)}
         lastLane = m.lane;
         feed.append(el('div', 'lane-h', laneName[m.lane] || m.lane));
       }
-      feed.append(buildCard(m, m.kind === 'call' ? thread : null));
+      target.append(buildCard(m, m.kind === 'call' ? thread : null));
     }
+    if (prefix) feed.prepend(target);
+    past?.insert(feed);
 
     function buildCard(m, thread, parent = null) {
       const kind = String(m.kind || 'call').toLowerCase();
@@ -2808,9 +2954,12 @@ button:enabled:active{transform:scale(.96)}
       return card;
     }
     if (scrollToBottom || keepBottom) feed.scrollTop = feed.scrollHeight;
+    else if (anchor) anchor(feed);
+    else if (past?.busy) feed.scrollTop = feed.scrollHeight;
+    past?.listen(feed);
     // 强制到底时下一帧再钉一次：卡片高度可能在首帧之后才稳定（字体、头像、窄宽布局切换）
     if (scrollToBottom && typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => { feed.scrollTop = feed.scrollHeight; });
+      requestAnimationFrame(() => { if (!past?.busy && !past?.through) feed.scrollTop = feed.scrollHeight; });
     }
   }
 
@@ -2980,13 +3129,8 @@ button:enabled:active{transform:scale(.96)}
         }
         const {createPeers} = await peerBundle;
         if (!peerUI) peerUI = createPeers({$,el,svgEl,sceneButton,field,choices,sceneRequest,sizeLabel,
-                                           fileList,openModal,closeModal,state,frameViewer,frameTable,watchedDeliveries,
-                                           refreshMixed:()=>{
-                                             if(!isAllProjects() || state.deferFeed || !state.feedLoaded) return;
-                                             const restore=$('feed').contains(document.activeElement)?rememberFocus():null;
-                                             renderMessages(state.allMessages);
-                                             restore?.();
-                                           }});
+                                           fileList,openModal,closeModal,state,frameViewer,frameTable,
+                                           historyPager, refreshLocal:()=>fetchMessages()});
       }
       if (project === state.peerProject) await peerUI.sync(project);
     } catch {
@@ -3008,7 +3152,7 @@ button:enabled:active{transform:scale(.96)}
       state.peerHome=data.peer_project||null;
       state.peerAttention = Number(data.peer_attention) || 0;
       fillProjectControls();
-      syncPeerProject(data.peer_project);
+      await syncPeerProject(data.peer_project);
       const active=state.projects.find(p=>p.id===state.project);
       if (active?.scene?.enabled_groups?.length && !state.scenesLoading &&
           (refreshTools || (!state.scenesLoaded && !state.scenesError))) await fetchScenes();
@@ -3396,19 +3540,30 @@ button:enabled:active{transform:scale(.96)}
     fetchScenes().then(() => { if (box.isConnected) sceneEditor.refreshFromCatalog(); });
   }
 
-  async function fetchMessages(poll = false) {
-    const seq = ++state.msgSeq;
+  async function fetchMessages(poll = false, older = false) {
+    const past = state.history;
     const reqProj = state.project || 'default';
     const reqViewer = state.viewer || '';
-    // 项目和视角仍由服务端限定。保留项目内的完整引用，按条件选中消息后再展示其上下文。
+    const compact = !!(state.deferFeed || state.peerTab);
+    const mixed = reqProj === ALL_PROJECTS && !reqViewer && !state.pickupFromFilter &&
+      (!state.filters.kind || state.filters.kind==='call') && peerUI && state.peerProject;
+    const scope = JSON.stringify([reqProj,reqViewer,state.filters,state.pickupFromFilter,mixed,compact]);
+    if (state.historyScope !== scope) {
+      if (older) return;
+      resetMessages();
+      state.historyScope = scope;
+    } else if (past.busy && !older && poll) return;
+    if (older && (compact || !past.more)) return;
+    const seq = ++state.msgSeq;
     const p = new URLSearchParams();
-    // 全部项目视图不带 project 参数，服务端返回所有项目的留言
     if (reqProj !== ALL_PROJECTS) p.set('project', reqProj);
     if (reqViewer) p.set('viewer', reqViewer);
+    if (mixed) p.set('mixed', mixed);
+    if (state.pickupFromFilter) p.set('pickup', state.pickupFromFilter);
+    for (const [key, value] of Object.entries(state.filters)) if (value) p.set(key, value);
+    past.params(p, older, compact);
     try {
-      // Only background polls can reuse a successful render of the same view.
-      const viewKey = JSON.stringify([reqProj, reqViewer, state.filters, state.pickupFromFilter,
-        state.projSig, new Date().toDateString()]);
+      const viewKey = JSON.stringify([scope, past.through, state.projSig, new Date().toDateString()]);
       const reuse = poll && !state.pinBottom && state.feedKey === viewKey && state.feedTag;
       const r = await fetch(`/api/messages?${p}`, reuse ? {headers: {'If-None-Match': state.feedTag}} : {});
       if (reuse && r.status === 304) {
@@ -3424,19 +3579,22 @@ button:enabled:active{transform:scale(.96)}
       if (seq !== state.msgSeq || reqProj !== (state.project || 'default') || reqViewer !== (state.viewer || '')) return;
       if (Array.isArray(data.agents)) state.recipients = new Set(data.agents);
       state.pickupCountsByFrom = (data.pickup_counts_by_from && typeof data.pickup_counts_by_from === 'object') ? data.pickup_counts_by_from : {};
-      const list = Array.isArray(data) ? data : (data.messages || data.items || []);
-      if (Object.values(state.filters).some(Boolean)) {
-        state.pickupCountsByFrom = {};
-        for (const msg of list) {
-          if (msg.kind === 'call' && (msg.pending_count>0 || msg.delivery_state==='awaiting_pickup') && matchesFilter(msg)) {
-            state.pickupCountsByFrom[msg.from] = (state.pickupCountsByFrom[msg.from] || 0) + (msg.pending_count||1);
-          }
-        }
+      if (compact !== !!(state.deferFeed || state.peerTab)) return;
+      const rows = Array.isArray(data) ? data : (data.messages || data.items || []);
+      const list = older ? [...new Map([...rows,...state.allMessages].map(m=>[m.id,m])).values()] : rows;
+      past.accept(data.history, older);
+      state.filteredCounts = data.filtered_counts;
+      state.latestCall = data.latest_call;
+      state.peerMix = data.peer ? peerUI.mixed(data.peer, older) : null;
+      state.deliveryCounts = data.delivery_counts || {};
+      if (!older && !compact) {
+        state.recentDeliveries = data.recent_deliveries || [];
+        state.videoSources = data.video_sources || null;
+        renderRecentBar();
       }
-      state.deliveryCounts = (data.delivery_counts && typeof data.delivery_counts === 'object') ? data.delivery_counts : {};
-      state.recentDeliveries = Array.isArray(data.recent_deliveries) ? data.recent_deliveries : [];
+      const previousPickup = state.pickupFromFilter;
       renderPickupBar();
-      renderRecentBar();
+      if (state.pickupFromFilter !== previousPickup) return fetchMessages();
       if (state.channels.length) renderChannels(state.channels);
       // 切换项目后的第一次渲染固定落在最新一条；之后的轮询保持用户当前位置
       const pin = state.pinBottom;
@@ -3444,8 +3602,8 @@ button:enabled:active{transform:scale(.96)}
       const restore = $('feed').contains(document.activeElement) ? rememberFocus() : null;
       renderMessages(list, { scrollToBottom: pin });
       state.feedLoaded = true;
-      state.feedKey = viewKey;
-      state.feedTag = r.headers.get('ETag');
+      state.feedKey = older ? null : viewKey;
+      state.feedTag = older ? null : r.headers.get('ETag');
       const waiting=$('modal').classList.contains('open') && $('mcontent').querySelector('[data-waiting-call]');
       if(waiting) {
         const msg=list.find(m=>m.id===waiting.dataset.waitingCall);
@@ -3455,14 +3613,15 @@ button:enabled:active{transform:scale(.96)}
       restore?.();
       $('feed').removeAttribute('aria-busy');
       $('sync-error').hidden = true;
-    } catch {
+    } catch (err) {
       if (seq !== state.msgSeq || reqProj !== state.project || reqViewer !== state.viewer) return;
       state.feedKey = null;
+      if (older) throw err;
       state.miniItems = [];
       $('mini-summary').title = '同步失败';
       $('mini-summary').textContent = '同步失败';
       $('feed').removeAttribute('aria-busy');
-      $('sync-error').hidden = !$('feed').querySelector('.msg');
+      $('sync-error').hidden = !$('feed').querySelector('.msg,.peer-item,.history-more');
       if ($('sync-error').hidden) {
         $('feed').replaceChildren(el('div','empty','消息加载失败，稍后自动重试'));
         $('stats').textContent = '等待同步';
@@ -3485,7 +3644,7 @@ button:enabled:active{transform:scale(.96)}
     const seq = ++state.pulseSeq;
     const reqProj = state.project || 'default';
     try {
-      const r = await fetch(reqProj === ALL_PROJECTS ? '/api/inbox-pulse' : `/api/inbox-pulse?project=${encodeURIComponent(reqProj)}`);
+      const r = await fetch(reqProj === ALL_PROJECTS ? '/api/inbox-pulse?compact=1' : `/api/inbox-pulse?project=${encodeURIComponent(reqProj)}&compact=1`);
       if (!r.ok) throw new Error(r.status);
       const p = await r.json();
       if (seq !== state.pulseSeq || reqProj !== (state.project || 'default')) return;
@@ -3510,8 +3669,13 @@ button:enabled:active{transform:scale(.96)}
       schedulePoll();
       return;
     }
+    if (manual) {
+      resetMessages();
+      peerUI?.reset();
+    }
     if (state.refreshing) {
       state.refreshQueued = true;
+      state.queuedManual ||= manual;
       return;
     }
     clearTimeout(state.pollTimer);
@@ -3529,7 +3693,9 @@ button:enabled:active{transform:scale(.96)}
       state.refreshing = false;
       if (state.refreshQueued) {
         state.refreshQueued = false;
-        refreshAll(false);
+        const nextManual = state.queuedManual;
+        state.queuedManual = false;
+        refreshAll(nextManual);
       } else {
         schedulePoll();
       }

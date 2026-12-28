@@ -2,7 +2,7 @@
 import {workUI} from './peer_work.js';
 
 export function createPeers({$, el, svgEl, sceneButton: button, field, choices, sceneRequest: request,
-                             sizeLabel, fileList, openModal, closeModal, state, frameViewer, frameTable, refreshMixed}) {
+                             sizeLabel, fileList, openModal, closeModal, state, frameViewer, frameTable, historyPager, refreshLocal}) {
   const bar = $('peer-bar'), feed = $('peer-feed');
   const actions = {'cursor.task':'Cursor 任务','video.render':'合成样片','video.verify':'独立复验',
                    'file.inspect':'文件检查','cursor.ask':'Cursor 只读测试'};
@@ -37,12 +37,16 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
   const cross = button('跨设备', ()=>switchTo(true), 'peer-tab');
   local.setAttribute('aria-controls','feed');
   cross.setAttribute('aria-controls','peer-feed');
-  let project=null, snapshot=null, crossTab=true, todo=false, pages=[null], signature='', requestNo=0;
+  let project=null, snapshot=null, crossTab=true, todo=false, signature='', requestNo=0;
   let detailView=null, serial=0, filters={}, context=null, pinLatest=true;
   const combined=()=>context==='*';
   const activeScope=()=>context===state.project && (project===context || (combined()&&state.peerHome===project));
   const projectTitle=()=>state.projects.find(p=>p.id===project)?.name || project;
-  const newest=()=>{pinLatest=true;};
+  const past = historyPager(()=>sync(project,true));
+  function reset() {
+    requestNo++; past.reset();
+    signature=''; pinLatest=true; snapshot=null;
+  }
 
   function icon(type) {
     const big = type === 'nodes';
@@ -59,17 +63,20 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
   }
   function switchTo(flag) {
     crossTab=flag;
-    signature=''; newest();
+    reset();
     if(project&&!combined()) try {localStorage.setItem('collab-peer-tab-'+project,flag?'cross':'local');} catch {}
     local.setAttribute('aria-pressed',String(!flag));
     cross.setAttribute('aria-pressed',String(flag));
     $('hud').classList.toggle('peer-view',flag && !!project);
     feed.hidden=!flag || !project;
-    if (project) sync(project);
+    state.peerTab=!feed.hidden;
+    state.msgSeq++;
+    if (flag && project) sync(project);
+    else { feed.replaceChildren(); state.pinBottom=true; refreshLocal(); }
   }
   function collapse(flag) {
     if (flag) {
-      requestNo++; serial++; signature=''; snapshot=null; detailView=null;state.peerMix=null;newest();
+      reset(); serial++; detailView=null;state.peerMix=null;
       feed.replaceChildren();
     } else if (project) sync(project);
   }
@@ -77,22 +84,21 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     if (!active || active!==project || !activeScope()) throw new Error('项目已切换，请重新核对');
     return request('/api/peer',{op, project:active, ...data});
   }
-  function changePage(before, back=false) {
-    if (back) pages.pop();
-    else if (before) pages.push(before);
-    else pages=[null];
-    newest();
-    sync(project);
+  function mixed(data, older) {
+    const old=older ? state.peerMix?.jobs || [] : [];
+    const jobs=[...new Map([...old,...data.jobs].map(job=>[job.ref.origin+'/'+job.ref.call_id,job])).values()];
+    snapshot={...data,jobs};
+    checkDetail(snapshot);
+    return {jobs,card:jobCard};
   }
-  async function sync(next) {
-    const n=++requestNo;
-    if (next!==project || context!==state.project) {
-      const hadMix=state.peerMix;
-      context=state.project; state.peerMix=null; newest();
+  async function sync(next, older=false) {
+    const changed=next!==project || context!==state.project;
+    if (changed) {
+      reset();
+      context=state.project; state.peerMix=null;
       local.textContent=combined()?'全部消息':'本机消息';
-      if(hadMix && combined() && !next) refreshMixed();
       if ($('mcontent').querySelector('.peer-sheet')) closeModal();
-      project=next; pages=[null]; todo=false; filters={}; signature=''; snapshot=null; serial++; detailView=null;
+      project=next; todo=false; filters={}; serial++; detailView=null;
       feed.replaceChildren();
       if (project) {
         if(combined()) crossTab=false;
@@ -106,47 +112,51 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
       local.setAttribute('aria-pressed',String(!crossTab));
       cross.setAttribute('aria-pressed',String(crossTab));
       feed.hidden=!project || !crossTab;
+      state.peerTab=!feed.hidden;
     }
-    if (!project || state.deferFeed) return;
-    const mixed=combined()&&!crossTab;
-    const qs=new URLSearchParams({project, grouped:'1', ...(mixed?{}:filters)});
-    if (!mixed && todo) qs.set('todo','1');
-    if (!mixed && pages.length>1) qs.set('before',pages[pages.length-1]);
+    cross.textContent='跨设备'+(state.peerAttention?' · '+state.peerAttention:'');
+    if (!project || !crossTab || state.deferFeed || (past.busy && !older)) return;
+    const n=++requestNo;
+    const qs=new URLSearchParams({project,grouped:'1',...filters});
+    if (todo) qs.set('todo','1');
+    past.params(qs,older);
     try {
       const data=await request('/api/peer?'+qs);
       if (n!==requestNo || state.deferFeed || !activeScope()) return;
+      if (older) {
+        data.jobs=[...new Map([...(snapshot?.jobs||[]),...data.jobs].map(j=>[j.ref.origin+'/'+j.ref.call_id,j])).values()];
+      }
+      past.accept(data.history,older);
       snapshot=data;
       state.peerAttention=data.attention;
       cross.textContent='跨设备'+(data.attention?' · '+data.attention:'');
-      const sig=JSON.stringify([mixed,projectTitle(),new Date().toDateString(),qs.toString(), data.node, data.worker, data.jobs, data.more, data.attention, data.approvals,
-        data.peers.map(({last_seen,...p})=>p)]);
-      if (sig!==signature) {
+      const sig=JSON.stringify([projectTitle(),new Date().toDateString(),data.node,data.worker,data.jobs,
+        data.history.next,data.history.count,data.attention,data.approvals,data.peers.map(({last_seen,...p})=>p)]);
+      if (sig!==signature || older) {
         signature=sig;
-        if(mixed) {
-          feed.replaceChildren();
-          state.peerMix={jobs:data.jobs.slice().reverse(),card:jobCard,more:data.more,open:()=>{
-            pages=[null,data.more]; filters={}; todo=false;
-            switchTo(true);
-          }};
-          refreshMixed();
-        } else render(data);
+        render(data);
       }
-      if (detailView?.root.isConnected && !detailView.busy) {
-        const view=detailView;
-        const job=data.jobs.find(j=>j.ref.origin===view.ref.origin && j.ref.run_id===view.ref.run_id);
-        const online=getPeer(view.peer)?.online;
-        if ((job && job.updated!==view.updated) || online!==view.online || (!job && view.pending)) {
-          if (view.dirty) {
-            if (!view.update.textContent) view.update.textContent='设备或工单状态已变化，请重新核对此轮。';
-            view.refresh.hidden=false;
-          } else showDetail(view.ref,view.root);
-        }
-      } else if (!detailView?.root.isConnected) detailView=null;
+      checkDetail(data);
     } catch (err) {
       if (n!==requestNo) return;
-      signature=''; snapshot=null;
-      feed.replaceChildren(el('p','scene-warn', '设备队列暂不可用，正在重试。'));
+      if (older) throw err;
+      signature='';
+      if (!feed.querySelector('.peer-scroll')) feed.replaceChildren(el('p','scene-warn','设备队列暂不可用，正在重试。'));
+      else if (!feed.querySelector('.scene-warn')) feed.prepend(el('p','scene-warn','设备队列暂不可用，正在重试。'));
     }
+  }
+  function checkDetail(data) {
+    if (detailView?.root.isConnected && !detailView.busy) {
+      const view=detailView;
+      const job=data.jobs.find(j=>j.ref.origin===view.ref.origin && j.ref.run_id===view.ref.run_id);
+      const online=getPeer(view.peer)?.online;
+      if ((job && job.updated!==view.updated) || online!==view.online || (!job && view.pending)) {
+        if (view.dirty) {
+          if (!view.update.textContent) view.update.textContent='设备或工单状态已变化，请重新核对此轮。';
+          view.refresh.hidden=false;
+        } else showDetail(view.ref,view.root);
+      }
+    } else if (!detailView?.root.isConnected) detailView=null;
   }
   function devicePanel(data) {
     const panel=el('details','peer-devices');
@@ -226,7 +236,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
   }
   function applyFilters(values) {
     filters=Object.fromEntries(Object.entries(values).filter(([,v])=>v));
-    pages=[null]; newest();
+    reset();
     sync(project);
   }
   function findJobs(data) {
@@ -258,6 +268,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     const b=el('button','peer-item'+(mixed?' peer-mixed':'')), a=el('span','peer-row'), desc=el('span','peer-sub');
     b.type='button'; b.dataset.run=j.ref.run_id;
     b.dataset.call=j.ref.call_id; b.dataset.sent=String(j.created); b.dataset.project=project;
+    b.dataset.historyKey=j.ref.origin+'/'+j.ref.call_id;
     const time=el('time','peer-time',listTime(j.created));
     time.dateTime=new Date(j.created*1000).toISOString();
     if(mixed) {
@@ -278,15 +289,13 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     const top=devicePanel(data), filter=el('div','peer-filter'), tabs=el('div');
     const focused=feed.contains(document.activeElement) ? document.activeElement : null;
     const old=feed.querySelector('.peer-scroll');
-    const scroll=old?.scrollTop||0;
-    const stay=pinLatest || !old || old.scrollHeight-old.clientHeight-scroll<28;
-    const anchor=!stay && [...old.querySelectorAll('.peer-item')].find(n=>n.offsetTop+n.offsetHeight>scroll);
-    const offset=anchor ? anchor.offsetTop-scroll : 0;
+    const stay=pinLatest || !old || (!past.busy && old.scrollHeight-old.clientHeight-old.scrollTop<28);
+    const anchor=!stay && past.capture(old);
     pinLatest=false;
     for (const [flag,name] of [[false,'全部工单'],[true,'待跟进 '+data.attention]]) {
       const b=el('button','',name);
       b.setAttribute('aria-pressed',String(todo===flag));
-      b.onclick=()=>{todo=flag;changePage(null);};
+      b.onclick=()=>{todo=flag;reset();sync(project);};
       b.id=flag?'peer-todo':'peer-all';
       tabs.append(b);
     }
@@ -310,27 +319,38 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
       reset.setAttribute('aria-label','清除查找条件');
       tags.append(el('span','',criteria.join(' · ')),reset);
     }
-    const list=el('div','peer-list');
-    for (const job of data.jobs.slice().reverse()) list.append(jobCard(job));
+    const jobs=data.jobs.slice().reverse();
+    const prefix=past.prefix(old,jobs,j=>j.ref.origin+'/'+j.ref.call_id);
+    const list=prefix ? old.querySelector('.peer-list') : el('div','peer-list');
+    const entries=document.createDocumentFragment();
+    for (const job of prefix||jobs) entries.append(jobCard(job));
+    list.prepend(entries);
     if (!data.jobs.length) {
       const empty=el('div','peer-empty');
       empty.setAttribute('role','status');
-      if (criteria.length) empty.append(el('h3','','没有符合条件的工单'),
+      if (past.more) empty.append(el('h3','',criteria.length?'近 7 天没有符合条件的工单':'近 7 天暂无工单'));
+      else if (criteria.length) empty.append(el('h3','','没有符合条件的工单'),
         el('p','',todo?'试试切换到「全部工单」，或清除查找条件。':'换个关键词或清除查找条件。'));
       else empty.append(el('h3','',todo?'已处理完毕':'还没有跨设备工单'),
                         el('p','',todo?'新待办会自动出现在这里。':data.peers.length?'Agent 发出的跨设备工单会显示在这里。':'还没有配对设备。'));
       list.append(empty);
     }
-    const header=el('div','peer-head'), clip=el('div','peer-scroll');
+    const header=el('div','peer-head'), clip=prefix ? old : el('div','peer-scroll');
     header.append(top,filter,tags);
-    if (data.more) clip.append(button('查看更早的工单',()=>changePage(data.more),'peer-pager'));
-    clip.append(list);
-    if (pages.length>1) clip.append(button('查看更新的工单',()=>changePage(null,true),'peer-pager'));
-    feed.replaceChildren(header,clip);
-    const match=anchor && [...list.children].find(n=>n.dataset.run===anchor.dataset.run);
-    clip.scrollTop=stay ? clip.scrollHeight : match ? match.offsetTop-offset : scroll;
+    if (prefix) {
+      old.querySelector('.history-more')?.remove();
+      feed.querySelector('.peer-head').replaceWith(header);
+    } else {
+      clip.append(list);
+      feed.replaceChildren(header,clip);
+    }
+    past.insert(clip);
+    if (anchor) anchor(clip);
+    else clip.scrollTop=clip.scrollHeight;
+    past.listen(clip);
     if (focused) {
-      const same=focused.dataset.run ? [...list.children].find(n=>n.dataset.run===focused.dataset.run)
+      const same=focused.classList.contains('history-more') ? list.firstElementChild
+        : focused.dataset.run ? [...list.children].find(n=>n.dataset.run===focused.dataset.run)
         : focused.tagName==='SUMMARY' ? top.querySelector('summary') : focused.id ? $(focused.id) : null;
       (same||find).focus({preventScroll:true});
     }
@@ -451,5 +471,5 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     refresh.hidden=!active && !j.video;
     root.append(update,evidence(j),row(refresh,button('返回列表',closeModal)));
   }
-  return {sync, collapse};
+  return {sync, collapse, mixed, reset};
 }

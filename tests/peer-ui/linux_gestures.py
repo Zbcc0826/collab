@@ -161,6 +161,11 @@ def _exercise_title():
     pump(a, b)
     assert peer_worker.work_one(b)
     pump(a, b)
+    from unittest.mock import patch
+    old = int(time.time()) - 9 * 86400
+    for i in range(13):
+        with patch("collab.peer_model.time.time_ns", return_value=(old + i) * 10**9):
+            a.post(b.id, f"往期校验 {i}", FILE, b"sample")
 
     def download():
         for _ in range(80):
@@ -224,6 +229,19 @@ def _exercise_title():
                 raise TimeoutError("Page did not finish loading")
             title = ".brand .title"
             download()
+            count = "document.querySelectorAll('.peer-list .peer-item').length"
+            assert javascript(count) == 1
+            # One visible card cannot scroll. A real upward wheel tick still fetches just ten.
+            move(*point(".peer-item"))
+            for down in (1, 0):
+                assert xtest.XTestFakeButtonEvent(display, 4, down, 0)
+                x11.XFlush(display)
+                step(40)
+            for _ in range(50):
+                if javascript(count) == 11:
+                    break
+                step(55)
+            assert javascript(count) == 11
             check(0, 0)
             start = tuple(app.window.get_position())
             x, y = point(title)
@@ -238,6 +256,8 @@ def _exercise_title():
             double(title)
             check(2, 0)
             assert tuple(app.window.get_position()) == start
+            assert javascript(count) == 1
+            print("PASS: GTK wheel loads 10 earlier cards and title double-click resets the window")
             double("#btn-filter")
             check(2, 0)
             drag()

@@ -60,7 +60,8 @@ printf '%s\n' '{}' | ./bin/collab peer agent --agent codex guide
 
 - 「全部项目 → 全部消息」按派单时间混排本机消息和跨设备工单，标出项目、方向和设备。切到指定 Agent 视角时只显示本机消息。
 - 「跨设备」保留设备、方向、标题和编号筛选，可查看已授权的双向能力。「待跟进」汇总需查收、待验收或需核对的工单，包含 Agent 的待办。
-- 旧单在上，新单在下，打开时定位最新。重发移动同一张卡片，普通回复、查收和验收保留原位。首屏最近 50 张，顶部加载更早的工单。离线补投采用派出时间，请保持设备时钟同步。
+- 旧单在上，新单在下，打开时定位最新。重发移动同一张卡片，普通回复、查收和验收保留原位。首次展示最近 7 天的工单。向上滚到顶部可再加载 10 张，余量不足 10 张时全部展示。也可以点顶部的加载按钮。离线补投采用派出时间，请保持设备时钟同步。
+- 「全部消息」里的本机和跨设备工单共用每批 10 张的名额。回复和重发随所属工单一起出现。后台自动刷新保留已加载的历史和阅读位置，收起再展开、点击刷新或重新加载窗口会回到近 7 天并定位到最新。
 - Linux 双击标题展开或收起。按住标题并移动超过系统阈值才开始拖动。
 
 ## 初次准备
@@ -146,6 +147,8 @@ PYTHONPATH=src python3 -B -m unittest collab.test_peer_actions collab.test_peer_
 ```sh
 node tests/peer-ui/check.cjs webkit
 node tests/peer-ui/check.cjs chromium
+node tests/peer-ui/history.cjs webkit
+node tests/peer-ui/history.cjs chromium
 ```
 
 Linux 原生手势回归需要 GTK 3、WebKitGTK 4.1、PyGObject、Xvfb、xauth、xprop、libXtst、dbus-run-session 和 xfwm4。脚本创建临时用户目录、隔离的 X11 显示器和本地测试服务，检查小屏幕上的标题双击、拖动、轻微抖动、筛选按钮以及收起与展开后的实际窗口尺寸。

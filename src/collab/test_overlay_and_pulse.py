@@ -1242,7 +1242,12 @@ for grip in [NSRect(x: 0, y: 582, width: 430, height: 38),
         self.assertIn("#project.all-proj{", ui_text)
         self.assertIn(".tag.proj-tag{", ui_text)
         # 切换项目（下拉、新建、归档）后第一次渲染要落到最新一条
-        self.assertEqual(ui_text.count("state.pinBottom = true;"), 3)
+        for action in ("state.project = peers ?", "state.project = data.project.id;",
+                       "state.project = 'default';",
+                       "function resetMessages()"):
+            with self.subTest(action=action):
+                block = ui_text.rsplit(action, 1)[1].split("}", 1)[0]
+                self.assertIn("state.pinBottom = true;", block)
         self.assertIn("{ scrollToBottom: pin }", ui_text)
         # '*' 不是合法项目 id，不会与真实项目重名
         with self.assertRaises(ValueError):

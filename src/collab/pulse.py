@@ -66,6 +66,7 @@ def _scan_inbox(
     root: Path,
     agent: str | None,
     project: str | None = None,
+    cached_header: Callable | None = None,
 ) -> tuple[dict[str, dict[str, Any]], int, int, list[str]]:
     """扫描收件箱并生成按相对路径索引的明细快照。
 
@@ -103,7 +104,8 @@ def _scan_inbox(
             try:
                 with schema.registry.public_file(path, "rb") as stream:
                     st = os.fstat(stream.fileno())
-                    raw_bytes = stream.read()
+                    cached = cached_header(path, st) if cached_header else None
+                    raw_bytes = stream.read() if cached is None else b""
             except OSError as exc:
                 errors.append(f"无法读取留言 {rel}: {exc}")
                 continue
@@ -116,7 +118,7 @@ def _scan_inbox(
             recipient = ag
             msg_project = projects.DEFAULT_ID
             try:
-                data = json.loads(raw_bytes.decode("utf-8"))
+                data = cached if cached is not None else json.loads(raw_bytes.decode("utf-8"))
                 if isinstance(data, dict):
                     raw_id = str(data.get("id") or raw_id)
                     kind = str(data.get("kind") or "")
@@ -135,7 +137,7 @@ def _scan_inbox(
                     pending_calls += 1
                 elif status in ("starting", "running"):
                     running_calls += 1
-            sha = _semantic_sha16(data, raw_bytes)
+            sha = cached["_pulse_sha"] if cached is not None else _semantic_sha16(data, raw_bytes)
             active_run_id = (
                 data.get("active_run_id")
                 if isinstance(data, dict) and isinstance(data.get("active_run_id"), str)
@@ -335,6 +337,7 @@ def check_pulse(
     project: str | None = None,
     commit: bool = True,
     now_fn: WallClock = time.time,
+    cached_header: Callable | None = None,
 ) -> dict[str, Any]:
     """检测收件箱变化并计算自适应检查间隔。支持可选按 project 隔离游标。
 
@@ -348,7 +351,9 @@ def check_pulse(
     now = float(now_fn())
 
     def _evaluate(state: dict[str, Any], corrupted: bool) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        entries, pending_calls, running_calls, scan_errors = _scan_inbox(root, agent, project=project)
+        # Only the read-only HUD can reuse inbox metadata. Never advance a baseline from a cache.
+        entries, pending_calls, running_calls, scan_errors = _scan_inbox(
+            root, agent, project=project, cached_header=None if commit else cached_header)
         cursors: dict[str, Any] = state.get("cursors") or {}
         prev_cursor = cursors.get(cursor_key)
         has_prev = isinstance(prev_cursor, dict) and isinstance(prev_cursor.get("entries"), dict)

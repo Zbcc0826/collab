@@ -6,6 +6,8 @@ All notable changes to Collab are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+- 本机、跨设备与混排列表初次显示近 7 天的工单。向上滚到顶部每次加载 10 张更早的卡片。自动轮询保留阅读位置，收起后展开或手动刷新回到最近 7 天。
+
 ## [1.0.0] - 2026-12-28
 
 ### Device collaboration / 跨设备协作

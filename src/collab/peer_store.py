@@ -667,7 +667,7 @@ class Store:
         with self.tx(False) as db:
             return db.execute("SELECT count(*) FROM jobs WHERE "+TODO, (self.id, self.id)).fetchone()[0]
 
-    def dashboard(self, before=None, *, todo=False, grouped=False, device=None, direction=None, query=None):
+    def dashboard(self, before=None, *, todo=False, grouped=False, device=None, direction=None, query=None, window=None):
         with self.tx(False) as db:
             peers = [dict(id=r["id"], label=r["label"], online=online(r), last_seen=r["last_seen"],
                           enabled=bool(r["enabled"]), worker=bool(r["worker"] and online(r)),
@@ -678,8 +678,8 @@ class Store:
             args = (self.id, self.id)
             attention = db.execute("SELECT count(*) FROM jobs WHERE "+TODO, args).fetchone()[0]
             rows = peer_inbox.rows(db, self.id, TODO, before, todo=todo, grouped=grouped,
-                                   device=device, direction=direction, query=query)
-            size = peer_inbox.PAGE_SIZE
+                                   device=device, direction=direction, query=query, window=window)
+            size = peer_inbox.PAGE_SIZE if window is None else len(rows)
             jobs = []
             for row in rows[:size]:
                 item = self._summary(row)
@@ -690,7 +690,8 @@ class Store:
                 "SELECT peer,kind,state FROM permits WHERE state IN ('pending','submitted') "
                 "AND expires>? ORDER BY rowid DESC LIMIT 40", (time.time(),))]
             return dict(node=self.identity(), worker=self.worker_active(), peers=peers, jobs=jobs, approvals=approvals,
-                        attention=attention, more=rows[size-1]["rowid"] if len(rows)>size else None)
+                        attention=attention, more=rows[size-1]["rowid"] if len(rows)>size else None,
+                        **({"history": window.page} if window is not None else {}))
 
     def read_delivery(self, ref, delivery):
         """Export verified files from a specific delivery without acknowledging it."""

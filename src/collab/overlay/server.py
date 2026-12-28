@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 from collab import mail, projects, pulse, registry, runners, schema
 from collab.overlay import data as overlay_data
-from collab.overlay import peer_api, scene_api
+from collab.overlay import history, peer_api, scene_api
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18790
@@ -178,6 +178,7 @@ def make_handler_class(
 ) -> type[BaseHTTPRequestHandler]:
     """构造绑定指定协作工作区的请求处理器。"""
     approvals = scene_api.Approvals()
+    inbox_index = history.InboxIndex()
 
     class OverlayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -465,10 +466,14 @@ def make_handler_class(
                     self._send_bytes(200, mime + "; charset=utf-8", UI_HTML_PATH.with_name(path[1:]).read_bytes())
                     return
                 if path == "/api/peer":
+                    mode = first("history")
+                    if mode and mode not in ("week", "older"):
+                        raise ValueError("页面无效")
                     self._send_json(200, peer_api.dashboard(
                         root, first("project"), first("before"), first("todo") == "1",
                         grouped=first("grouped") == "1", device=first("device"),
-                        direction=first("direction"), query=first("query")))
+                        direction=first("direction"), query=first("query"),
+                        window=history.Window(mode, first("cursor")) if mode else None))
                     return
                 if path.startswith("/assets/"):
                     status_code, content_type, result = _read_safe_asset(
@@ -540,6 +545,10 @@ def make_handler_class(
                     return
 
                 if path == "/api/messages":
+                    window = None
+                    if first("history"):
+                        window = history.Window(first("history"), first("cursor"), index=inbox_index,
+                                                mixed=first("mixed"), pickup=first("pickup"), item=first("item"))
                     payload = overlay_data.build_messages_payload(
                         root,
                         to=first("to"),
@@ -548,6 +557,7 @@ def make_handler_class(
                         status=first("status"),
                         project=first("project"),
                         viewer=first("viewer"),
+                        window=window,
                     )
                     # Validate the exact response after permissions and filters have been applied.
                     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -610,6 +620,7 @@ def make_handler_class(
                         root,
                         daily_cache_path=daily_cache_path,
                         probe_codex=probe,
+                        inbox_index=inbox_index,
                     )
                     self._send_json(200, payload)
                     return
@@ -625,8 +636,12 @@ def make_handler_class(
                         agent=first("agent"),
                         project=first("project"),
                         commit=False,
+                        cached_header=inbox_index.pulse_header,
                     )
-                    payload = dict(payload, workspace=str(root))
+                    if first("compact") == "1":
+                        payload = {key: payload[key] for key in ("ok", "message", "next_interval_human") if key in payload}
+                    else:
+                        payload = dict(payload, workspace=str(root))
                     self._send_json(200, payload)
                     return
 

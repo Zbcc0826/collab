@@ -9,7 +9,6 @@
 .peer-head,.peer-scroll{min-height:0;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain}
 .peer-head{flex:none;max-height:60%;padding:10px 12px 0}
 .peer-scroll{flex:1;position:relative;padding:2px 12px 12px;overflow-anchor:none}
-.peer-pager{display:block;margin:6px auto 9px;border:0;background:var(--card);color:var(--accent);font:inherit;cursor:pointer;border-radius:9px;padding:7px 12px}
 .peer-mixed{flex:none}
 .peer-context{display:flex;align-items:center;gap:7px;min-width:0;font-size:11.5px;color:var(--fg3)}
 .peer-kind{flex:none;font-weight:550;color:var(--indigo)}

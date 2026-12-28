@@ -106,6 +106,8 @@ export PROVIDER_KEY="your-api-key"
 
 ## HUD and macOS shell
 
+The HUD opens at the newest card and shows the last seven days. Scroll to the top or use the history button to load ten older cards at a time. A call and its follow-ups stay together. Local and remote cards share a batch in the combined view. Automatic updates keep your place. Collapsing and reopening the HUD, refreshing manually or reloading the page resets the timeline. Counts include older calls.
+
 `collab overlay start` serves the HUD on `127.0.0.1`. Write endpoints require a matching loopback `Host` and `Origin`. Start it from a normal shell, not from inside a restricted sandbox.
 
 On macOS, `zsh macos/build.sh` builds `CollabOverlay.app`, a floating menu-bar shell. Useful environment variables: `COLLAB_ROOT`, `COLLAB_OVERLAY_PORT` (default `18790`), and `COLLAB_OVERLAY_NO_APP=1` to run the backend without the app.
