@@ -117,6 +117,8 @@ def cmd_post_call(args: argparse.Namespace) -> int:
         call["mode"] = args.mode
     if args.model is not None:
         call["model"] = args.model
+    if args.max_tokens is not None:
+        call["max_tokens"] = args.max_tokens
     if getattr(args, "dispatch_mode", None):
         call["dispatch_mode"] = args.dispatch_mode
     options = scene_cli.intent_args(root, args, call)
@@ -1235,6 +1237,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=tuple(sorted(set(schema.AGY_MODES) | set(schema.CURSOR_MODES))),
         help="agy: plan/accept-edits；cursor: plan/ask/edit（默认 plan 只读）",
     )
+    call.add_argument("--max-tokens", type=int, help="API 输出上限，Astra 默认 128000")
     call.add_argument("--model", help="agy、cursor-cli、api 或自定义 runner 的模型名 / 别名")
     call.add_argument("--timeout", type=int, default=None, help="硬超时秒数（省略时 codex 默认 900，其余默认 600）")
     call.add_argument(

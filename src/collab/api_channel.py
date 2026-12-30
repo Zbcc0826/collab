@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import http.client
 import json
 import os
 import sys
@@ -28,6 +29,7 @@ from typing import Any, Callable, Iterable, Iterator
 from collab import helper_models, schema
 
 DEFAULT_MAX_TOKENS = 2048
+ASTRA_MAX_TOKENS = 128_000
 UPSTREAM_TIMEOUT_SEC = 600
 MODELS_TIMEOUT_SEC = 30
 DEFAULT_HOST = "127.0.0.1"
@@ -79,12 +81,27 @@ def resolve_model(name: str) -> str:
     return key
 
 
+class TokenLimitError(ValueError):
+    """可安全展示给调用方的输出上限错误。"""
+
+
 def prepare_body(body: dict[str, Any]) -> dict[str, Any]:
     """整理发往 OpenAI 兼容接口的请求体。"""
     out = json.loads(json.dumps(body))
     out["model"] = resolve_model(str(out.get("model") or ""))
-    if out.get("max_tokens") in (None, 0, ""):
-        out["max_tokens"] = DEFAULT_MAX_TOKENS
+    astra = out["model"] == "gpt-6.3-astra" or out["model"].startswith("gpt-6.3-astra-")
+    legacy = out.pop("max_tokens", None)
+    modern = out.pop("max_completion_tokens", None)
+    if legacy is not None and modern is not None:
+        raise TokenLimitError("不能同时指定 max_tokens 和 max_completion_tokens")
+    limit = modern if modern is not None else legacy
+    if limit is None:
+        limit = ASTRA_MAX_TOKENS if astra else DEFAULT_MAX_TOKENS
+    if type(limit) is not int or limit < 1:
+        raise TokenLimitError("max_tokens 必须为正整数")
+    if astra and limit > ASTRA_MAX_TOKENS:
+        raise TokenLimitError(f"Astra 输出上限不能超过 {ASTRA_MAX_TOKENS}")
+    out["max_completion_tokens" if astra or modern is not None else "max_tokens"] = limit
     return out
 
 
@@ -167,9 +184,7 @@ class Upstream:
 
     def open(self, path: str, body: dict[str, Any], *, timeout: float | None = None) -> tuple[Any, dict[str, Any]]:
         """POST JSON。返回 (响应, 实际发出的请求体)。HTTP 错误原样抛出。"""
-        prepared = prepare_body(body)
-        if self.model_id is not None:
-            prepared["model"] = self.model_id
+        prepared = prepare_body({**body, "model": self.model_id} if self.model_id else body)
         data = json.dumps(prepared, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             self.base + path,
@@ -261,13 +276,43 @@ def run_models(upstream: Upstream, *, as_json: bool) -> int:
     return 0
 
 
+def http_error_detail(exc: urllib.error.HTTPError, key: str, prompt: str = "") -> str:
+    """只保留有界的结构化诊断，丢弃原始响应和请求内容。"""
+    from collab.runners import _redact_text
+
+    parts = [f"HTTP {exc.code}"]
+    request_id = (exc.headers or {}).get("x-request-id")
+    if request_id:
+        parts.append(f"request_id={request_id}")
+    try:
+        with exc:
+            raw = exc.read(16385)
+        if len(raw) <= 16384:
+            data = json.loads(raw.decode("utf-8"))
+            error = data.get("error") if isinstance(data, dict) else None
+            if isinstance(error, dict):
+                for field in ("type", "code", "param", "message"):
+                    value = error.get(field)
+                    if isinstance(value, (str, int)) and value != "":
+                        parts.append(f"{field}={value}")
+    except (ValueError, RecursionError, OSError, http.client.HTTPException):
+        pass
+    detail = redact(" ".join(parts), key)
+    if prompt:
+        detail = detail.replace(prompt, "[prompt]")
+        task = prompt.partition("\n\n")[2].strip()
+        if task:
+            detail = detail.replace(task, "[prompt]")
+    return " ".join(_redact_text(detail).split())[:512]
+
+
 def run_chat(
     upstream: Upstream,
     *,
     model: str,
     prompt: str,
     system: str | None,
-    max_tokens: int,
+    max_tokens: int | None,
     temperature: float | None,
     stream: bool,
     show_thinking: bool,
@@ -288,13 +333,13 @@ def run_chat(
     try:
         response, prepared = upstream.open("/chat/completions", body)
     except urllib.error.HTTPError as exc:
-        print(f"调用失败 HTTP {exc.code}", file=sys.stderr)
+        print("调用失败", http_error_detail(exc, upstream.api_key, prompt), file=sys.stderr)
         return 1
     except OSError:
         print("调用失败: 网络错误", file=sys.stderr)
         return 1
-    except ValueError:
-        print("模型请求格式无效", file=sys.stderr)
+    except ValueError as exc:
+        print(redact(str(exc), upstream.api_key) if isinstance(exc, TokenLimitError) else "模型请求格式无效", file=sys.stderr)
         return 2
 
     print("# model", redact(prepared["model"], upstream.api_key), file=sys.stderr)
@@ -596,7 +641,7 @@ def build_parser() -> argparse.ArgumentParser:
     chat.add_argument("model", help="已绑定的 alias 或上游模型 id")
     chat.add_argument("prompt", nargs="*", help="提示词；省略则从标准输入读")
     chat.add_argument("--system", help="系统提示")
-    chat.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    chat.add_argument("--max-tokens", type=int, help="输出上限，Astra 默认 128000，其他模型默认 2048")
     chat.add_argument("--temperature", type=float)
     chat.add_argument("--no-stream", action="store_true", help="等整段结果再输出")
     chat.add_argument("--thinking", action="store_true", help="把推理过程打到标准错误")

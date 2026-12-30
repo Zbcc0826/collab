@@ -955,7 +955,10 @@ class QuotaTests(unittest.TestCase):
             "import os, signal, time, tty\n"
             "from pathlib import Path\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            # Force startup past the old 50 ms guess. tty.setraw discards already-queued keys.
+            "time.sleep(0.09)\n"
             "tty.setraw(0)\n"
+            "os.write(1, b'probe-ready\\r\\n')\n"
             "Path('stubborn-pid').write_text(str(os.getpid()), encoding='utf-8')\n"
             "buf = b''\n"
             "while len(buf) < 7:\n"
@@ -973,7 +976,8 @@ class QuotaTests(unittest.TestCase):
                 "argv": [sys.executable, script.name],
                 "command": "/usage",
                 "timeout_sec": 4,
-                "startup_delay_sec": 0.05,
+                "startup_delay_sec": 2,
+                "ready_pattern": "^probe-ready$",
                 "confirm_delay_sec": 0.02,
                 "done_pattern": "^Esc to close$",
                 "settle_sec": 0.02,

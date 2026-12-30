@@ -1036,7 +1036,7 @@ def _check_api_json_depth(raw: bytes) -> None:
             depth -= 1
 
 
-def _complete_api(model: str | None, prompt: str, timeout: int, *, root: Path | None = None) -> str:
+def _complete_api(model: str | None, prompt: str, timeout: int, *, root: Path | None = None, max_tokens: int | None = None) -> str:
     """按独立绑定的 (key, base_url, model) 或默认 API 环境变量调用 OpenAI 兼容接口，只返回正文。"""
     ws_root = root or schema.workspace_root()
     target_model = (model or "").strip()
@@ -1057,7 +1057,7 @@ def _complete_api(model: str | None, prompt: str, timeout: int, *, root: Path | 
             {
                 "model": target_model,
                 "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": api_channel.DEFAULT_MAX_TOKENS,
+                "max_tokens": max_tokens,
                 "stream": False,
             },
             timeout=timeout,
@@ -1065,8 +1065,10 @@ def _complete_api(model: str | None, prompt: str, timeout: int, *, root: Path | 
         with closing(response):
             raw = response.read(MAX_API_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        exc.close()
-        raise RuntimeError(f"API 通道 HTTP {exc.code}") from None
+        detail = api_channel.http_error_detail(exc, api_key, prompt)
+        raise RuntimeError(f"API 通道 {detail}") from None
+    except api_channel.TokenLimitError:
+        raise
     except (ValueError, OSError, http.client.HTTPException):
         raise RuntimeError("API 通道请求失败") from None
 
@@ -1173,7 +1175,7 @@ def execute_call(
             if hook is not None:
                 text = hook(call.get("model") or "", prompt, timeout)
             else:
-                text = _complete_api(call.get("model"), prompt, timeout, root=root)
+                text = _complete_api(call.get("model"), prompt, timeout, root=root, max_tokens=call.get("max_tokens"))
         except (OSError, RuntimeError, ValueError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             return 1, "", str(exc)
         return 0, text, ""

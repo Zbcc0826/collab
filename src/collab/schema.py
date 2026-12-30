@@ -311,6 +311,11 @@ def validate_call(
         "overwrite": bool(overwrite),
         "dispatch_mode": dispatch_mode,
     }
+    if raw.get("max_tokens") is not None:
+        limit = raw["max_tokens"]
+        if cli != "api" or type(limit) is not int or limit < 1:
+            raise ValueError("max_tokens 仅适用于 api 且必须为正整数")
+        call["max_tokens"] = limit
     if worktree:
         if validate_git_repo:
             worktrees.resolve_git_context(Path(cwd), base_ref=worktree_base)

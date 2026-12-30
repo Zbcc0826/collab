@@ -281,8 +281,14 @@ def _validate_tool_args(args: dict[str, Any], input_schema: dict[str, Any]) -> N
         if kind == "integer":
             if type(value) is not int:
                 raise ValueError(f"{key} 必须是整数")
-            if not rule["minimum"] <= value <= rule["maximum"]:
-                raise ValueError(f"{key} 必须在 [{rule['minimum']}, {rule['maximum']}] 范围内")
+            lower, upper = rule.get("minimum"), rule.get("maximum")
+            if lower is not None and upper is not None:
+                if not lower <= value <= upper:
+                    raise ValueError(f"{key} 必须在 [{lower}, {upper}] 范围内")
+            elif lower is not None and value < lower:
+                raise ValueError(f"{key} 不能小于 {lower}")
+            elif upper is not None and value > upper:
+                raise ValueError(f"{key} 不能大于 {upper}")
         elif kind == "number":
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"{key} 必须是数字")
@@ -1359,6 +1365,7 @@ class CollabMCPServer:
                         "sandbox": {"type": "string", "enum": list(schema.SANDBOXES)},
                         "mode": {"type": "string"},
                         "model": {"type": "string"},
+                        "max_tokens": {"type": "integer", "minimum": 1},
                         "timeout_sec": {"type": "integer", "minimum": schema.TIMEOUT_MIN, "maximum": schema.TIMEOUT_MAX},
                         "dispatch_mode": {
                             "type": "string",
@@ -1544,6 +1551,7 @@ class CollabMCPServer:
                     "type": "object",
                     "properties": {
                         "model": {"type": "string", "description": "Helper model alias registered in collab api (e.g. from collab_guide)."},
+                        "max_tokens": {"type": "integer", "minimum": 1},
                         "prompt": {"type": "string"},
                         "timeout_sec": {"type": "integer", "minimum": 5, "maximum": MAX_API_TIMEOUT_SEC},
                     },
@@ -2091,6 +2099,8 @@ class CollabMCPServer:
             call_block["worktree_base"] = args["worktree_base"]
         if prompt is not None and prompt.strip():
             call_block["prompt"] = prompt
+        if "max_tokens" in args:
+            call_block["max_tokens"] = args["max_tokens"]
         for opt_key in ("cwd", "sandbox", "mode", "model", "dispatch_mode"):
             val = _optional_str(args, opt_key)
             if args.get(opt_key) is not None:
@@ -2643,7 +2653,7 @@ class CollabMCPServer:
                 f"collab_api_chat 的 timeout_sec={timeout_sec}s 超过当前 MCP 服务允许上限 max_wait_sec={self.max_wait_sec:g}s；"
                 f"请改用 collab_post_call(cli='api', model={model!r}, ...) + collab_run 在独立后台 Worker 执行并在需要时通过 collab_pickup 取回结果"
             )
-        reply = runners._complete_api(model, prompt, timeout_sec, root=self.root)
+        reply = runners._complete_api(model, prompt, timeout_sec, root=self.root, max_tokens=args.get("max_tokens"))
         redacted, _ = redact_multiline(reply, limit=MAX_OUTPUT_PREVIEW_CHARS)
         return _tool_ok(redacted, {"model": model, "text": redacted})
 
