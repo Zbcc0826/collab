@@ -232,7 +232,7 @@ collab guide
 | `collab_context` | 按 Agent 视角压缩项目时间线（含有界待查收视图；可选 `include_memory` / `memory_search` / `memory_ref`） |
 | `collab_owner_read` | 绑定执行者身份，以 `project`、`source`、`id` 读取 `collab_context.owner_unread` 列出的一条留言或补充。仅标记已读，不改变权限和运行。 |
 | `collab_list_messages` / `collab_show_message` | 列表与单条留言详情 |
-| `collab_post_call` / `collab_post_review` / `collab_post_reply` | 投递 call / review / reply。新工单通过 `project` 或 `relates_to` 指定项目，返回实际 `project`。支持 `visibility`，`post_call` 可选 `memory_refs` |
+| `collab_post_call` / `collab_post_review` / `collab_post_reply` | 投递 call / review / reply。新工单通过 `project` 或 `relates_to` 指定项目，返回实际 `project`。支持 `visibility` 和 `memory_refs`。本机场景提议需锁定身份、核对项目已启用对应工具组及 `scenes.groups` 状态，在 `collab_post_call` 中提供 `intent` 和非空的 `prompt` 或 `body`。 |
 | `collab_run` | 执行 call；支持有界等待与超时后的异步升级 |
 | `collab_wait` | 只读有界等待 / 状态快照（绝不派活、绝不 ack） |
 | `collab_pickup` | 列出待查收交付或分页读取快照。读取后仍待查收，发起方核对无误后用 `ack=true` 标记已查收 |

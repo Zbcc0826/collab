@@ -389,6 +389,28 @@ class SceneTests(SceneCase):
         self.assertEqual(verdicts[ref["run_id"]], "accept")
         self.assertEqual(verdicts[body["reference"]["run_id"]], "reject")
 
+    def test_managed_skill_scene_example_proposes_without_execution(self):
+        from collab import setup_client
+
+        for include_mcp in (False, True):
+            with self.subTest(include_mcp=include_mcp):
+                text = setup_client.render_skill_md(
+                    self.root, display_cli="collab", agent="agy",
+                    server_name="collab", include_mcp=include_mcp,
+                )
+                example = text.split("## 本人留言与本机场景", 1)[1].split("\n## ", 1)[0]
+                args = json.loads(example.split("```json\n", 1)[1].split("\n```", 1)[0])
+                server = mcp_server.CollabMCPServer(self.root, default_agent="agy")
+                result = server.call_tool("collab_post_call", args)
+                self.assertFalse(result["isError"], result.get("content"))
+                message = self.saved(result["structuredContent"])
+                plan = message["call"]["plan"]
+                self.assertEqual((plan["action"], plan["shot"]), ("video.render", "camera"))
+                self.assertIn("plan_id", plan)
+                self.assertEqual(message["visibility"], "participants")
+                self.assertNotIn("runs", message)
+        self.pipe.assert_not_called()
+
     def test_mcp_suggest_only_and_single_round_pickup(self):
         server = mcp_server.CollabMCPServer(self.root, default_agent="agy")
         def request(name, **args):

@@ -1220,7 +1220,8 @@ class CollabMCPServer:
             "At safe checkpoints, locked executors can use collab_owner_read(project, source, id) for one entry "
             "from collab_context.owner_unread. This marks it read without granting permissions or changing the active run. "
             "For local scene projects check collab_guide(include_scenes=true).scene_projects first. "
-            "Only a locked agent may propose one enabled action with collab_post_call(intent=...). "
+            "Check scenes.groups readiness. Only a locked agent may propose one enabled action "
+            "with collab_post_call(project, to, subject, prompt, intent). "
             "Only a local owner can approve its execution or issue a formal verdict. Pickup is a receipt only. "
             "Project memory: query via collab_context include_memory/memory_search/memory_ref; "
             "locked-only writes via collab_memory_record / collab_memory_resolve; "
@@ -1373,7 +1374,10 @@ class CollabMCPServer:
                         "cli": {"type": "string", "description": "Runnable channel. Omit cli or pass 'none' for inbox-only delivery."},
                         "intent": {
                             "type": "object", "additionalProperties": False, "required": ["action"],
-                            "description": "One local scene action. No paths, shell, model or automatic dispatch. Owner confirms execution on the host.",
+                            "description": (
+                                "One local scene action. Include a nonempty prompt or body. No paths, shell, "
+                                "model or automatic dispatch. Owner confirms execution on the host."
+                            ),
                             "properties": {
                                 "action": {"type": "string", "enum": ["media.probe", "video.render", "video.verify"]},
                                 "shot": {"type": "string", "enum": ["subject", "camera"]},
@@ -1837,7 +1841,10 @@ class CollabMCPServer:
                     lines.append(f"  - {pid} → {scene['preset']}（{groups}）")
             else:
                 lines.append("当前无已配置场景预设（仅统计当前会话可见的活跃项目）。")
-            lines.append("锁定身份后可用 intent 提议已启用的场景动作。执行和正式裁决均由本机用户核对。")
+            lines.append(
+                "锁定身份后，先核对工具组状态。用 intent 和非空的 prompt 或 body 提议一个场景动作。"
+                "执行和正式裁决均由本机用户核对。"
+            )
         if pickup_viewer is not None:
             views = collect_delivery_views(
                 self.root,
