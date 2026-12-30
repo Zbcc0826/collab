@@ -2,6 +2,74 @@ const {launch,frames,hud,assert,path,fs}=require('./browser.cjs');
 const {audit}=require('./audit.cjs');
 const {output}=require('./measure.cjs');
 
+// Protect the local avatar path without ever checking a user's picture into Git.
+async function checkAvatars(data) {
+  const pg=await data.page(1440,900);
+  try {
+    const encoded=await pg.evaluate(()=>{
+      // The centered square is green. Deterministic noisy margins push a real PNG
+      // over 2 MiB and reveal whether non-square pictures are stretched.
+      const c=document.createElement('canvas');
+      c.width=1920; c.height=1024;
+      const ctx=c.getContext('2d'),rgba=ctx.createImageData(c.width,c.height);
+      let seed=17;
+      for(let i=0;i<rgba.data.length;i+=4) {
+        seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+        rgba.data[i]=seed>>>24; rgba.data[i+1]=seed>>>16&255;
+        rgba.data[i+2]=seed>>>8&255; rgba.data[i+3]=255;
+      }
+      ctx.putImageData(rgba,0,0);
+      ctx.fillStyle='#208040';ctx.fillRect(448,0,1024,1024);
+      return c.toDataURL('image/png').split(',')[1];
+    });
+    const png=Buffer.from(encoded,'base64');
+    assert.ok(png.length>2*1024*1024 && png.length<8*1024*1024);
+    const badDimensions=Buffer.from(png.subarray(0,33));
+    badDimensions.writeUInt32BE(65535,16);
+    const hits=new Map();
+    let restore=false;
+    await pg.route(data.url+'/assets/**',route=>{
+      const key=path.basename(new URL(route.request().url()).pathname,'.png');
+      hits.set(key,(hits.get(key)||0)+1);
+      const body=key==='agy'||(key==='codex' && restore) ? png :
+        key==='cursor' ? badDimensions : null;
+      return body ? route.fulfill({contentType:'image/png',body}) : route.fulfill({status:404});
+    });
+    await pg.addInitScript(()=>{
+      const decode=window.createImageBitmap.bind(window);
+      window.avatarDecodes=[];
+      window.createImageBitmap=(blob,...opts)=>{
+        window.avatarDecodes.push(blob.size);
+        return decode(blob,...opts);
+      };
+    });
+    await pg.goto(data.url+'/workbench');
+    const pics=name=>pg.locator('#content .actor').filter({has:pg.locator('.actor-name[title="'+name+'"]')}).locator('.avatar');
+    await pics('agy').first().locator('canvas').waitFor();
+    await pg.waitForLoadState('networkidle');await frames(pg);
+    const values=await pics('agy').evaluateAll(tiles=>tiles.map(tile=>{
+      const c=tile.querySelector('canvas'),ctx=c.getContext('2d');
+      return [c.width,c.height,...ctx.getImageData(5,32,1,1).data];
+    }));
+    assert.ok(values.length>1);
+    for(const row of values)assert.deepEqual(row,[64,64,32,128,64,255]);
+    for(const name of ['cursor-cli','codex'])assert.ok((await pics(name).first().innerText()).trim());
+    assert.deepEqual(await pg.evaluate(()=>window.avatarDecodes),[png.length]);
+    await pg.locator('[data-key="mode:board"]').click();
+    await pics('agy').first().locator('canvas').waitFor();
+    await pg.locator('[data-key="mode:list"]').click();
+    await pics('agy').first().locator('canvas').waitFor();
+    assert.equal(hits.get('codex'),1);
+    assert.equal(hits.get('cursor'),1);
+    restore=true;
+    await pg.locator('#refresh').click();
+    await pics('codex').first().locator('canvas').waitFor();
+    assert.equal(hits.get('agy'),1);
+    assert.equal(hits.get('codex'),2);
+    assert.deepEqual(await pg.evaluate(()=>window.avatarDecodes),[png.length,png.length]);
+  } finally {await pg.close()}
+}
+
 async function check(data) {
   const out=output(),report={dataset:data.dataset,engine:data.engine,browser:data.version,tests:[],audit:[],elapsed:{}};
   const persist=()=>fs.writeFileSync(out('interaction.json'),JSON.stringify(report,null,2));
@@ -228,6 +296,8 @@ async function check(data) {
       assert.ok(await page.locator('#scope-row').isHidden());
     }finally{await page.close()}
     pass('浮层独立窗口、头像联系人入口和折叠隔离');
+    await checkAvatars(data);
+    pass('大头像居中缩略、跨视图复用、异常尺寸回退与手动重试');
   }catch(e){
     await save('failure');
     console.error((await p.locator('body').innerText()).slice(-320));

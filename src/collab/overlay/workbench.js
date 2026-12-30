@@ -159,36 +159,59 @@ function status(value,caption='') {
   return span('badge '+color,caption?el('span','mini-label',caption):null,icon(symbol),value||'未知');
 }
 
+// A decoded source can cost far more than its PNG. Check the IHDR before decoding,
+// serialize large originals, and share only a small thumbnail among matching rows.
 const pictures=new Map();
+const pictureBytes=8*1024*1024;
+let pictureQueue=Promise.resolve();
+async function readPicture(id) {
+  let bitmap;
+  try {
+    const key=id==='cursor-cli'?'cursor':id;
+    const signal=globalThis.AbortSignal?.timeout?.(10000);
+    const resp=await fetch('/assets/'+encodeURIComponent(key)+'.png',{signal});
+    if(!resp.ok || Number(resp.headers.get('Content-Length'))>pictureBytes) {
+      await resp.body?.cancel();
+      return null;
+    }
+    const blob=await resp.blob();
+    if(blob.type!=='image/png' || blob.size<33 || blob.size>pictureBytes) return null;
+    const header=new DataView(await blob.slice(0,24).arrayBuffer());
+    if(header.getUint32(0)!==0x89504e47 || header.getUint32(4)!==0x0d0a1a0a ||
+       header.getUint32(8)!==13 || header.getUint32(12)!==0x49484452) return null;
+    const w=header.getUint32(16),h=header.getUint32(20),side=Math.min(w,h);
+    if(!side || w>4096 || h>4096 || w*h>8*1024*1024) return null;
+    bitmap=await createImageBitmap(blob,Math.floor((w-side)/2),Math.floor((h-side)/2),side,side,
+      {resizeWidth:64,resizeHeight:64,resizeQuality:'high'});
+    const c=el('canvas'); c.width=c.height=64;
+    const ctx=c.getContext('2d');
+    ctx.imageSmoothingQuality='high';
+    ctx.drawImage(bitmap,0,0,64,64);
+    return c;
+  } catch {return null}
+  finally {bitmap?.close?.()}
+}
 function avatar(id) {
   const person=state.people.get(id);
   const initial=person?.short || id?.slice(0,2) || '—';
   const out=span('avatar',span('',initial));
   out.dataset.initial=initial;
   out.setAttribute('aria-hidden','true');
-  if (!person) return out;
+  if(!person) return out;
   if(!pictures.has(id)) {
-    const path='/assets/'+encodeURIComponent(id==='cursor-cli'?'cursor':id)+'.png';
-    pictures.set(id,(async()=>{
-      try {
-        const resp=await fetch(path);
-        if (!resp.ok) return false;
-        const blob=await resp.blob();
-        if(blob.size>2*1024*1024||blob.type!=='image/png') return false;
-        const bmp=await createImageBitmap(blob,{resizeWidth:64,resizeHeight:64,resizeQuality:'high'});
-        const c=el('canvas'); c.width=c.height=64;
-        c.getContext('2d').drawImage(bmp,0,0,64,64);
-        bmp.close();
-        return c;
-      }catch{return false}
-    })());
+    const pending=pictureQueue.then(()=>readPicture(id));
+    pictures.set(id,pending);
+    pictureQueue=pending.then(c=>{
+      if(!c && pictures.get(id)===pending) pictures.set(id,null);
+    });
   }
-  pictures.get(id).then(c=>{
-    if(c && out.isConnected){
-      const tile=c.cloneNode(false);
-      tile.getContext('2d').drawImage(c,0,0);
-      out.replaceChildren(tile);
-    }
+  pictures.get(id)?.then(c=>{
+    if(!c || !out.isConnected) return;
+    const tile=c.cloneNode(false);
+    const ctx=tile.getContext('2d');
+    if(!ctx) return;
+    ctx.drawImage(c,0,0);
+    out.replaceChildren(tile);
   });
   return out;
 }
@@ -1113,7 +1136,12 @@ async function refresh(force=false) {
     const revisionChange=!!state.data && state.data.revision!==d.revision;
     state.data=d;state.last=Date.now()/1000;setTime();notice(d.issues.join(' · '));
     if(changed||force){
-      updateMaps(d);syncOptions();
+      updateMaps(d);
+      // A missing or invalid picture stays quiet during polling. Manual refresh retries it.
+      for(const [id,value] of pictures) {
+        if(!state.people.has(id) || (force && !value)) pictures.delete(id);
+      }
+      syncOptions();
       if(!state.loaded) {
         state.loaded=true;applyEntry(startArgs);
       }else{
