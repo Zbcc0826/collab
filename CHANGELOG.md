@@ -1,14 +1,18 @@
 # Changelog / 变更记录
 
-All notable changes to Collab are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). While the version is 0.x, minor releases may change commands and file formats.
+All notable changes to Collab are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-本文件记录 Collab 的重要变更。版本号遵循语义化版本；0.x 阶段的次版本可能调整命令和文件格式。发版时同步更新 `src/collab/__init__.py` 里的 `__version__`，并打 `v<版本号>` 标签。
+本文件记录 Collab 的重要变更。发版时同步更新 `src/collab/__init__.py` 中的 `__version__`，并打 `v<版本号>` 标签。
 
 ## [Unreleased]
 
-## [2.0.0rc1] - 2026-12-30
+## [2.0.0] - 2026-12-30
 
-### Local release candidate / 本地候选版
+### Workbench and direct messages / 工作台与直发
+
+- Trace a task through its dependencies, individual runs, worktree changes and delivery reviews. Send a note, question, task or follow-up to a chosen agent on this device or a compatible paired device.
+- Review the recipient and content and verify your identity for each direct send. Paired 1.0 clients keep their original job protocol. Both endpoints need 2.0 for direct messages.
+- The workbench now caches small thumbnails for larger local avatars. Private pictures stay on their original device.
 
 - 新增独立任务工作台、任务依赖、列表与看板、工作树关系图和本轮差异。执行、交付、验收和合入分别显示。
 - 所有者可定向留言、排队追加、提问和提交任务。逐次核对目标、正文和权限并通过本机系统验证。已配对的升级端协商支持范围，旧端保留原有工单协议。
@@ -16,8 +20,10 @@ All notable changes to Collab are recorded here. The format follows [Keep a Chan
 - 新增功能验收卡、证据校验、可重放状态测试和错误索引。运行数据、配对和系统凭据不进入源码包。
 - 长时间断线后补齐已读、交付和验收回执。已过期的请求不会重新执行。消息旧页随筛选和权限变化更新。
 - 本机、跨设备与混排列表初次显示近 7 天的工单。向上滚到顶部每次加载 10 张更早的卡片。自动轮询保留阅读位置，收起后展开或手动刷新回到最近 7 天。
+- 工作台按顺序解码本地头像，复用小缩略图。修复部分超过 2 MiB 的有效头像只显示简称的问题。缺图时保留简称。
+- 从源码试用或升级前，请阅读[兼容与备份说明](docs/release-candidate.zh-CN.md)。本次发布包含下列 1.0 阶段的跨设备协作功能。
 
-## [1.0.0] - 2026-12-28
+## 1.0.0 - 2026-12-28 (integration milestone / 集成里程碑)
 
 ### Device collaboration / 跨设备协作
 
@@ -94,6 +100,7 @@ First tagged release. 首个带版本标签的发布。
 - CLI messages and the HUD are in Chinese only.
 - Integrations with Cursor, Codex, and Antigravity are experimental.
 
-[Unreleased]: https://github.com/Zbcc0826/collab/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Zbcc0826/collab/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/Zbcc0826/collab/releases/tag/v2.0.0
 [0.2.0]: https://github.com/Zbcc0826/collab/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Zbcc0826/collab/releases/tag/v0.1.0

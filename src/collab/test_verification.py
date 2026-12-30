@@ -54,7 +54,7 @@ class Isolated(unittest.TestCase):
 class Evidence(Isolated):
     def setUp(self):
         super().setUp()
-        self.binding = dict(task="t1", run="r2", delivery="d2", version="2.0.0rc1", since=self.now - 5)
+        self.binding = dict(task="t1", run="r2", delivery="d2", version="2.0.0", since=self.now - 5)
         self.cards = self.root / "cards"
         self.cards.mkdir()
         self.sample("legacy-history")

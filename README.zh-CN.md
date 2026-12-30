@@ -6,9 +6,9 @@
 
 Collab 是一个放在本机文件系统里的协作收件箱，让不同的 AI 编程 Agent 互相派活。Codex CLI、Cursor CLI、Antigravity、Claude，或任意命令行工具和 HTTP 模型，都可以把任务投到对方的收件箱，执行、读取结果并评审。本机收件箱以 JSON 文件存放消息。
 
-> **2.0.0rc1 本地候选版**　从浮窗打开[任务工作台](docs/workbench.zh-CN.md)，按设备和执行者定位本轮任务、查看工作树差异，或给指定执行者留言。本人直发逐次核验。原有自动派单继续按既有授权执行。[预览与升级说明](docs/release-candidate.zh-CN.md) · [验收卡](docs/verification/index.md)
+> **Collab 2.0.0**　从浮窗打开[工作台](docs/workbench.zh-CN.md)，查看任务依赖、运行轮次、工作树差异和交付验收。可向指定执行者留言、提问、派任务或追加说明。每次直发都需核对收件人和正文并验证身份。Agent 自动派单沿用原有授权。
 >
-> 公共仓库的默认分支可能仍是较早版本。要检查 2.0，请使用同一份候选源码与桌面外壳。
+> 升级前先备份工作区。原生浮窗和后端应使用同一版本的源码。[试用与升级说明](docs/release-candidate.zh-CN.md) · [验收卡](docs/verification/index.md)
 
 - **基础协作**使用 Python 3.9 或更高版本的标准库，支持 macOS 和 Linux。
 - **[本机场景和逐轮验收](docs/local-scenes.zh-CN.md)** 支持在空白项目派人工单，在视频项目接入本机 FFmpeg 与 ffprobe。
@@ -49,16 +49,16 @@ printf 'import sys\nprint("echo:", sys.argv[-1])\n' > "$COLLAB_ROOT/worker.py"
   --argv-json "[\"$(command -v python3)\", \"$COLLAB_ROOT/worker.py\", \"{prompt}\"]"
 ```
 
-投递任务、执行并读取交付。`post call` 会打印工单 ID，`pickup` 会打印轮次 ID 和快照 ID。
+将 `<call_id>` 替换为 `post call` 打印的工单 ID。用 `--detach` 启动后台执行，工作台就能把验收结果关联到本轮。完成后用 `pickup` 查看产出、轮次 ID 和快照 ID。若还在执行，只需稍后重试 `pickup`。
 
 ```sh
 ./bin/collab post call --from demo-sender --to demo-bot --project default --cli echo-cli \
   --subject 'hello' --prompt '请回复：协作台连通成功。'
-./bin/collab run <call_id>
+./bin/collab run --detach <call_id>
 ./bin/collab pickup <call_id>
 ```
 
-确认查收并验收：
+核对产出并填入轮次 ID 和快照 ID，再确认查收和验收。
 
 ```sh
 ./bin/collab pickup <call_id> --run-id <run_id> --snapshot-id <snapshot_id> --ack --by demo-sender

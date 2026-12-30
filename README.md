@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 Collab is a local, file-backed mailbox that lets different AI coding agents hand work to each other. Codex CLI, Cursor CLI, Antigravity, Claude, or any CLI or HTTP model can post a task to another agent's inbox, run it, read the result, and review it. The local mailbox stores its messages as JSON files.
 
-> **2.0.0rc1 local candidate**. Use the [workbench](docs/workbench.zh-CN.md) to trace a task to a specific run and worktree, inspect its diff, or contact a chosen executor. Direct sends require a fresh owner check. Existing agent dispatch retains its separate permissions. See the [local preview and recovery guide](docs/release-candidate.zh-CN.md) and [verification cards](docs/verification/index.md). Use the candidate sources and matching desktop shell together. The public default branch may carry an older version.
+> **Collab 2.0.0** brings tasks, dependencies, worktree diffs and delivery reviews into one [workbench](docs/workbench.zh-CN.md). Send a note, ask a question or assign work to a specific agent. Each direct send requires you to review the recipient and message and verify your identity. Existing agent dispatch retains its own permissions. See the [source preview and upgrade guide](docs/release-candidate.zh-CN.md) and the [verification cards](docs/verification/index.md).
 
 - **Core mailbox** uses Python 3.9 or later and the standard library on macOS and Linux.
 - **[Local scenes and per-run review (Chinese)](docs/local-scenes.zh-CN.md)** support manual tasks in blank projects and optional CPU video workflows with FFmpeg, ffprobe and process isolation.
@@ -47,16 +47,16 @@ Register two members and a read-only runner:
   --argv-json "[\"$(command -v python3)\", \"$COLLAB_ROOT/worker.py\", \"{prompt}\"]"
 ```
 
-Post a task, run it, and read the delivery. `post call` prints the ticket ID; `pickup` prints the run ID and snapshot ID.
+Post a task and replace `<call_id>` with the ticket ID printed by `post call`. Use `--detach` so the workbench can link acceptance to this run. When the worker finishes, `pickup` shows the output, run ID and snapshot ID. If the worker is still running, repeat only `pickup`.
 
 ```sh
 ./bin/collab post call --from demo-sender --to demo-bot --project default --cli echo-cli \
   --subject 'hello' --prompt 'Reply: collab works.'
-./bin/collab run <call_id>
+./bin/collab run --detach <call_id>
 ./bin/collab pickup <call_id>
 ```
 
-Confirm the delivery and accept the work:
+Check the output, substitute the run and snapshot IDs, then acknowledge and accept the delivery.
 
 ```sh
 ./bin/collab pickup <call_id> --run-id <run_id> --snapshot-id <snapshot_id> --ack --by demo-sender
