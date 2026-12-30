@@ -16,6 +16,8 @@ ASSETS = {
     "/workbench": ("workbench.html", "text/html"),
     "/workbench.css": ("workbench.css", "text/css"),
     "/workbench.js": ("workbench.js", "text/javascript"),
+    "/workbench-messages.js": ("workbench-messages.js", "text/javascript"),
+    "/workbench-messages.css": ("workbench-messages.css", "text/css"),
 }
 PREFIX = "/api/workbench/"
 _CATALOG_ERRORS = (ValueError, KeyError, TypeError, OSError, RecursionError, AttributeError, OverflowError)
@@ -58,18 +60,29 @@ def _catalog(root, issues):
     return spaces, people
 
 
-def _nodes(root, issues):
+def _nodes(root, issues, access=None):
     devices = [dict(id="local", label="本机", status="本机", project=None)]
     folder = root / peer_store.FOLDER
     path = folder / peer_store.DATABASE
     try:
         peer_store._safe(folder, True)
         peer_store._safe(path, False)
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", timeout=.25, uri=True)) as db:
+        with peer_store.connection_guard(path), contextlib.closing(
+                sqlite3.connect(path.as_uri() + "?mode=ro", timeout=.25, uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
-            node = db.execute("SELECT project,label FROM node").fetchone()
+            db.execute("BEGIN")
+            node = db.execute("SELECT project,label,id,uid FROM node").fetchone()
+            if access is not None:
+                access.append(tuple(node))
+                # Read only authorization and current connection state. Never
+                # key the whole task scan on per-packet counters or timestamps.
+                for link in db.execute("SELECT id,enabled,inbound,outbound FROM links ORDER BY id"):
+                    access.append(tuple(link))
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='direct_routes'").fetchone():
+                    for route in db.execute("SELECT peer,supported,session!='',seen FROM direct_routes ORDER BY peer"):
+                        access.append((*tuple(route)[:3], 0 <= time.time()-route["seen"] < peer_store.FRESH))
             pid = projects._validate_project_id(node["project"])
             devices[0]["name"] = workbench_tasks._text(node["label"], 48)
             for row in db.execute("SELECT id,label,enabled,last_seen,error FROM links ORDER BY label,id"):
@@ -106,6 +119,18 @@ def _token(rows):
                                      separators=(",", ":")).encode()).hexdigest()[:24]
 
 
+def _scope_revision(root, devices, issues, access):
+    from collab import owner_store
+    stamps = []
+    for path in (root / projects.FILENAME, root / "agents.json", owner_store.location(root) / owner_store.NAME):
+        try:
+            info = path.lstat()
+            stamps.append((info.st_ino, info.st_mtime_ns, info.st_size))
+        except OSError:
+            stamps.append(None)
+    return _token((devices, issues, access, stamps, owner_store.generation()))
+
+
 class Workbench:
     """A per-overlay lazy snapshot. Cached values are summaries, never diff or task bodies."""
 
@@ -114,19 +139,30 @@ class Workbench:
         self._lock = threading.Lock()
         self._expires = self._manual = self._last_tree = 0.
         self._projection = None
+        self._scope = None
 
     def _load(self, force):
         with self._lock:
             now = time.monotonic()
-            if now < self._expires and (not force or now < self._manual):
+            from collab import owner_store
+            access, issues = [], []
+            devices = _nodes(self.root, issues, access)
+            revision = _scope_revision(self.root, devices, issues, access)
+            if (revision == self._scope and now < self._expires
+                    and (not force or now < self._manual)):
                 return self._projection
             rows = workbench_tasks.snapshot(self.root)
+            if owner_store.exists(self.root):
+                from collab import owner_view
+                owner_view.extend(self.root, rows)
             rows["tasks"] = [_summary(t) for t in rows["tasks"]]
             rows["projects"], rows["agents"] = _catalog(self.root, rows["issues"])
-            rows["devices"] = _nodes(self.root, rows["issues"])
+            rows["issues"].extend(issues)
+            rows["devices"] = devices
             rows["revision"] = _token(rows)
             rows["as_of"] = time.time()
             self._expires, self._manual = now + 3., now + .4
+            self._scope = revision
             self._projection = rows
             return rows
 
@@ -169,6 +205,9 @@ class Workbench:
             return self.snapshot(args)
         if endpoint == "task":
             ids = _only(args, ("project", "origin", "call_id"), ("run_id",))
+            if ids["origin"].startswith("owner_"):
+                from collab import owner_view
+                return dict(ok=True, task=owner_view.task_detail(self.root, **ids))
             return dict(ok=True, task=workbench_tasks.detail(self.root, **ids))
         if endpoint == "tree":
             ids = _only(args, ("project", "tree_id"), ("call_id", "run_id"))

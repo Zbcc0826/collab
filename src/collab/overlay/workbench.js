@@ -1,4 +1,5 @@
 // Independent from the HUD. Keys always include project, origin and call; a detail pins a run.
+import {createMailbox} from './workbench-messages.js';
 const $ = id => document.getElementById(id);
 function el(tag,cls='',text) {
   const n = document.createElement(tag);
@@ -107,7 +108,7 @@ const stateChoices={
  tasks:[['focus','需关注'],['blocked','阻塞'],['error','错误 / 超时'],['unknown','未知'],['resource','资源不足'],
         ['active','运行中'],['waiting','等待处理'],['verify','待验证'],['approve','待审批'],['ok','已通过'],['idle','待派']],
  trees:[['busy','占用中'],['conflict','占用冲突'],['dirty','有修改'],['clean','干净'],['missing','缺失'],['removed','已清理'],['stale','待更新'],['blocked','已阻断']],
- messages:[],
+ messages:[['open','处理中'],['attention','需核对'],['received','已送达'],['reply','已回复'],['picked','已查收'],['accepted','通过']],
 };
 const small=matchMedia('(max-width:1000px)');
 const sheet=matchMedia('(max-width:1180px)');
@@ -148,7 +149,7 @@ function marked(text,cls='') {
 }
 function status(value,caption='') {
   const groups=[
-    ['bad','error',['超时','错误','已撤权','拒绝','已阻断','缺失','占用冲突','失败']],
+    ['bad','error',['超时','错误','已撤权','拒绝','已阻断','已过期','缺失','占用冲突','失败']],
     ['wait','clock',['需修改','待查收','待审批','中止请求','排队中','有修改','待更新','离线','未知','待核对','等待执行者读取']],
     ['good','tick',['通过','已合并','已回复','已送达']],
     ['active','play',['运行中','启动中','传输中','校验中','占用中','验证中']],
@@ -192,10 +193,15 @@ function avatar(id) {
   return out;
 }
 function actor(t,compact=false) {
-  const where=nodeName(t.device);
-  const place=t.device==='local'?where:(t.device_status||'待核对')+' · '+where;
+  const where=nodeName(t.device),live=t.device_status||'待核对';
+  const remote=!!t.device&&t.device!=='local';
+  const place=remote?live+' · '+where:where;
+  // Reserve the short device id even when two machines use the same label.
+  const device=remote?span('note device-line',span('device-live',live),
+      marked('· '+(state.deviceMap.get(t.device)?.label||'设备'),'device-name'),
+      span('device-tag','· '+tag(t.device))):marked(place,'note');
   const n=span('actor',avatar(t.agent),span('owner-text',marked(t.agent,'actor-name'),
-      compact?null:marked(place,'note')));
+      compact?null:device));
   n.title=actorName(t.agent)+' ('+t.agent+') · '+place+' · '+(t.device||'local');
   return n;
 }
@@ -236,7 +242,7 @@ async function api(endpoint,args={},opts={}) {
   try{
     const res=await fetch(url,{cache:'no-store',signal:ctl.signal,...opts,headers:{'X-Collab-View':'workbench',...opts.headers}});
     const data=await res.json();
-    if(!res.ok||!data.ok) throw new Error(data.error || '无法读取工作台。');
+    if(!res.ok||!data.ok) throw Object.assign(new Error(data.error || '无法读取工作台。'),{status:res.status});
     return data;
   }catch(e){
     if(e.name==='AbortError'||e instanceof TypeError||e instanceof SyntaxError)
@@ -371,6 +377,9 @@ function setModes() {
     else b.removeAttribute('aria-current');
   });
   $('heading').textContent=names[state.view];
+  const inMail=state.view==='messages';
+  $('search').placeholder=inMail?'搜索消息、执行者或 ID':'搜索标题、分支或 ID';
+  $('search').setAttribute('aria-label',inMail?'搜索消息标题、执行者或 ID':'搜索标题、分支、工单或运行 ID');
   $('modes').hidden=!modes[state.view].length;
   $('modes').replaceChildren(...modes[state.view].map(([id,name,symbol])=>{
     const btn=button(name,()=>{
@@ -389,6 +398,7 @@ function switchView(view,clear=false){
   closeInspect(false);
   state.view=view;
   state.group=null;
+  if(view==='messages') mailbox.refresh();
   $('state').value='';
   if(clear) $('search').value='';
   if(state.data) syncOptions();
@@ -582,7 +592,7 @@ function markSelected(){
 function taskButton(t,cls,key='row',fn=null) {
   const n=keyed(button('',fn||(()=>inspectTask(t)),cls),key+':'+roundKey(t));
   n.dataset.task=roundKey(t);n.dataset.stable='';
-  n.setAttribute('aria-label',[t.subject,t.agent,nodeName(t.device),t.run_id||'未运行',t.execution,t.delivery,t.review].join('，'));
+  n.setAttribute('aria-label',[t.subject,t.agent,nodeName(t.device),t.run_id||'未运行',t.execution,t.delivery,t.review,t.reason].filter(Boolean).join('，'));
   return n;
 }
 function gridHeader(labels){
@@ -605,10 +615,14 @@ function taskTitle(t) {
     sub.append(hint);
   }
   if(t.kind==='peer'||t.peer) sub.append(icon('device'));
-  if(t.run_count>1) sub.append(span('runmark',icon('repeat'),t.run_count+' 轮'));
-  if(t.prior) sub.append(marked('命中旧轮 · '+short(t.run_id),'wait'));
+  if(t.run_count>1&&!t.prior) sub.append(span('runmark',icon('repeat'),t.run_count+' 轮'));
+  if(t.prior) sub.prepend(marked('R'+(1+t.runs.findIndex(r=>r.run_id===t.run_id))+' · '+short(t.run_id),'wait'),span('sep'));
   else if(senderHit(t)) sub.prepend(marked('由 '+t.sender+' 发起'),span('sep'));
-  else if(t.reason) sub.append(span('sep'),marked(t.reason,tones[t.risk]));
+  else if(t.reason){
+    const summary=marked(t.execution==='错误'?t.reason.replace(/^执行失败 · /,''):t.reason,tones[t.risk]);
+    summary.title=t.reason;
+    sub.append(span('sep'),summary);
+  }
   return span('stack',marked(t.subject,'task-title'),sub);
 }
 function listView(rows) {
@@ -635,10 +649,13 @@ function boardView(rows) {
     for(const t of tasks) {
       const b=taskButton(t,'ticket');
       if(t.peer) b.classList.add('cross-device');
+      const context=span('ticket-context note '+(t.reason?tones[t.risk]:'muted'));
+      if(t.peer&&t.device!=='local'){
+        context.append(marked(nodeName(t.device),'muted'),marked(t.reason||t.device_status));
+      }else context.append(marked(t.reason||nodeName(t.device)));
       b.append(span('bar',marked(t.prior?'旧轮 · '+short(t.run_id):senderHit(t)?'由 '+t.sender+' 发起':spaces(t.project),'note'),clock(t.created)),
         marked(t.subject,'task-title'),span('bar',actor(t,true),status(t.execution)),
-        marked(t.peer?nodeName(t.device)+' · '+(t.reason||t.device_status):t.reason||nodeName(t.device),
-               'note '+(t.reason?tones[t.risk]:'muted')),
+        context,
         span('bar',el('span','note',t.delivery+' · '+t.review),span('go','详情',icon('right'))));
       lane.append(b);
     }
@@ -693,8 +710,9 @@ function treeTable(rows){
   const table=box('table tree-table',gridHeader(['分支 / 任务','执行者','占用','工作区','目标分支','验收']));
   for(const t of rows){
     const task=exactTask(t),n=treeButton(t,'tr');
-    const stats=span('stack state-col',status(cleanliness(t),'工作区'),
-      el('span','note',t.status==='active'?amount(t.changed_files)+' 项 · '+amount(t.untracked_count)+' 未跟踪':'扫描受限'));
+    const total=t.status==='active'?span('note file-totals',span('',amount(t.changed_files)+' 项'),
+        span(t.untracked_count===0?'zero':'',amount(t.untracked_count)+' 未跟踪')):span('note','扫描受限');
+    const stats=span('stack state-col',status(cleanliness(t),'工作区'),total);
     const compare=span('stack tree-stat',marked(t.target_ref||'未指定','mono'),
       el('span','note diff-stat',delta(t.target_ahead,t.target_behind)));
     compare.title='相对目标分支的领先、落后提交数';
@@ -745,7 +763,7 @@ function draw({reset=false}={}){
     const hint=state.mode.trees==='map'?'按起始提交关联分支、运行与验收':'↑ 领先 · ↓ 落后 · 相对目标分支';
     $('tree-meta').replaceChildren(span('',hint),span('',state.data.pending?'正在核对工作树…':when));
   }
-  if(messages) return renderMessages({reset});
+  if(messages) return mailbox.render({reset});
   const rows=visibleRows(),all=trees?state.data.trees:state.data.tasks;
   $('count').textContent=rows.length;
   $('count').title=`筛选后 ${rows.length}，共 ${all.length} 项`;
@@ -828,8 +846,8 @@ function inspectTask(row,opts={}) {
   return inspect('task',{project,origin,call_id,run_id},opts);
 }
 function inspectTree(row,opts={}) {
-  const {project,id,call_id,run_id}=row;
-  return inspect('tree',{project,id,call_id,run_id},opts);
+  const {project,id,origin,call_id,run_id}=row;
+  return inspect('tree',{project,id,origin,call_id,run_id},opts);
 }
 async function inspect(kind,choice,{anchor='',update=false,focus=true,back=null}={}) {
   const seq=++state.request,opening=inspector.hidden;
@@ -986,6 +1004,11 @@ function taskDetail(t){
   const actions=box('detail-actions');
   if(wt) actions.append(keyed(button('查看差异',()=>inspectTree(wt,{back:t}),'secondary','branch'),'detail:diff'));
   else if(t.evidence.length) actions.append(keyed(button('查看证据',()=>{proof.open=true;proof.scrollIntoView({block:'nearest'})},'secondary','check'),'detail:proof'));
+  if(t.kind==='owner') {
+    const entry={source:t.source,project:t.project,request:t.request};
+    const open=keyed(button('查看消息',()=>mailbox.go(entry),'secondary','message'),'detail:message');
+    if(!wt) actions.replaceChildren(open);else body.append(section('直发消息',open));
+  }
   const compose=keyed(button('发消息',()=>openComposer(t),'primary','write'),'detail:compose');
   compose.title='给 '+nodeName(t.device)+' 的 '+t.agent+' 发消息';
   actions.append(compose);
@@ -1019,6 +1042,12 @@ function treeDetail(t) {
   const files=box('file-list');
   for(const f of t.files||[]) files.append(box('file-line',el('code','muted',f.status),el('code','',f.path)));
   if(t.files_truncated) files.append(el('small','','文件较多，列表已截断。'));
+  if(t.untracked_count){
+    files.append(el('small','muted','未跟踪文件仅列名称。'));
+    if(task?.kind==='owner'&&task.request)files.append(keyed(button('查看本轮交付',()=>mailbox.go({
+      source:task.source,project:task.project,request:task.request
+    }),'text','file'),'tree:delivery'));
+  }
   if(!t.files?.length) files.append(unavailable('当前没有可列出的文件变更。'));
   const portion=t.scope==='run'?'本轮差异':'工作区差异';
   const source=t.diff?patch(t.diff):unavailable('没有可安全预览的差异。');
@@ -1039,7 +1068,7 @@ let timer,loading=false,queued=false;
 let startArgs=Object.fromEntries(new URLSearchParams(location.search));
 function schedule() {
   clearTimeout(timer);
-  if(!document.hidden) timer=setTimeout(()=>refresh(),state.data?.pending?600:12000);
+  if(!document.hidden) timer=setTimeout(()=>refresh(),state.data?.pending?600:state.view==='messages'?5000:12000);
 }
 function setTime() {
   const d=state.data;
@@ -1079,7 +1108,7 @@ async function refresh(force=false) {
   if(force) $('refresh').setAttribute('aria-busy','true');
   try{
     const d=await collect(force);
-    const hash=[d.revision,d.pending,d.scanned_at,JSON.stringify(d.issues)].join(':');
+    const hash=[d.revision,d.pending,d.scanned_at,JSON.stringify(d.trees),JSON.stringify(d.issues)].join(':');
     const changed=state.renderVersion!==hash;
     const revisionChange=!!state.data && state.data.revision!==d.revision;
     state.data=d;state.last=Date.now()/1000;setTime();notice(d.issues.join(' · '));
@@ -1091,13 +1120,14 @@ async function refresh(force=false) {
         draw();
         const side=state.selection;
         if(side && (force||revisionChange||!d.pending||!side.id)) {
-          if(side.id) inspectTree(side,{update:true,focus:false});
+          if(side.mail) mailbox.inspect(side,true);
+          else if(side.id) inspectTree(side,{update:true,focus:false});
           else inspectTask(side,{update:true,focus:false});
         }
       }
       state.renderVersion=hash;
     }
-    if(state.view==='messages') await refreshMessages();
+    if(state.view==='messages') await mailbox.refresh();
   }catch(e) {
     notice((state.loaded?'保留上次数据。':'')+e.message,true);
     if(!state.loaded) content.replaceChildren(empty('error','工作台暂不可用','检查本机服务后再试。',
@@ -1161,13 +1191,11 @@ document.addEventListener('visibilitychange',()=>{
   else refresh();
 });
 window.addEventListener('resize',setTime);
+const mailbox=createMailbox({
+  $,state,el,group,span,box,icon,button,keyed,iconButton,label,copy,api,actor,avatar,stamp,clock,short,status,marked,
+  empty,section,fold,facts,patch,toast,replaceAnchored,activeKey,content,inspector,closeInspect,focusInspect,
+  topLine,modalRules,crumbs,sidebar,nodeName,spaces,contains,inspectTask,switchView,resetAll,refresh
+});
+function openComposer(t,params){return mailbox.compose(t,params)}
 setModes();
 refresh();
-
-// The owner transport is deliberately separate from task and peer read routes.
-function openComposer(){switchView('messages')}
-function renderMessages(){
-  $('count').textContent='';
-  content.replaceChildren(empty('message','未连接所有者入口','本机尚未提供身份验证，当前无法发送。'));
-}
-async function refreshMessages(){}

@@ -10,6 +10,14 @@ The core mailbox is designed for **one user on one machine**. Every agent you re
 
 Do not expose a workspace, the HUD, or the API bridge to other users or to a network you do not control.
 
+### Owner actions in the 2.0 workbench
+
+Only a local workbench session can start a review. The loopback server checks Host, Origin, the view header and a short-lived session. Each send binds the exact project, device, executor, message and file scope to a fresh native review. Missing system verification, cancellation, expiry and a changed target all prevent submission. The agent mailbox can explicitly read messages for its own registered identity. It cannot issue owner approvals. Treat message text, files and model output as untrusted input.
+
+The private `.collab_owner/` directory contains a **local, unencrypted** SQLite database with message bodies, replies and decision evidence. Protect it like the peer queue and worktrees. Keep it out of source archives, hosted folders, diagnostic uploads and shared screenshots. Private file permissions do not protect against another process running under the same account. Back up consistent copies while writers are stopped.
+
+A remote task can only deliver from an isolated copy. Running fixed tests does not authorize integration. A local file delivery requires a separate verification and approval before creating one dedicated worktree. The workbench cannot merge or push it. The disposable sample under `tests/workbench` uses synthetic confirmations, fake workers and temporary data. Never use it as an authentication service for a live workspace.
+
 ### Paired devices
 
 The optional [device inbox](docs/peers.zh-CN.md) assumes one owner controls both accounts and their SSH configuration. Keep the HUD on loopback. Each pair uses a verified SSH host, a separate device key and authenticated, sequenced events in both directions. SSH access is managed separately. No transit through a third node is implied.
@@ -70,6 +78,14 @@ Please do not open a public issue for a security problem. Use **Report a vulnera
 核心收件箱按**一个用户、一台机器**设计。你注册的每个 Agent 都以你的身份运行，能访问你的文件和已登录的命令行会话。Collab 负责协调这些 Agent，不负责把它们彼此隔离，也不把它们和你隔离。
 
 不要把工作区、浮层或 API 转发桥暴露给其他用户，或暴露到你无法掌控的网络。
+
+### 2.0 工作台的本人操作
+
+本人操作从本机回环工作台发起。服务核对 Host、Origin、工作台请求头和短期会话。每次发送都要在系统窗口核对本次项目、设备、执行者、全文及文件范围，并重新验证身份。验证不可用、撤回、过期或目标改变时禁止提交。普通 Agent 只能用已绑定的身份明确读取给自己的消息，不能替本人批准。消息、文件和模型回复都按不可信输入处理。
+
+`.collab_owner/` 的 SQLite 库保存明文消息、回信和决策证据。请像保护设备队列和工作树一样保护它。不要放入源码包、共享同步目录、诊断附件或公开截图。私有文件权限不能隔离同一系统账号下的其他程序。备份前停止写入，确保副本一致。
+
+跨机任务只在隔离副本交付。通过固定测试不授予合入权。本机文件交付还需要独立复验、验收和另一次本人授权，才可创建一棵专用工作树。工作台不提供合入和推送。测试目录下的临时演示使用模拟确认、假执行器和临时数据，不可替代正式工作区的身份验证。
 
 ### 设备配对
 

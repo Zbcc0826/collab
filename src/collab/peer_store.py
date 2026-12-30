@@ -10,6 +10,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import threading
 import time
 from pathlib import Path
 
@@ -22,6 +23,17 @@ FOLDER = ".collab_peers"
 DATABASE = "queue.sqlite3"
 FRESH = 12
 MAX_BACKLOG = 64
+
+# SQLite on macOS can reuse a read-only descriptor for a concurrent writer
+# when a connection closes under a POSIX lock. Serialize handles for the same
+# database inside this process, retaining SQLite transactions across processes.
+_HANDLES = tuple(threading.RLock() for _ in range(32))
+
+
+def connection_guard(file):
+    return _HANDLES[hash(str(file.resolve())) % len(_HANDLES)]
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS permits (
     id TEXT PRIMARY KEY, peer TEXT NOT NULL, origin TEXT NOT NULL, kind TEXT NOT NULL,
@@ -183,7 +195,8 @@ class Store:
     def tx(self, write=True):
         _safe(self.path, True)
         _safe(self.file, False)
-        with contextlib.closing(sqlite3.connect(self.file.as_uri()+"?mode=rw", timeout=5, uri=True)) as db:
+        with connection_guard(self.file), contextlib.closing(
+                sqlite3.connect(self.file.as_uri()+"?mode=rw", timeout=5, uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA secure_delete=ON")
@@ -281,6 +294,8 @@ class Store:
                 _change(db, row, "revoked", state="revoked", cancelling=0,
                         reason="已撤权，停止跟踪。此前启动的任务需在执行设备核实。")
             db.execute("DELETE FROM outbox WHERE peer=?", (peer,))
+            from collab import peer_direct
+            peer_direct.revoke(db, peer)
             db.execute("UPDATE permits SET state='revoked' WHERE peer=? AND state IN ('pending','submitted')", (peer,))
         peer_vault.forget(self._account(peer))
 

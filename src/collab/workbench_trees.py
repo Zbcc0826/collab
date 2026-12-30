@@ -307,6 +307,8 @@ def _registration(root: Path, project: str, cwd: Any) -> _Registration | None:
 def _managed(root: Path, project: str, msg: _Row, run: _Row, registration: _Registration | None) -> _Tree:
     cid, rid = msg["id"], run["run_id"]
     row = _row("managed", project, cid, rid)
+    if isinstance(msg, _OwnerCall):
+        row["origin"] = "owner_local"
     status = run.get("status")
     known = _BUSY + tuple(schema.TERMINAL_STATUSES)
     row.update(call_id=cid, run_id=rid, agent=msg.get("to"),
@@ -386,6 +388,10 @@ def _external(root: Path, project: str, reg: _Registration) -> Iterator[_Tree]:
             yield _Tree(row)
 
 
+class _OwnerCall(dict):
+    """A discriminator which cannot be supplied by legacy JSON."""
+
+
 def _calls(root: Path, call_id: str | None, issues: list[str]) -> Iterator[_Row]:
     # registry.read and schema.list_messages may initialize/migrate the workspace.
     # Read only registered inboxes, never create missing ones.
@@ -413,6 +419,20 @@ def _calls(root: Path, call_id: str | None, issues: list[str]) -> Iterator[_Row]
             continue
         except (ValueError, OSError):
             issues.append("部分收件箱不可读。")
+    from collab import owner_store
+    if owner_store.exists(root):
+        from collab import owner_policy, owner_view
+        try:
+            local = owner_view.worktrees(root, call_id)
+            seen = Counter(msg["id"] for msg in local)
+            for msg in local:
+                if msg["id"] in entries or seen[msg["id"]] > 1:
+                    entries.pop(msg["id"], None)
+                    issues.append("所有者工单与其他记录编号冲突，已停止读取对应工作树。")
+                else:
+                    yield _OwnerCall(msg)
+        except owner_policy.ERRORS:
+            issues.append("所有者工作树记录待核对。")
     for cid in sorted(entries):
         try:
             if cid in (".", "..") or len(entries[cid]) != 1:
@@ -567,8 +587,21 @@ def _scan(root: Path, project: str | None) -> _Row:
 
 _cache: OrderedDict[tuple[Path, str | None], tuple[float, _Row]] = OrderedDict()
 _pending: set[tuple[Path, str | None]] = set()
+# At most one mark per active scan. An invalidated worker must never
+# republish a scan started before a worktree transaction committed.
+_invalidated: set[tuple[Path, str | None]] = set()
 _lock = threading.Lock()
 _detail_slots = threading.BoundedSemaphore(2)
+
+
+def invalidate(root: Path) -> None:
+    """Forget per-project and all-project views, including in-flight scans."""
+    base = Path(root).resolve()
+    with _lock:
+        for key in list(_cache):
+            if key[0] == base:
+                del _cache[key]
+        _invalidated.update(key for key in _pending if key[0] == base)
 
 
 def _background(key: tuple[Path, str | None]) -> None:
@@ -577,6 +610,10 @@ def _background(key: tuple[Path, str | None]) -> None:
     except Exception:
         data = dict(trees=[], pending=False, scanned_at=time.time(), issues=["工作树扫描失败，请检查本地项目和收件箱。"])
     with _lock:
+        if key in _invalidated:
+            _invalidated.discard(key)
+            _pending.discard(key)
+            return
         _cache[key] = (time.monotonic(), data)
         _cache.move_to_end(key)
         if len(_cache) > _MAX_CACHE:

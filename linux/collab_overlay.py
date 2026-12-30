@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import gi
 
@@ -24,7 +24,7 @@ gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2
 
 # 展开窗口默认尺寸，与 macOS 浮层一致
-TITLE = "Collab 1.0 · 跨设备预览" if os.environ.get("COLLAB_PEER_PREVIEW") == "1" else "Collab 协作台浮层"
+TITLE = "Collab 2.0 · 跨设备预览" if os.environ.get("COLLAB_PEER_PREVIEW") == "1" else "Collab 协作台浮层"
 EXPANDED_W = 430
 EXPANDED_H = 620
 # 收起后的胶囊尺寸
@@ -58,6 +58,142 @@ def _cmdline(pid: int) -> bytes:
         return b""
 
 
+def _workbench_target(message):
+    """Only transport a validated route. No generic URL or JavaScript command."""
+    if (not isinstance(message, dict) or set(message) != {"type", "view", "project", "agent"}
+            or message["type"] != "openWorkbench" or message["view"] not in ("tasks", "trees", "messages")
+            or not isinstance(message["project"], str) or not isinstance(message["agent"], str)
+            or (message["project"] and not re.fullmatch("[a-z][a-z0-9-]{0,31}", message["project"]))
+            or (message["agent"] and not re.fullmatch("[a-z][a-z0-9_-]{1,31}", message["agent"]))):
+        return None
+    return {key: message[key] for key in ("view", "project", "agent")}
+
+
+def _select_script(target):
+    # A document may finish loading while its module is still preparing data.
+    # A newer selection supersedes this timer without reloading a draft.
+    return """(() => {
+        const route = %s;
+        const token = {};
+        window.__collabPendingOpen = token;
+        let attempts = 60;
+        function open() {
+            if (window.__collabPendingOpen !== token) return;
+            if (typeof window.__collabOpen === "function") {
+                delete window.__collabPendingOpen;
+                window.__collabOpen(route);
+            } else if (--attempts) {
+                setTimeout(open, 100);
+            } else {
+                delete window.__collabPendingOpen;
+            }
+        }
+        open();
+    })()""" % json.dumps(target, ensure_ascii=True, separators=(",", ":"))
+
+
+class WorkbenchWindow:
+    """A normal GTK toplevel with its own WebView and no HUD message handler."""
+
+    def __init__(self, owner, target):
+        self.owner = owner
+        self.url = f"http://127.0.0.1:{owner.port}/workbench?" + urlencode(target)
+        self.ready = self.focused = False
+        self.needs_load = True
+        self.pending = None
+        self.window = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        self.window.set_title("Collab · 工作台")
+        self.window.set_keep_above(False)
+        self.window.set_resizable(True)
+        self.window.set_size_request(260, 420)
+        area = owner._monitor_geo()
+        width = min(1260, max(260, area.width - 32))
+        height = min(800, max(420, area.height - 64))
+        self.window.set_default_size(width, height)
+        self.window.move(area.x + max(0, (area.width - width) // 2),
+                         area.y + max(0, (area.height - height - 32) // 2))
+        self.window.connect("destroy", self._closed)
+        self.window.connect("focus-in-event", self._focus, True)
+        self.window.connect("focus-out-event", self._focus, False)
+        self.page = WebKit2.WebView.new_with_context(owner.webview.get_context())
+        self.page.get_settings().set_enable_developer_extras(False)
+        self.page.connect("decide-policy", self._policy)
+        self.page.connect("load-changed", self._changed)
+        self.page.connect("load-failed", self._failed)
+        self.page.connect("web-process-terminated", self._failed)
+        self.page.connect("run-file-chooser", self._deny_picker)
+        self.page.connect("permission-request", self._deny_permission)
+        self.window.add(self.page)
+
+    def present(self, target=None):
+        if target is not None:
+            self.pending = target
+        if self.needs_load:
+            self.needs_load = False
+            self.page.load_uri(self.url)
+        self._focus(None, None, True)
+        self.window.show_all()
+        self.window.deiconify()
+        self.window.present()
+        self._send_pending()
+
+    def _focus(self, _window, _event, focused):
+        if self.owner.workbench is self:
+            self.focused = focused
+            self.owner._apply_level()
+        return False
+
+    def _closed(self, _window):
+        if self.owner.workbench is self:
+            self.owner.workbench = None
+            self.pending = None
+            self.owner._apply_level()
+            if self.owner.window.get_visible():
+                self.owner.window.present()
+
+    def _deny_picker(self, _page, request):
+        request.cancel()
+        return True
+
+    def _deny_permission(self, _page, request):
+        request.deny()
+        return True
+
+    def _policy(self, _page, decision, kind):
+        if kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+            request = decision.get_navigation_action().get_request()
+            if request.get_uri() == self.url and request.get_http_method() == "GET":
+                return False
+        elif kind == WebKit2.PolicyDecisionType.RESPONSE:
+            response = decision.get_response()
+            if (response.get_uri() == self.url and response.get_status_code() == 200
+                    and response.get_mime_type() == "text/html"):
+                return False
+            if not self.ready:
+                self._failed()
+        decision.ignore()
+        return True
+
+    def _failed(self, *_args):
+        if self.owner.workbench is self:
+            self.needs_load = True
+            self.ready = False
+            self.window.set_title("工作台未加载，请从浮层重新打开")
+        return True
+
+    def _changed(self, page, event):
+        if (self.owner.workbench is self and event == WebKit2.LoadEvent.FINISHED
+                and not self.needs_load and page.get_uri() == self.url):
+            self.ready = True
+            self.window.set_title("Collab · 工作台")
+            self._send_pending()
+
+    def _send_pending(self):
+        if self.ready and self.pending and self.page.get_uri() == self.url:
+            target, self.pending = self.pending, None
+            self.page.run_javascript(_select_script(target), None, None, None)
+
+
 class LinuxOverlay:
     """Linux 置顶浮层窗口与托盘。"""
 
@@ -79,6 +215,7 @@ class LinuxOverlay:
         self.webview = (WebKit2.WebView.new_with_context(WebKit2.WebContext.new_ephemeral())
                         if os.environ.get("COLLAB_PEER_PREVIEW") == "1" else WebKit2.WebView())
         self.status_icon = None
+        self.workbench = None
         self._drag_origin = None
         self._can_drag = False
         self._title_frames = None
@@ -242,7 +379,10 @@ class LinuxOverlay:
 
     def _on_toggle_top(self, item: Gtk.CheckMenuItem) -> None:
         self.always_on_top = bool(item.get_active())
-        self.window.set_keep_above(self.always_on_top)
+        self._apply_level()
+
+    def _apply_level(self):
+        self.window.set_keep_above(self.always_on_top and not (self.workbench and self.workbench.focused))
 
     def _on_screen_changed(self, widget, _old_screen) -> None:
         visual = widget.get_screen().get_rgba_visual()
@@ -265,7 +405,7 @@ class LinuxOverlay:
                 and uri.path in ("/api/scene-file", "/api/peer-file"))
 
     def _on_download(self, _context, download):
-        if not self._is_archive(download.get_request().get_uri()):
+        if download.get_web_view() != self.webview or not self._is_archive(download.get_request().get_uri()):
             download.cancel()
             return
         download.set_allow_overwrite(False)
@@ -326,7 +466,17 @@ class LinuxOverlay:
         if not isinstance(payload, dict):
             return
         kind = payload.get("type")
-        if kind == "startDrag":
+        if kind == "openWorkbench":
+            target = _workbench_target(payload)
+            if (not target or _manager != self.webview.get_user_content_manager()
+                    or self.webview.get_uri() != self.url):
+                return
+            if self.workbench is None:
+                self.workbench = WorkbenchWindow(self, target)
+                self.workbench.present()
+            else:
+                self.workbench.present(target)
+        elif kind == "startDrag":
             # WebKit 在按下时就通知可拖动区域。立即交给窗口管理器会吞掉
             # mouseup，页面收不到完整的双击。等超过 GTK 阈值才开始移动。
             self._can_drag = self._drag_origin is not None
@@ -487,7 +637,7 @@ class LinuxOverlay:
 
     def _force_above(self) -> bool:
         """确保浮层保持置顶。"""
-        if self.always_on_top:
+        if self.always_on_top and not (self.workbench and self.workbench.focused):
             self.window.set_keep_above(True)
             gdk_win = self.window.get_window()
             if gdk_win is not None:

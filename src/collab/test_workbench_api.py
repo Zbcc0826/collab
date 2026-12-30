@@ -95,3 +95,26 @@ class ReadAPI(Workspace):
         deadline = time.monotonic()+3
         while time.monotonic()<deadline and (self.root, None) in workbench_trees._pending:
             time.sleep(.01)
+
+
+class ConcurrentRead(Workspace):
+    def test_projection_and_peer_writer_do_not_race(self):
+        from collab import peer_store
+        from concurrent.futures import ThreadPoolExecutor
+        store=peer_store.Store.init(self.root,"preview","default")
+        def mix(i):
+            if i%4==0:
+                with store.tx() as db:
+                    db.execute("UPDATE node SET label=?",("preview-"+str(i),))
+                return "write"
+            if i%4==1:
+                with store.tx(False) as db:
+                    self.assertEqual(db.execute("SELECT id FROM node").fetchone()[0],store.id)
+                return "read"
+            issues=[]
+            self.assertEqual(len(workbench_api._nodes(self.root,issues)),1)
+            self.assertFalse(issues)
+            return "snapshot"
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            done=list(pool.map(mix,range(256)))
+        self.assertEqual([done.count(k) for k in ("write","read","snapshot")],[64,64,128])

@@ -6,6 +6,10 @@
 
 Collab 是一个放在本机文件系统里的协作收件箱，让不同的 AI 编程 Agent 互相派活。Codex CLI、Cursor CLI、Antigravity、Claude，或任意命令行工具和 HTTP 模型，都可以把任务投到对方的收件箱，执行、读取结果并评审。本机收件箱以 JSON 文件存放消息。
 
+> **2.0.0rc1 本地候选版**　从浮窗打开[任务工作台](docs/workbench.zh-CN.md)，按设备和执行者定位本轮任务、查看工作树差异，或给指定执行者留言。本人直发逐次核验。原有自动派单继续按既有授权执行。[预览与升级说明](docs/release-candidate.zh-CN.md) · [验收卡](docs/verification/index.md)
+>
+> 公共仓库的默认分支可能仍是较早版本。要检查 2.0，请使用同一份候选源码与桌面外壳。
+
 - **基础协作**使用 Python 3.9 或更高版本的标准库，支持 macOS 和 Linux。
 - **[本机场景和逐轮验收](docs/local-scenes.zh-CN.md)** 支持在空白项目派人工单，在视频项目接入本机 FFmpeg 与 ffprobe。
 - **[跨设备协作](docs/peers.zh-CN.md)** 由发单 Agent 选机、派单、查收和验收。已授权能力内自动执行。添加设备、扩大权限、合入导出时才需用户在任一参与端验证。浮窗可查看工单、文件差异和视频复验证据。
@@ -19,7 +23,7 @@ Collab 是一个放在本机文件系统里的协作收件箱，让不同的 AI 
 
 - **收件箱与工单**：四种留言，`call`（任务）、`report`（回执）、`review`（评价）和 `reply`（回应）。
 - **安全派发**：执行器用参数列表直接启动进程，不经过 shell，并拒绝越权跳过类标志。
-- **MCP 服务与 Skill**：`collab mcp` 通过 stdio 提供 14 个工具，`collab setup` 安装 Skill 文件，新会话能自己发现 Collab。
+- **MCP 服务与 Skill**：`collab mcp` 通过 stdio 提供 15 个工具，`collab setup` 安装 Skill 文件，新会话能自己发现 Collab。
 - **项目与上下文**：留言按项目归组，`collab context` 为每个 Agent 输出压缩后的时间线。
 - **本地浮层**：绑定 `127.0.0.1` 的网页浮层，显示工单、交付和额度。macOS 上可选菜单栏外壳，让浮层置顶悬浮。
 - **其他**：按工单隔离的 Git worktree、OpenAI 兼容的 API 通道、项目记忆和额度跟踪。

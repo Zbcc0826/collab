@@ -1257,13 +1257,13 @@ class QuotaTests(unittest.TestCase):
         server = mcp_server.CollabMCPServer(self.root)
         response = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         names = [tool["name"] for tool in response["result"]["tools"]]
-        # MCP 工具集扩至 14（含 memory_record / memory_resolve），仍不含 quota
+        # MCP 工具集包含绑定身份的单条留言读取，仍不含 quota 或 owner 发送
         self.assertEqual(len(names), mcp_server.MCP_TOOL_COUNT)
         self.assertEqual(set(names), {
             "collab_guide", "collab_context", "collab_list_messages", "collab_show_message",
             "collab_post_call", "collab_post_review", "collab_post_reply", "collab_run",
             "collab_wait", "collab_pickup", "collab_cancel", "collab_api_chat",
-            "collab_memory_record", "collab_memory_resolve",
+            "collab_memory_record", "collab_memory_resolve", "collab_owner_read",
         })
         self.assertFalse(any("quota" in name for name in names))
 

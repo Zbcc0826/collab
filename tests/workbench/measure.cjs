@@ -86,7 +86,7 @@ async function measure(page,selectors,prefix,{columns=[],guides=['frame','row','
       const txt=title.font+'/'+title.line+(title.baseline?'  base '+title.baseline:'');
       label(title.x+4,title.y-17,txt,base);
     }
-    document.body.append(svg);
+    (document.querySelector('dialog[open]')||document.body).append(svg);
     return measured;
   },{selectors,columns,guides});
   await page.screenshot({path:prefix+'-guides.png',scale:'css',animations:'disabled'});

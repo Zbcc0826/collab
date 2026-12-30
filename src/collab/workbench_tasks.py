@@ -31,7 +31,7 @@ _VERDICT = {"accept": "通过", "reject": "拒绝", "revise": "需修改"}
 _EXEC = {"pending": "待派", "prepared": "待派", "open": "待派", "sending": "待接单",
          "waiting": "待接单", "queued": "排队中", "starting": "启动中", "running": "运行中",
          "cancelling": "中止请求", "cancelled": "已中止", "done": "已结束", "error": "错误",
-         "failed": "错误", "timeout": "超时", "revoked": "已撤权"}
+         "failed": "错误", "timeout": "超时", "revoked": "已撤权", "expired": "已过期", "blocked": "已阻断"}
 _PRIVATE = re.compile(r"""(?i)(?:[a-z]:[\\/]|(?:^|[\s~'"=:：，、(（<])/(?!\s)|\\\\|"""
                       r"\$(?:HOME|USERPROFILE)\b|(?:/|\\)(?:Users|home|private|Volumes|var|tmp|root)[/\\])")
 _RESOURCE = re.compile(r"(?i)out of memory|no space left|disk full|资源不足|额度不足|配额不足|队列已满|显存不足")
@@ -242,6 +242,9 @@ def _status(state, delivery, verdict, *, approval="", note="", offline=False, in
         if note:
             text = _text(note, 120)
             reason = text if text.startswith(reason) else reason + " · " + text
+    elif state in ("expired", "blocked"):
+        stage, risk = "develop", "blocked"
+        reason = _text(note, 120) or ("超过接单时限，未启动" if state == "expired" else "执行条件不符，本轮已阻断")
     elif state in ("revoked", "cancelled"):
         stage, risk = "develop", "blocked"
         reason = _text(note, 120) or ("设备授权已撤销" if state == "revoked" else "本轮已中止")
@@ -654,7 +657,8 @@ def _peer_tasks(root, scope, issues, selected):
         _public(path)
         peer_store._safe(folder, True)
         peer_store._safe(path, False)
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", timeout=.3, uri=True)) as db:
+        with peer_store.connection_guard(path), contextlib.closing(
+                sqlite3.connect(path.as_uri() + "?mode=ro", timeout=.3, uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA trusted_schema=OFF")

@@ -378,6 +378,36 @@ class WorkbenchTreeTests(unittest.TestCase):
         self.save(msg)
         self.assertEqual(self.scan(), [])
 
+    def test_apply_invalidates_prior_and_inflight_worktree_views(self):
+        started, resume = threading.Event(), threading.Event()
+        before = dict(trees=[], scanned_at=42, pending=False, issues=["before"])
+        after = dict(trees=[], scanned_at=42, pending=False, issues=["after"])
+        def delayed(*args):
+            if not started.is_set():
+                started.set()
+                self.assertTrue(resume.wait(3))
+                return before
+            return after
+        with patch.object(trees, "_scan", return_value=before):
+            self.assertEqual(self.poll(), before)
+            end = time.monotonic() + 5
+            while trees.snapshot(self.root, "default")["pending"]:
+                self.assertLess(time.monotonic(), end)
+                time.sleep(.01)
+        with patch.object(trees, "_scan", side_effect=delayed):
+            self.assertTrue(trees.snapshot(self.root, refresh=True)["pending"])
+            self.assertTrue(started.wait(1))
+            trees.invalidate(self.root)
+            self.assertTrue(trees.snapshot(self.root, "default")["pending"])
+            self.assertIsNone(trees.snapshot(self.root)["scanned_at"])
+            resume.set()
+            self.assertEqual(self.poll(), after)
+            end = time.monotonic() + 5
+            while trees.snapshot(self.root, "default")["pending"]:
+                self.assertLess(time.monotonic(), end)
+                time.sleep(.01)
+            self.assertEqual(trees.snapshot(self.root, "default"), after)
+
     def test_nonblocking_cache_refresh_isolation_and_expiry(self):
         self.init()
         self.post()

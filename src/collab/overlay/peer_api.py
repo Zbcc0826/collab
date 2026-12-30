@@ -35,7 +35,27 @@ def dashboard(root, project_id, before, todo=False, **filters):
     store = _open(root, project_id)
     if before is not None:
         require(before.isascii() and before.isdigit() and 0 < int(before) < 2**63, "翻页参数无效")
-    return dict(ok=True, **store.dashboard(int(before) if before else None, todo=todo, **filters))
+    response = store.dashboard(int(before) if before else None, todo=todo, **filters)
+    # An SSH peer may be connected even when its v1 worker is stopped.
+    # Return only capability counts. No private routes or model settings.
+    from collab import peer_direct
+    try:
+        with store.tx(False) as db:
+            links = {r["id"]: r for r in db.execute(
+                "SELECT id,enabled,outbound,error,last_seen FROM links WHERE enabled=1")}
+            for row in response["peers"]:
+                if row["enabled"] and row["online"] and row["id"] in links:
+                    status = peer_direct._remote(db, links[row["id"]])
+                    targets = status["targets"]
+                    row["direct"] = dict(
+                        supported=status["supported"], online=status["online"],
+                        notes=sum("note" in r["modes"] for r in targets),
+                        busy=sum(r["busy"] and "task" in r["modes"] for r in targets),
+                        ready=sum(not r["busy"] and "task" in r["modes"] for r in targets))
+    except (sqlite3.Error, ValueError, TypeError, LookupError, OSError):
+        # The original job queue remains usable while the owner lane is unavailable.
+        pass
+    return dict(ok=True, **response)
 
 
 def serve_file(handler, root, params):

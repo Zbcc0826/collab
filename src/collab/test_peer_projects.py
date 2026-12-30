@@ -11,7 +11,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from collab import peer_checks, peer_consent, peer_project as project, peer_worker, test_peer_agents, test_peers
 from collab.peer_model import ACTORS, AGY, CLAUDE, CODEX, GROK, LINUX_PROJECT, MAC_TASKS, PROJECTS, TASK
@@ -307,6 +307,41 @@ class Projects(test_peers.Nodes):
             project.verify(dict(plan, run_id="run_"+"0"*32), raw, files)
         with self.assertRaises(ValueError):
             project.verify(plan, project.build(**dict(SPEC, prompt="other")), files)
+
+
+class Residency(unittest.TestCase):
+    """Keep the resource guard live even if a macOS pid sample races exit or exec."""
+    def check(self, readings):
+        import itertools
+        values = itertools.chain(readings, itertools.repeat(readings[-1]))
+        with tempfile.TemporaryDirectory() as tmp:
+            program = ("import time; time.sleep(.12); "
+                       "print('COLLAB-TEST [1, 1, 0, 0]')")
+            cmd = [sys.executable, "-I", "-B", "-S", "-c", program]
+            with patch.object(peer_checks, "_rss_probe", return_value=lambda pid: next(values)):
+                result = peer_checks._run(cmd, tmp, lambda: False)
+            return result
+
+    def test_exit_race_still_reaps_exact_child_and_closes_pipe(self):
+        for alive in (False, True):
+            child = Mock(pid=123)
+            child.poll.return_value = None
+            child.wait.side_effect = [subprocess.TimeoutExpired("synthetic", .05) if alive else 0, 0]
+            with patch.object(peer_checks.os, "killpg", side_effect=PermissionError) as kill_group:
+                peer_checks._close_test(child)
+            kill_group.assert_called_once_with(child.pid, peer_checks.signal.SIGKILL)
+            self.assertEqual(child.kill.call_count, int(alive))
+            child.wait.assert_called_with(timeout=3)
+            child.stdout.close.assert_called_once_with()
+
+    def test_single_unavailable_sample_requires_recheck(self):
+        self.assertEqual(self.check([None, 1024]), ("passed", (1, 1, 0, 0)))
+
+    def test_missing_monitor_and_over_budget_both_fail_closed(self):
+        over = peer_checks.MAX_RSS + 1
+        self.assertEqual(self.check([None]), ("error", (0, 0, 0, 0)))
+        self.assertEqual(self.check([None, over]), ("limit", (0, 0, 0, 0)))
+        self.assertEqual(self.check([over, 1024]), ("limit", (0, 0, 0, 0)))
 
 
 @unittest.skipUnless(os.getenv("COLLAB_PEER_PROJECT_TESTS") == "1", "opt-in local offline test sandboxes")

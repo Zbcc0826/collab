@@ -310,7 +310,7 @@ class MemoryInterfaceTests(unittest.TestCase):
         self.assertIn("一次性执行器任务", body)
         self.assertIn(decision_id, body)
 
-    def test_setup_skill_mentions_fourteen_tools(self) -> None:
+    def test_setup_skill_mentions_fifteen_tools(self) -> None:
         from collab import setup_client
 
         text = setup_client.render_skill_md(
@@ -320,9 +320,9 @@ class MemoryInterfaceTests(unittest.TestCase):
             server_name="collab",
             include_mcp=True,
         )
-        self.assertIn("14 tools", text)
+        self.assertIn("15 tools", text)
         self.assertIn("collab_memory_record", text)
-        self.assertIn("14-Tool", text)
+        self.assertIn("15-Tool", text)
 
     def _seed_default_decision(self, text: str = "default 项目决定不应泄漏") -> dict[str, Any]:
         from collab import memory

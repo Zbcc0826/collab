@@ -13,17 +13,21 @@ if [[ -n "${COLLAB_PREVIEW_PORT:-}" ]]; then
   BUNDLE_ID="io.github.collab.overlay.preview"
   APP="build/Collab Preview.app"
   TMP_APP="build/.CollabPreview.app.tmp"
-  PREVIEW_TITLE="Collab 1.0 · 本机预览"
+  PREVIEW_TITLE="Collab 2.0 · 本机预览"
   if [[ "${COLLAB_PEER_PREVIEW:-}" == 1 ]]; then
     BUNDLE_ID="io.github.collab.overlay.peers"
     APP="build/Collab Devices.app"
     TMP_APP="build/.CollabDevices.app.tmp"
-    PREVIEW_TITLE="Collab 1.0 · 跨设备预览"
+    PREVIEW_TITLE="Collab 2.0 · 跨设备预览"
   fi
 fi
 command -v swiftc >/dev/null || { echo "需要先安装 Xcode 命令行工具：xcode-select --install"; exit 1; }
 
 VERSION="$(PYTHONPATH=../src python3 -B -S -c 'from collab import __version__; print(__version__)')"
+
+# Keep both CFBundle version strings numeric even for a Python pre-release.
+MARKETING_VERSION="${VERSION%%[abrc]*}"
+[[ "$MARKETING_VERSION" == <->.<->.<-> ]] || { echo "版本号格式错误"; exit 1; }
 
 mkdir -p build
 rm -rf "$TMP_APP"
@@ -50,8 +54,9 @@ cat > "$TMP_APP/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>CollabOverlay</string>
   <key>CFBundleExecutable</key><string>CollabOverlay</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleShortVersionString</key><string>${MARKETING_VERSION}</string>
+  <key>CFBundleVersion</key><string>${MARKETING_VERSION}</string>
+  <key>CollabVersion</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSAppTransportSecurity</key><dict>

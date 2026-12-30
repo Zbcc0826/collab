@@ -29,7 +29,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     return year+pair(date.getMonth()+1)+'-'+pair(date.getDate())+' '+clock;
   }
   const nodeLabel = p => p.label + ' · ' + tail(p.id);
-  const status = p => !p.enabled ? '已撤权' : !p.actions.length && !p.inbound.length ? '未授权' : !p.online ? '离线' : p.worker ? '在线' : '执行器未启动';
+  const status = p => !p.enabled ? '已撤权' : p.online ? '在线' : '离线';
   const sheet = () => el('div','scene-sheet peer-sheet');
   const note = s => el('p','peer-caption',s);
   const row = (...items) => {const r=el('div','m-acts'); r.append(...items); return r;};
@@ -166,7 +166,7 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
     const summary=el('summary'), image=el('span','peer-device-icon'), info=el('span','peer-device-text');
     image.append(icon('nodes'));
     const enabled=data.peers.filter(p=>p.enabled);
-    const live=enabled.filter(p=>p.online && p.worker);
+    const live=enabled.filter(p=>p.online);
     const one=enabled.length===1 && enabled[0];
     const caption=!data.peers.length?'未配对':!enabled.length?'已撤权':one?status(one):live.length+'/'+enabled.length+' 在线';
     const pending=enabled.reduce((n,p)=>n+p.pending,0);
@@ -182,13 +182,13 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
       return line;
     };
     const here=el('div','peer-device-item');
-    here.append(head('本机 · ',data.node,data.worker?'接单中':'执行器未启动',data.worker));
-    if (!data.worker) here.append(el('p','peer-advice','请启动本机执行器。等待期间仍可收发工单。'));
+    here.append(head('本机 · ',data.node,data.worker?'接单中':'工单执行器未启动',data.worker));
+    if (!data.worker) here.append(el('p','peer-advice','本机可收发消息。要自动接单，请启动工单执行器。'));
     panel.append(here);
     if (!data.peers.length) panel.append(note('尚未配对。在两端初始化节点后，从能连接另一端的电脑添加设备。'));
     for (const p of data.peers) {
       const item=el('div','peer-device-item');
-      item.append(head('',p,status(p),p.online&&p.worker));
+      item.append(head('',p,status(p),p.enabled&&p.online));
       for (const permit of (data.approvals||[]).filter(item=>item.peer===p.id)) {
         const kind={pair:'添加设备',expand:'扩大权限',export:'导出交付'}[permit.kind];
         item.append(note(kind+' · '+(permit.state==='submitted'?'已确认，正在同步':'等待任一端通过系统验证')));
@@ -198,6 +198,15 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
         meta.append(el('span',p.pending?'is-pending':'','待同步 '+p.pending+' 条'),
           el('span','',p.last_seen?'上次通信 '+stamp(p.last_seen):'尚未连接'));
         item.append(meta);
+        if(p.online) {
+          const lane=p.direct;
+          const desc=!lane||!lane.online?'状态待核对':!lane.supported?'1.0 或未协商直发':
+            lane.notes?('可留言 '+lane.notes+' 人 · 可接新任务 '+lane.ready+' 人'):
+            lane.ready?'可接新任务 '+lane.ready+' 人':lane.busy?'执行者忙碌中':'暂无已授权的执行者';
+          const direct=el('div','peer-cap-row');
+          direct.append(el('span','','直发'),el('span','',desc));
+          item.append(direct);
+        }
         for (const [label,list] of [['可派单',p.actions],['可接单',p.inbound]]) {
           const caps=el('div','peer-cap-row');
           caps.append(el('span','',label),el('span','',list.map(a=>actions[a]||a).join('、')||'无'));
@@ -208,7 +217,8 @@ export function createPeers({$, el, svgEl, sceneButton: button, field, choices, 
       if (!p.enabled) advice='历史工单仍可查看。要恢复协作，请使用新节点重新配对。';
       else if (!p.online) advice=(p.error?p.error+'。':'')+'检查两端网络和 SSH 连接。'+
         (p.actions.length?'Agent 发出的工单会在恢复后自动投递。':'');
-      else if (!p.worker) advice='请在对端启动执行器。已投递的工单会排队等待。';
+      else if (!p.actions.length&&!p.inbound.length) advice='尚未授权协作能力。';
+      else if (!p.worker) advice='工单执行器未启动，Agent 工单将排队等待。';
       else if (!p.actions.length && p.inbound.length) advice='这台设备目前仅可向本机派单。';
       if (advice) item.append(el('p','peer-advice',advice));
       panel.append(item);

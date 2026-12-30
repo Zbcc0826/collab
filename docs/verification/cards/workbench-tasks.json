@@ -1,0 +1,307 @@
+{
+  "schema": 1,
+  "card_id": "workbench-tasks",
+  "revision": 2,
+  "series": "2.0",
+  "feature": "任务列表、看板、依赖和指定轮次的详情",
+  "component": "workbench-tasks",
+  "risk": "standard",
+  "entry": "浮层 → 工作台 → 任务列表。用侧栏选项目，按 / 搜索任务或轮次，再进入看板、依赖和本轮交付。",
+  "preconditions": [
+    "在独立源码和临时 HOME，用 tests/workbench/fixture.py 生成两个项目、三个设备、17 项任务及 8 个工作树身份。同名执行者必须按设备区分，禁用模型。",
+    "Chromium 与 WebKit 分包核验。固定 FIXTURE_AT、浅色主题、1 倍图和顶部滚动位置。只给 measure.cjs 设置批准的 1.0 基线 BASELINE_SRC，当前候选测试必须移除该变量。",
+    "使用全新的相对输出目录。把每条命令的日志和指定 PNG 原名复制到本轮卡目录。额外保存 hud.json、list.json 和 interaction.json，人工比对数据指纹、间距、可读性和操作路径。",
+    "准备超时旧轮 run_00000601、已重跑的新轮和无工作树项目。用同名 codex 分别测试自由搜索和仅限执行者过滤。"
+  ],
+  "selectors": [
+    "[data-workbench=tasks]",
+    "[data-view=tasks]",
+    "#hierarchy",
+    "#search",
+    "#agent",
+    "#device",
+    "#project",
+    "#state",
+    "[data-key=\"only-agent\"]",
+    "[data-key=\"mode:board\"]",
+    "[data-key=\"mode:graph\"]",
+    "[data-key=\"round:run_00000601\"]",
+    "#inspector",
+    "#evidence summary",
+    "#output summary",
+    "#refresh"
+  ],
+  "tests": [
+    {
+      "id": "task-projection",
+      "mode": "synthetic",
+      "platform": "any",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "-v",
+        "collab.test_workbench_tasks.Local.test_read_only_and_old_call_without_runner",
+        "collab.test_workbench_tasks.Local.test_ack_accept_reply_and_retry_never_cross_rounds",
+        "collab.test_workbench_tasks.Local.test_ignored_forged_and_unscoped_acceptance",
+        "collab.test_workbench_tasks.Local.test_project_scope_and_group_validation_without_watch_changes",
+        "collab.test_workbench_tasks.Peers.test_two_projects_three_devices_same_call_ids_and_agents",
+        "collab.test_workbench_tasks.Peers.test_offline_cancel_uncertain_lost_review_and_revocation"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "载入没有绑定执行器的旧工单和仅含完成报告的本机单。",
+          "expected": "可查看旧工单，执行结束和验收独立。读取不写入消息或配对状态。",
+          "marker": "test_read_only_and_old_call_without_runner"
+        },
+        {
+          "category": "race",
+          "action": "查收与验收后重跑，再查看旧轮回复。",
+          "expected": "新轮次保留自己的交付状态，旧轮回复、结果和验收来源仍可准确读取。",
+          "marker": "test_ack_accept_reply_and_retry_never_cross_rounds"
+        },
+        {
+          "category": "permission",
+          "action": "分别构造错误发起人、执行者、项目及轮次的验收记录。",
+          "expected": "伪造或缺少轮次归属的记录均不能使任务通过。",
+          "marker": "test_ignored_forged_and_unscoped_acceptance"
+        },
+        {
+          "category": "negative",
+          "action": "加入未知依赖、重复成员、循环边和另一项目记录。",
+          "expected": "只显示明确归属关系，异常有提示。旧监听器不消费任务组定义。",
+          "marker": "test_project_scope_and_group_validation_without_watch_changes"
+        },
+        {
+          "category": "positive",
+          "action": "让不同来源复用相同工单号和执行者。",
+          "expected": "项目和来源仍参与身份识别，列表与详情不串单。",
+          "marker": "test_two_projects_three_devices_same_call_ids_and_agents"
+        },
+        {
+          "category": "negative",
+          "action": "模拟离线、中止未确认、验收状态丢失与撤权。",
+          "expected": "未确认状态不能成为已中止、已通过或自动重跑的依据。",
+          "marker": "test_offline_cancel_uncertain_lost_review_and_revocation"
+        }
+      ],
+      "screens": {}
+    },
+    {
+      "id": "workbench-web",
+      "mode": "browser",
+      "platform": "any",
+      "command": [
+        "node",
+        "tests/workbench/check.cjs",
+        "qa-check"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "展开对齐搜索结果的执行证据和输出，进入差异后返回。",
+          "expected": "输出含 run_00001101，分支和补丁属于同一轮，返回原任务。",
+          "marker": "PASS 本轮输出、证据、工作树、差异与返回均绑定 0011 / 00001101"
+        },
+        {
+          "category": "negative",
+          "action": "搜索 run_00000601，分别查看列表、看板、依赖并叠加错误筛选，再搜索 codex。",
+          "expected": "仅命中超时旧轮，查收语义一致。自由搜索区分发起人，仅执行者过滤命中 3 项。",
+          "marker": "PASS 搜索旧轮时，三视图、状态过滤和详情一致。区分发起人和执行者"
+        },
+        {
+          "category": "positive",
+          "action": "切换三个视图并点击任务和依赖前项。",
+          "expected": "17 个唯一身份完全一致，依赖前项定位正确任务。",
+          "marker": "PASS 实际点击看板与依赖节点，三视图 17 个主键一致"
+        },
+        {
+          "category": "negative",
+          "action": "依次选择 codex、另一项目、同名在线和离线设备及阻塞状态。",
+          "expected": "空组合不会泄露其他项目任务。指定设备各显示一条且在线状态不同，阻塞筛选显示两项。",
+          "marker": "PASS 项目、执行者、同名在线和离线设备、状态与空结果"
+        },
+        {
+          "category": "positive",
+          "action": "900 × 720 下用 Enter、Shift+Tab、方向键和 Esc 操作。",
+          "expected": "详情与侧栏按需约束键盘焦点，退出后归还对应入口。",
+          "marker": "PASS 键盘打开、侧栏方向键、窄屏焦点封闭和 Esc 焦点归还"
+        },
+        {
+          "category": "positive",
+          "action": "从 260 到 1440 宽检查列表、看板、依赖和详情的对齐与可读性。",
+          "expected": "普通文字对比度至少 4.5，大字至少 3，列头偏差小于 1.1 像素。无整页横溢、未命名控件和额外动效。",
+          "marker": "PASS 11 个视口、正文对比度、表头列对齐、控件命名与减少动效"
+        },
+        {
+          "category": "race",
+          "action": "滚动后聚焦列表中部，注入新单并刷新。",
+          "expected": "任务从 17 增到 18，焦点不换目标，原行视口偏移小于 2 像素，未发出写请求。",
+          "marker": "PASS 真实新单到达时保持阅读位置和原焦点，只读路径无 POST"
+        },
+        {
+          "category": "permission",
+          "action": "从浮层打开工作树，返回后点击本机头像再收起。",
+          "expected": "独立窗口定位工作树。头像仅展示发消息入口，收起后隐藏工作台入口。",
+          "marker": "PASS 浮层独立窗口、头像联系人入口和折叠隔离"
+        },
+        {
+          "category": "positive",
+          "action": "展开并排详情，在 900 宽检查同名设备与五列看板，再到 260 宽检查工作树计数。",
+          "expected": "设备短编号完整。900 宽五个阶段的列头均可见。260 宽文件数与未跟踪数不拆字。",
+          "marker": "PASS 并排详情与中窗可区分同名设备，看板五列可见，窄窗工作树计数不拆字"
+        }
+      ],
+      "screens": {
+        "offline.png": [
+          1440,
+          900
+        ]
+      }
+    },
+    {
+      "id": "hud-baseline",
+      "mode": "browser",
+      "platform": "any",
+      "command": [
+        "node",
+        "tests/workbench/measure.cjs",
+        "qa-baseline"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "用隔离的旧版源码和同一组合成工单，先拍摄 260 × 620 原浮层，再取行距、文本基线及左右边界。",
+          "expected": "保留一倍原图和来自 DOM 实测的标注图，起始滚动位置为 0。",
+          "marker": "260 {"
+        },
+        {
+          "category": "positive",
+          "action": "将旧浮层视口设为 900 × 720，检查首行、标题、执行者与时间。",
+          "expected": "原图与测量图覆盖同一视口。记录字号、行高、列距和对齐位置。",
+          "marker": "900 {"
+        },
+        {
+          "category": "positive",
+          "action": "在 1440 × 900 采集同一列表，核对数据指纹和主题。",
+          "expected": "三档均生成原图与辅助线图。单独保留 hud.json 供前后数据及测量复核。",
+          "marker": "1440 {"
+        }
+      ],
+      "screens": {
+        "hud-260.png": [
+          260,
+          620
+        ],
+        "hud-900.png": [
+          900,
+          720
+        ],
+        "hud-1440.png": [
+          1440,
+          900
+        ],
+        "hud-260-guides.png": [
+          260,
+          620
+        ],
+        "hud-900-guides.png": [
+          900,
+          720
+        ],
+        "hud-1440-guides.png": [
+          1440,
+          900
+        ]
+      }
+    },
+    {
+      "id": "workbench-shots",
+      "mode": "browser",
+      "platform": "any",
+      "command": [
+        "node",
+        "tests/workbench/screens.cjs",
+        "qa-candidate"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "在同一数据下记录 260 宽和 900 宽列表、看板、依赖及测量辅助线。",
+          "expected": "900 宽视口首行高 64 像素，页面宽度为 900。窄屏保留可读状态和完整详情入口。",
+          "marker": "900 64 900"
+        },
+        {
+          "category": "positive",
+          "action": "采集宽屏列表、看板、依赖、详情和测量辅助线，与原浮层对比。",
+          "expected": "1440 宽视口首行高 64 像素，页面没有横溢。逐项复核标题、编号、时间和状态的视觉顺序。",
+          "marker": "1440 64 1440"
+        }
+      ],
+      "screens": {
+        "list-260.png": [
+          260,
+          620
+        ],
+        "list-900.png": [
+          900,
+          720
+        ],
+        "list-1440.png": [
+          1440,
+          900
+        ],
+        "list-260-guides.png": [
+          260,
+          620
+        ],
+        "list-900-guides.png": [
+          900,
+          720
+        ],
+        "list-1440-guides.png": [
+          1440,
+          900
+        ],
+        "board-260.png": [
+          260,
+          620
+        ],
+        "board-900.png": [
+          900,
+          720
+        ],
+        "board-1440.png": [
+          1440,
+          900
+        ],
+        "deps-260.png": [
+          260,
+          620
+        ],
+        "deps-900.png": [
+          900,
+          720
+        ],
+        "deps-1440.png": [
+          1440,
+          900
+        ],
+        "detail-260.png": [
+          260,
+          620
+        ],
+        "detail-900.png": [
+          900,
+          720
+        ],
+        "detail-1440.png": [
+          1440,
+          900
+        ]
+      }
+    }
+  ]
+}

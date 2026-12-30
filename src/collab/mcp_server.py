@@ -81,7 +81,7 @@ PICKUP_NOTE = (
     "collab_pickup(id=..., run_id=..., snapshot_id=..., ack=True)，标记该轮「已查收」。"
 )
 # 含 collab_memory_record / collab_memory_resolve 后的固定工具数
-MCP_TOOL_COUNT = 14
+MCP_TOOL_COUNT = 15
 # MCP context 文本通道中项目记忆摘要的字数上限（structuredContent 仍保留完整 query 结果）
 _MEMORY_CONTEXT_TEXT_MAX_CHARS = 4_000
 
@@ -1173,6 +1173,7 @@ class CollabMCPServer:
         self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "collab_guide": self._tool_guide,
             "collab_context": self._tool_context,
+            "collab_owner_read": self._tool_owner_read,
             "collab_list_messages": self._tool_list_messages,
             "collab_show_message": self._tool_show_message,
             "collab_post_call": self._tool_post_call,
@@ -1250,6 +1251,22 @@ class CollabMCPServer:
                     "additionalProperties": False,
                 },
                 "annotations": _ro_hint(),
+            },
+            {
+                "name": "collab_owner_read",
+                "description": (
+                    "Locked execution identity only. At a safe checkpoint, explicitly read one pending owner note "
+                    "or queued supplement by source + id from collab_context.owner_unread. Marks this one message "
+                    "read. It does not authorize changes, grant access, or inject anything into a running task."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"project": {"type": "string"}, "source": {"type": "string"},
+                                   "id": {"type": "string"}},
+                    "required": ["project", "source", "id"],
+                    "additionalProperties": False,
+                },
+                "annotations": _write_hint(),
             },
             {
                 "name": "collab_context",
@@ -1863,6 +1880,16 @@ class CollabMCPServer:
             return _optional_bool(args, "include_memory", default=False)
         return False
 
+    def _tool_owner_read(self, args: dict[str, Any]) -> dict[str, Any]:
+        from collab import owner_mail
+        if not self.default_agent or set(args) != {"project", "source", "id"}:
+            raise PermissionError("读取所有者留言需要锁定执行者身份和准确的消息编号。")
+        caller, locked = self._resolve_caller(args, "agent")
+        self._require_project_scope(args["project"], caller, locked)
+        result = owner_mail.read(self.root, args["project"], caller, args["source"], args["id"])
+        return _tool_ok("所有者留言，不包含额外授权。请在对应任务的安全节点核对。\n" +
+                        json.dumps(result, ensure_ascii=False), result)
+
     def _tool_context(self, args: dict[str, Any]) -> dict[str, Any]:
         project = _optional_str(args, "project") or projects.DEFAULT_ID
         agent, is_locked = self._resolve_caller(args, "agent")
@@ -1943,6 +1970,19 @@ class CollabMCPServer:
         if view is not None:
             payload["remote"] = view
             text_out += "\n" + peer_agents.describe(view)
+        if is_locked:
+            from collab import owner_store
+            if owner_store.exists(self.root):
+                from collab import owner_mail, owner_policy
+                try:
+                    notes = owner_mail.list_for(self.root, project, agent)
+                except (PermissionError, *owner_policy.ERRORS):
+                    text_out += "\n所有者收件箱暂不可用。"
+                else:
+                    if notes:
+                        payload["owner_unread"] = notes
+                        text_out += ("\n所有者留言待明确读取。请在对应任务的安全节点逐条使用 collab_owner_read，"
+                                     "不会实时注入，不授予权限。\n" + json.dumps(notes, ensure_ascii=False))
         return _tool_ok(text_out, payload)
 
     def _tool_list_messages(self, args: dict[str, Any]) -> dict[str, Any]:

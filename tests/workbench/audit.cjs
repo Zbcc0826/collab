@@ -49,7 +49,7 @@ async function audit(page,view,opts={}){
         if(!e.getAttribute('aria-label')&&!e.textContent.trim()&&!e.closest('label')&&!e.getAttribute('aria-labelledby'))
           result.issues.push(['缺少名称',id(e)]);
       }
-      if(e.matches('#app,#workspace,#head,#sidebar,#stage,.tr,button.tr,.branch-route,.dep-line,.detail-body,#controls,#filters,.detail-top,.detail-actions,.detail-body section,.ticket,.board,.branch-name,.outline-row,.round-link,#inspector,dialog,.owner-form,.message-form,.message-footer')
+      if(e.matches('#app,#workspace,#head,#sidebar,#stage,.tr,button.tr,.branch-route,.dep-line,.detail-body,#controls,#filters,.detail-top,.detail-actions,.detail-body section,.ticket,.board,.branch-name,.outline-row,.round-link,#inspector,dialog,.letter-body,.letter-foot,.mail-row,.mail-modes,.file-form,.destinations,.mail-field,.receipt-log')
         &&e.scrollWidth>e.clientWidth+1 && !e.matches('.ell,.board')) result.overflow.push([id(e),e.scrollWidth,e.clientWidth]);
       if(result.reduced&&(cs.animationName!=='none'||parseFloat(cs.transitionDuration)>0))result.animated.push(id(e));
     }

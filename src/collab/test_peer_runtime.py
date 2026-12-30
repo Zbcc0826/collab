@@ -62,15 +62,19 @@ class RuntimeRoutes(unittest.TestCase):
         """模拟运行中由另一个 CLI 进程完成配对：A 端登记 host，对端只登记入站。"""
         key = secrets.token_bytes(32)
         host = host or other.id
-        seed_pair(self.a, other.id, other.node["label"], key, [FILE], [FILE], host, "preview")
+        # Match peer_link.pair: the remote has enrolled by the time the
+        # watch thread can see a dialable outbound row. Publishing it earlier
+        # could send a healthy route into the intentionally hung fixture.
         seed_pair(other, self.a.id, self.a.node["label"], key, [FILE], [FILE])
-        self.remotes[host] = str(other.root)
+        if host != HANG:
+            self.remotes[host] = str(other.root)
+        seed_pair(self.a, other.id, other.node["label"], key, [FILE], [FILE], host, "preview")
 
     def fake_ssh(self, host, directory, action, peer):
         self.assertEqual((directory, action, peer), ("preview", "serve", self.a.id))
         with self.lock:
             self.dials.append(host)
-        if host not in self.remotes:
+        if host == HANG:
             return [sys.executable, "-B", "-c", "import time;time.sleep(60)"]
         return [sys.executable, "-B", "-c",
                 "import sys;sys.path.insert(0,sys.argv[1]);"
@@ -137,7 +141,6 @@ class RuntimeRoutes(unittest.TestCase):
 
     def test_hung_target_isolated_and_close_reaps_only_own_children(self):
         self.link(self.b, host=HANG)
-        self.remotes.pop(HANG)
         self.link(self.c)
         bystander = subprocess.Popen([sys.executable, "-B", "-c", "import time;time.sleep(60)"])
         self.addCleanup(bystander.wait)

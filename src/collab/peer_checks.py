@@ -271,7 +271,17 @@ def _run(cmd, cwd, cancelled):
                     return "timeout", empty
                 if resident and proc.poll() is None:
                     used = resident(proc.pid)
-                    if (used is None and proc.poll() is None) or (used or 0) > MAX_RSS:
+                    if used is None and proc.poll() is None:
+                        # A task can disappear from proc_pidinfo just before
+                        # waitpid observes exit. Reap or sample the same child
+                        # once more within a fraction of the 50 ms poll period.
+                        try:
+                            proc.wait(timeout=.01)
+                        except subprocess.TimeoutExpired:
+                            used = resident(proc.pid)
+                            if used is None and proc.poll() is None:
+                                return "error", empty
+                    if used is not None and used > MAX_RSS:
                         return "limit", empty
                 for key, _ in events.select(.05):
                     chunk = os.read(key.fd, 8192)
@@ -285,12 +295,25 @@ def _run(cmd, cwd, cancelled):
         except (ValueError, TypeError, OverflowError):
             return "error", empty
     finally:
+        _close_test(proc)
+
+
+def _close_test(proc):
+    try:
         if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            except PermissionError:
+                # A process group can already be gone while the child is
+                # exiting. Wait for that child, then signal only it if live.
+                try:
+                    proc.wait(timeout=.05)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         proc.wait(timeout=3)
+    finally:
         proc.stdout.close()
 
 

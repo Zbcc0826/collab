@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -12,7 +13,7 @@ import sys
 import threading
 import time
 
-from collab import peer_guard, peer_vault
+from collab import peer_direct, peer_guard, peer_vault
 from collab.peer_model import CURSOR, FILE, TASK, VIDEO, decode, encode, exact, identifier, pack, require
 from collab.peer_store import Store
 from collab.peer_wire import Wire, WireError
@@ -27,7 +28,10 @@ def ssh_command(host, directory, action, peer=None):
             "远端安装目录须为主目录下的相对路径，只允许英文字母、数字、下划线、点和短横线")
     require(action in ("enroll", "serve"), "不支持的远端动作")
     # SSH parses the command on the remote host. Only the above ASCII allow-list is interpolated.
-    fixed = f'cd "$HOME/{directory}" && export COLLAB_ROOT="$PWD" && exec /usr/bin/python3 -B bin/collab peer {action}'
+    # A v1 endpoint ignores the static marker. No new CLI option or first-packet
+    # field can reach an old parser.
+    marker = " COLLAB_DIRECT_V2=1" if action == "serve" else ""
+    fixed = f'cd "$HOME/{directory}" && export COLLAB_ROOT="$PWD"{marker} && exec /usr/bin/python3 -B bin/collab peer {action}'
     if action == "serve":
         fixed += " --peer " + identifier(peer)
     return ["/usr/bin/ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
@@ -83,23 +87,23 @@ def pair(store, host, directory, expected, send_cursor=False, receive_cursor=Fal
     return peer_consent.request(store, expected, "pair", dict(send=send, receive=receive))
 
 
-def exchange(store, peer, wire, *, initiator, stop=None, once=False):
+def exchange(store, peer, wire, *, initiator, stop=None, once=False, direct=False):
     wire.handshake(store.id, peer, store.pair_key(peer), initiator=initiator)
-    if initiator:
-        while not stop.is_set():
-            offered = store.outgoing(peer)
-            wire.send(offered)
-            returned = wire.recv()
-            changed = store.incoming(peer, returned)
-            if once and not (changed or offered["seq"] or returned["seq"]):
-                return
-            if not changed and not (offered["seq"] or returned["seq"]):
-                stop.wait(1.5)
-    else:
-        while True:
-            packet = wire.recv()
-            store.incoming(peer, packet)
-            wire.send(store.outgoing(peer))
+    with contextlib.closing(peer_direct.Session(store, peer, initiator=initiator, direct=direct)) as session:
+        if initiator:
+            while not stop.is_set():
+                offered = session.outgoing()
+                wire.send(offered)
+                returned = wire.recv()
+                changed = session.incoming(returned)
+                if not (changed or offered["seq"] or returned["seq"]):
+                    if once:
+                        return
+                    stop.wait(1.5)
+        else:
+            while True:
+                session.incoming(wire.recv())
+                wire.send(session.outgoing())
 
 
 def serve(store, peer):
@@ -109,7 +113,8 @@ def serve(store, peer):
     with exclusive(store, "in-"+peer) as held:
         require(held, "此设备已有会话")
         try:
-            exchange(store, peer, Wire(sys.stdin.buffer, sys.stdout.buffer), initiator=False)
+            exchange(store, peer, Wire(sys.stdin.buffer, sys.stdout.buffer), initiator=False,
+                     direct=os.environ.get("COLLAB_DIRECT_V2") == "1")
         finally:
             store.status(peer, "等待对端重新连接")
 

@@ -42,6 +42,16 @@ async function check(data) {
     assert.equal(await find('.tasks-table .tr[aria-label*="已结束"][aria-label*="未验证"]').count(),4);
     await click(task(11));await inspect('对齐搜索结果');
     await measure(p,'任务详情');
+    const verifyIds=async()=>{
+      const nodes=await find('.tasks-table .tr .device-tag').evaluateAll(tags=>tags.map(tag=>{
+        const a=tag.getBoundingClientRect(),b=tag.closest('.actor').getBoundingClientRect();
+        const line=tag.closest('.device-line');
+        return {id:tag.textContent.trim().slice(-8),fits:a.x>=b.x-1&&a.right<=b.right+1&&
+          line.scrollWidth<=line.clientWidth+1&&tag.scrollWidth<=tag.clientWidth+1};
+      }));
+      assert.equal(nodes.filter(n=>n.fits&&/^(22222222|33333333)$/.test(n.id)).length,2,JSON.stringify(nodes));
+    };
+    await verifyIds();
     assert.equal(await find('.outline-row.task.selected').count(),1);
     await click('#evidence summary');
     assert.ok((await find('#evidence').innerText()).includes('执行回执'));
@@ -149,6 +159,7 @@ async function check(data) {
     pass('8 个工作树身份一致，缺失目录明确阻断，外部树、复跑与反向跳转准确');
 
     await area(900,720);
+    await verifyIds();
     await find(task(10)).focus();await key('Enter');await inspect('切换文档');
     assert.equal(await find('#inspector').getAttribute('role'),'dialog');
     await key('Shift+Tab');assert.ok(await find('#inspector').evaluate(el=>el.contains(document.activeElement)));
@@ -163,14 +174,25 @@ async function check(data) {
         await click(task(11));await inspect('对齐搜索');
         await measure(p,'窄窗详情 '+w);await dialogClose();
         await mode('board');await measure(p,'窄窗看板 '+w);
+        if(w===900){
+          const lanes=await find('.lane-head').evaluateAll(list=>list.map(el=>{
+            const {left,right}=el.getBoundingClientRect();
+            return left>=0&&right<=innerWidth;
+          }));
+          assert.deepEqual(lanes,[true,true,true,true,true]);
+          assert.ok(await find('.ticket-context').getByText('另一端离线，等待同步',{exact:true}).first().isVisible());
+        }
         await mode('graph');await measure(p,'窄窗依赖 '+w);
         await mode('list');
         await click('#show-side');await click('[data-view=trees]');
         await mode('list');await measure(p,'窄窗工作树 '+w);
+        if(w===260)assert.ok(await find('.file-totals span').evaluateAll(tags=>tags.length>0&&
+            tags.every(tag=>tag.getBoundingClientRect().height<=19)));
         await mode('map');await measure(p,'窄窗关系图 '+w);
         await click('#show-side');await click('[data-view=tasks]');
       }
     }
+    pass('并排详情与中窗可区分同名设备，看板五列可见，窄窗工作树计数不拆字');
     pass('11 个视口、正文对比度、表头列对齐、控件命名与减少动效');
     const state=()=>p.evaluate(()=>({
       key:document.activeElement?.dataset.key,top:document.querySelector('#content').scrollTop,

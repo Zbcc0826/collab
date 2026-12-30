@@ -430,6 +430,195 @@ final class CollabBackend {
     }
 }
 
+// MARK: - Workbench route
+
+struct WorkbenchTarget: Equatable {
+    let parameters: [String: String]
+
+    init?(_ message: [String: Any]) {
+        guard message.count == 4, message["type"] as? String == "openWorkbench",
+              let view = message["view"] as? String, ["tasks", "trees", "messages"].contains(view),
+              let project = message["project"] as? String, project.utf8.count <= 32,
+              project.isEmpty || project.range(of: #"\A[a-z][a-z0-9-]{0,31}\z"#, options: .regularExpression) != nil,
+              let agent = message["agent"] as? String, agent.utf8.count <= 32,
+              agent.isEmpty || agent.range(of: #"\A[a-z][a-z0-9_-]{1,31}\z"#, options: .regularExpression) != nil
+        else { return nil }
+        parameters = ["view": view, "project": project, "agent": agent]
+    }
+
+    static func isHUD(_ url: URL?, port: Int) -> Bool {
+        url?.absoluteString == "http://127.0.0.1:\(port)/?desktop=1"
+    }
+
+    func url(port: Int) -> URL? {
+        guard (1...65535).contains(port) else { return nil }
+        var base = URLComponents()
+        base.scheme = "http"
+        base.host = "127.0.0.1"
+        base.port = port
+        base.path = "/workbench"
+        base.queryItems = ["view", "project", "agent"].map { URLQueryItem(name: $0, value: parameters[$0]) }
+        return base.url
+    }
+
+    static func initialSize(in screen: NSSize) -> NSSize {
+        NSSize(width: min(1260, max(260, screen.width - 32)),
+               height: min(800, max(420, screen.height - 64)))
+    }
+}
+
+// MARK: - Independent workbench window
+
+// This accessory app has no normal application menu. Preserve the standard
+// close and editing shortcuts in the workbench without changing HUD events.
+private final class WorkbenchPage: WKWebView {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if flags == .command && key == "w" {
+            window?.performClose(nil)
+            return true
+        }
+        if super.performKeyEquivalent(with: event) { return true }
+        if flags == [.command, .shift] && key == "z" {
+            return NSApp.sendAction(Selector(("redo:")), to: nil, from: self)
+        }
+        let commands = ["a": "selectAll:", "c": "copy:", "v": "paste:", "x": "cut:", "z": "undo:"]
+        guard flags == .command, let command = commands[key] else { return false }
+        return NSApp.sendAction(NSSelectorFromString(command), to: nil, from: self)
+    }
+}
+
+// The new page gets no script message handler, media picker or download delegate.
+final class WorkbenchWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
+    private weak var owner: AppDelegate?
+    let window: NSWindow
+    private let page: WKWebView
+    private let initialURL: URL
+    private var ready = false
+    private var pending: WorkbenchTarget?
+    private var loadFailed = false
+
+    init?(owner: AppDelegate, target: WorkbenchTarget) {
+        guard let url = target.url(port: defaultPort),
+              let screen = owner.panel.screen ?? NSScreen.main ?? NSScreen.screens.first else { return nil }
+        self.owner = owner
+        initialURL = url
+        let area = screen.visibleFrame
+        let rect = NSRect(origin: .zero, size: WorkbenchTarget.initialSize(in: area.size))
+        window = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                          backing: .buffered, defer: false)
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = owner.webView.configuration.websiteDataStore
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        page = WorkbenchPage(frame: rect, configuration: config)
+        super.init()
+        window.title = "Collab · 工作台"
+        window.contentMinSize = NSSize(width: 260, height: 420)
+        window.level = .normal
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.setFrameOrigin(NSPoint(x: area.midX - window.frame.width / 2,
+                                      y: area.midY - window.frame.height / 2))
+        page.autoresizingMask = [.width, .height]
+        page.navigationDelegate = self
+        page.uiDelegate = self
+        window.contentView = page
+        load()
+    }
+
+    private func load() {
+        loadFailed = false
+        ready = false
+        page.load(URLRequest(url: initialURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12))
+    }
+
+    func present(_ target: WorkbenchTarget? = nil) {
+        if let target { pending = target }
+        if loadFailed { load() }
+        owner?.setPanelLevel(workbenchActive: true)
+        NSApp.activate(ignoringOtherApps: true)
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        sendPending()
+    }
+
+    private func sendPending() {
+        guard ready, page.url == initialURL, let target = pending else { return }
+        pending = nil
+        // Pass structured values through WebKit. Only the most recent route can
+        // win while the workbench is still initializing its JavaScript.
+        page.callAsyncJavaScript("""
+            const token = {};
+            window.__collabPendingOpen = token;
+            for (let attempt = 0; attempt < 60; ++attempt) {
+                if (window.__collabPendingOpen !== token) return;
+                if (typeof window.__collabOpen === 'function') {
+                    delete window.__collabPendingOpen;
+                    window.__collabOpen(route);
+                    return;
+                }
+                await new Promise(resolve => setTimeout(resolve, 100));
+            }
+            if (window.__collabPendingOpen === token) delete window.__collabPendingOpen;
+            """, arguments: ["route": target.parameters], in: nil, in: .page, completionHandler: nil)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let allowed = action.targetFrame?.isMainFrame == true && !action.shouldPerformDownload
+            && action.request.httpMethod == "GET" && action.request.url == initialURL
+        decisionHandler(allowed ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let allowed = response.isForMainFrame && response.response.url == initialURL
+            && (response.response as? HTTPURLResponse)?.statusCode == 200
+            && response.response.mimeType == "text/html"
+        if !allowed && response.isForMainFrame && !ready { failed() }
+        decisionHandler(allowed ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView.url == initialURL, !loadFailed else { return }
+        ready = true
+        window.title = "Collab · 工作台"
+        sendPending()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if !ready { failed() }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if !ready { failed() }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { failed() }
+
+    private func failed() {
+        loadFailed = true
+        ready = false
+        window.title = "工作台未加载，请从浮层重新打开"
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) { owner?.setPanelLevel(workbenchActive: true) }
+    func windowDidResignKey(_ notification: Notification) { owner?.setPanelLevel(workbenchActive: false) }
+
+    func windowWillClose(_ notification: Notification) {
+        pending = nil
+        page.navigationDelegate = nil
+        page.stopLoading()
+        owner?.workbenchClosed(self)
+    }
+}
+
 // MARK: - AppDelegate
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, NSMenuDelegate {
@@ -444,6 +633,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     var panel: FloatingOverlayPanel!
     var webView: OverlayWebView!
+    private var workbench: WorkbenchWindow?
     let backend = CollabBackend(port: defaultPort)
 
     var alwaysOnTop = true
@@ -664,6 +854,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
               let type = dict["type"] as? String else { return }
 
         switch type {
+        case "openWorkbench":
+            let frame = message.frameInfo
+            let origin = frame.securityOrigin
+            guard message.webView === webView, frame.isMainFrame,
+                  origin.protocol == "http", origin.host == "127.0.0.1", origin.port == defaultPort,
+                  WorkbenchTarget.isHUD(frame.request.url, port: defaultPort),
+                  WorkbenchTarget.isHUD(webView.url, port: defaultPort),
+                  let target = WorkbenchTarget(dict) else { return }
+            if let workbench {
+                workbench.present(target)
+            } else if let newWindow = WorkbenchWindow(owner: self, target: target) {
+                workbench = newWindow
+                newWindow.present()
+            }
         case "startDrag":
             if let x = dict["x"] as? Double, let y = dict["y"] as? Double {
                 panel.enableDrag(x: x, y: y)
@@ -691,6 +895,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     // MARK: - Window Actions
+
+    func setPanelLevel(workbenchActive: Bool) {
+        let floating = alwaysOnTop && !workbenchActive
+        panel.isFloatingPanel = floating
+        panel.level = floating ? floatingLevel : .normal
+    }
+
+    func workbenchClosed(_ closed: WorkbenchWindow) {
+        guard workbench === closed else { return }
+        workbench = nil
+        setPanelLevel(workbenchActive: false)
+        if panel.isVisible && !backend.isTerminating { panel.orderFront(nil) }
+    }
 
     func showPanel() {
         panel.orderFront(nil)
@@ -839,7 +1056,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     @objc func toggleAlwaysOnTop() {
         alwaysOnTop.toggle()
-        panel.level = alwaysOnTop ? floatingLevel : .normal
+        setPanelLevel(workbenchActive: workbench?.window.isKeyWindow == true)
         if panel.isVisible {
             panel.orderFront(nil)
         }
@@ -953,7 +1170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let menu = NSMenu()
         menu.delegate = self
 
-        let previewName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Collab 1.0 · 本机预览"
+        let previewName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Collab 2.0 · 本机预览"
         let header = NSMenuItem(title: previewPort == nil ? "Collab 协作台浮层" : previewName,
                                 action: nil, keyEquivalent: "")
         header.isEnabled = false

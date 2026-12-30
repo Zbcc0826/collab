@@ -1,0 +1,263 @@
+{
+  "schema": 1,
+  "card_id": "owner-project",
+  "revision": 4,
+  "series": "2.0",
+  "feature": "文件任务的查收、隔离复验、验收和独立工作树",
+  "component": "owner-project",
+  "risk": "high",
+  "entry": "消息 → 提交新任务 → 选择只读文件、可改文件和固定测试。收到交付后逐步查收、独立复验、验收通过，最后可另行申请创建工作树。",
+  "preconditions": [
+    "只用隔离候选根、临时 HOME、临时消息库、合成账号与假执行器。禁止真实模型、付费 API、生产配对、正式项目和真实用户内容。核验时保留失败与未测项。",
+    "运行 collab.test_owner_service 与 collab.test_owner_api，另按卡运行专项测试。浏览器脚本每次使用全新 qa-messages 目录，按 260 × 620、900 × 720、1440 × 900 拍摄一倍原图。",
+    "浏览器的两个节点均在本机。鉴权、执行器和测试报告使用桩，只有浏览器、服务与临时 Git 操作为实际实现。模拟结果不得登记为实机通过。",
+    "独立复验者在真实 Mac 上使用浏览器和本机临时 Git 项目。身份确认与 CLI 回答为模拟，实际运行隔离的 Python unittest 和 Node 测试。记录工作树、输出、文件与投递次数。",
+    "在新工作树修改 inventory.py、删除 obsolete.txt、新增 inventory.js。测试文件只读。浏览器的单独桩测试使用 search.py 与 test_search.py。",
+    "原工作区另有暂存、未暂存和未跟踪内容。先保存基线、索引和原文件摘要。首次派单、后续复验、验收和工作树写入的确认互不复用。禁止在真实项目运行。",
+    "实机使用可独立运行的合成测试，另存每个入口的执行数量和结果。空测试或模拟报告不能代替真实复验。"
+  ],
+  "selectors": [
+    "[data-view=messages]",
+    "#letter",
+    "role=button[name=提交新任务]",
+    "role=button[name=核对并验证]",
+    "role=button[name=查收]",
+    "role=button[name=独立复验]",
+    "role=button[name=验收]",
+    "label=验收结论",
+    "role=option[name=验收通过]",
+    "label=验收意见",
+    "role=button[name=核对验收意见]",
+    "role=button[name=创建工作树]",
+    "[data-view=trees]",
+    "api=/api/workbench/package",
+    "role=button[name=查看本轮任务]",
+    "role=button[name=查看差异]"
+  ],
+  "tests": [
+    {
+      "id": "owner-contract",
+      "mode": "synthetic",
+      "platform": "any",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "-v",
+        "collab.test_owner_service",
+        "collab.test_owner_api"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "查收完整文件包，尝试直接通过或写入，再依次复验、验收、预览和批准写入。",
+          "expected": "跳步被拒绝。验收后尚未创建工作树，单独确认才写一次。任务与工作树轮次一致，差异含 value = 42。",
+          "marker": "test_complete_delivery_requires_independent_verification_and_separate_wt_approval"
+        },
+        {
+          "category": "negative",
+          "action": "让复验结果显示全通过但测试总数少于交付，随后要求修改。",
+          "expected": "报告不一致时复验失败，拒绝通过与写入。",
+          "marker": "test_different_evidence_never_passes_and_previous_attempt_cannot_override"
+        },
+        {
+          "category": "race",
+          "action": "已完成复验，在核对和提交之间替换本轮复验证据。",
+          "expected": "原审批作废，未生成验收结论。",
+          "marker": "test_changing_revision_before_accept_blocks_approval"
+        },
+        {
+          "category": "permission",
+          "action": "发往隔离对端的文件任务在来源端查收、复验并通过，随后分别尝试在两端创建工作树。",
+          "expected": "双方验收意见一致，但远端任务不能直接创建任一端的本地工作树。",
+          "marker": "test_remote_files_reviewed_at_source_never_write_a_local_wt"
+        }
+      ],
+      "screens": {}
+    },
+    {
+      "id": "file-boundaries",
+      "mode": "synthetic",
+      "platform": "any",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "-b",
+        "-v",
+        "collab.test_owner_tree.OwnerTreeTests",
+        "collab.test_owner_runner.Restricted",
+        "collab.test_peer_projects.Residency"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "选取已提交文件，同时改动暂存区、工作文件和未跟踪文件。",
+          "expected": "只采集已核对的 HEAD 文件，索引和本地修改保持原样。",
+          "marker": "test_prepare_reads_head_only_and_has_no_side_effects"
+        },
+        {
+          "category": "positive",
+          "action": "让假执行器按相同清单分别交付通过和失败样例。",
+          "expected": "两类固定测试分别在独立副本内核对，所有失败项保留在报告中。",
+          "marker": "test_project_runner_rebuilds_separate_readonly_copies_and_keeps_failures"
+        },
+        {
+          "category": "negative",
+          "action": "模拟空测试、超时、输出超限和异常。",
+          "expected": "报告均保留未全部通过的结论。",
+          "marker": "test_timeouts_empty_and_limits_do_not_turn_into_passing_tests"
+        },
+        {
+          "category": "permission",
+          "action": "返回越界路径、变更测试文件、敏感值或不完整报告。",
+          "expected": "此类响应不能成为可接受的交付。",
+          "marker": "test_invalid_changes_or_malformed_reports_cannot_escape_as_final"
+        },
+        {
+          "category": "race",
+          "action": "并发申请同一工作树，随后修改树内文件并尝试重放。",
+          "expected": "只有一次写入成功，重放不能覆盖后续改动。",
+          "marker": "test_single_use_race_and_retry"
+        },
+        {
+          "category": "race",
+          "action": "模拟工作树已登记但写入失败。",
+          "expected": "留下失败记录与现有工作树供人工检查，不自动重试、清理或改写原文件。",
+          "marker": "test_failure_after_link_is_retained_and_never_replayed"
+        },
+        {
+          "category": "race",
+          "action": "内存读数短暂不可用后重新采样。",
+          "expected": "孤立空值不会被错误分类为内存超限。测试仍需实际成功退出。",
+          "marker": "test_single_unavailable_sample_requires_recheck"
+        },
+        {
+          "category": "negative",
+          "action": "模拟持续无读数，以及初次或第二次采样超限。",
+          "expected": "无法监测时报告测试错误，真实超限时立即阻断。",
+          "marker": "test_missing_monitor_and_over_budget_both_fail_closed"
+        },
+        {
+          "category": "race",
+          "action": "回收退出中的测试进程时组信号被拒绝。",
+          "expected": "等待同一个子进程并关闭管道。进程仍然存活时只终止该子进程。",
+          "marker": "test_exit_race_still_reaps_exact_child_and_closes_pipe"
+        }
+      ],
+      "screens": {}
+    },
+    {
+      "id": "owner-web",
+      "mode": "browser",
+      "platform": "any",
+      "command": [
+        "node",
+        "tests/workbench/messages.cjs",
+        "qa-messages"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "查看 search.py 的完整改动后查收本轮交付。",
+          "expected": "出现查收记录，创建工作树入口仍不存在。",
+          "marker": "PASS 查收"
+        },
+        {
+          "category": "negative",
+          "action": "先打开验收结论，再返回执行独立复验。两端测试报告由合成桩返回。",
+          "expected": "复验前没有通过选项。复验后显示发单端独立复验与两条检查记录。真实测试和报告不一致由专项测试及实机另验。",
+          "marker": "PASS 独立复验"
+        },
+        {
+          "category": "permission",
+          "action": "选择验收通过并填写意见，核对验收意见后模拟确认。",
+          "expected": "详情显示验收意见已通过，写入仍须单独申请。",
+          "marker": "PASS 验收通过"
+        },
+        {
+          "category": "positive",
+          "action": "单独核对并模拟确认创建工作树。",
+          "expected": "出现已写入独立工作树的反馈。执行次数仍为 2，没有再次发起任务。",
+          "marker": "PASS 创建工作树"
+        },
+        {
+          "category": "race",
+          "action": "写入后立即查看本轮任务再查看差异，期间不手动刷新。",
+          "expected": "详情对应调整查找规则，补丁中包含 text.lower。",
+          "marker": "PASS 创建后直接查看本轮差异"
+        }
+      ],
+      "screens": {
+        "project-260.png": [
+          260,
+          620
+        ],
+        "project-900.png": [
+          900,
+          720
+        ],
+        "project-1440.png": [
+          1440,
+          900
+        ]
+      }
+    },
+    {
+      "id": "owner-macos",
+      "mode": "device",
+      "platform": "macos",
+      "command": [
+        "node",
+        "tests/workbench/project_device.cjs",
+        "qa-project"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "查收后独立复验库存合计 21。",
+          "expected": "同轮两端报告一致，两类测试各自实际运行并全部通过。",
+          "marker": "PASS macos unittest and node passed again in isolation"
+        },
+        {
+          "category": "permission",
+          "action": "在通过验收与单独确认写入之间检查原项目。",
+          "expected": "仅查看工作树申请不能写入，未发布的三类变更仍在。",
+          "marker": "PASS macos separate tree request, unpublished edits intact"
+        },
+        {
+          "category": "positive",
+          "action": "单独确认后检查 HEAD、分支、暂存区、文件内容与两个测试。",
+          "expected": "只在新工作树增删改三个文件，原项目与测试未变。",
+          "marker": "PASS macos one isolated tree, add edit delete, tests and original unchanged"
+        },
+        {
+          "category": "positive",
+          "action": "从有未跟踪文件的工作树跳到本轮交付。",
+          "expected": "未跟踪文件只列名称，能查看过审交付中的新增文件。",
+          "marker": "PASS macos untracked file linked to authorized delivery"
+        }
+      ],
+      "screens": {
+        "macos-checks-900.png": [
+          900,
+          720
+        ],
+        "macos-confirm-tree-900.png": [
+          900,
+          720
+        ],
+        "macos-diff-900.png": [
+          900,
+          720
+        ],
+        "macos-delivery-900.png": [
+          900,
+          720
+        ]
+      }
+    }
+  ]
+}

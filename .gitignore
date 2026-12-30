@@ -38,6 +38,9 @@ Agent_Description/*
 *.pem
 *.key
 
+# Per-checkout acceptance output. Only the reviewed cards and synthetic seeds are source.
+/qa-*/
+
 # Build & packaging artifacts
 macos/build/
 build/

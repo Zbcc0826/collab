@@ -265,7 +265,7 @@ def render_skill_md(
         else ""
     )
     mcp_note = (
-        f"{_SKILL_MCP_NOTE}`{server_name}`, 14 tools)**: call `collab_guide`, `collab_context`, "
+        f"{_SKILL_MCP_NOTE}`{server_name}`, 15 tools)**: call `collab_guide`, `collab_context`, `collab_owner_read`, "
         "`collab_post_call`, `collab_run`, `collab_wait`, `collab_pickup`, `collab_post_review`, "
         "`collab_post_reply`, `collab_cancel`, `collab_api_chat`, `collab_memory_record`, and "
         "`collab_memory_resolve` directly when mounted.\n"
@@ -294,10 +294,10 @@ def render_skill_md(
         f"{budget_note}"
         f"- **CLI Entrypoint**: {_inline_code(display_cli)}\n"
         f"{mcp_note}\n"
-        "## Quick Workflow (14-Tool Unified Sync/Async)\n\n"
+        "## Quick Workflow (15-Tool Unified Sync/Async)\n\n"
         f"1. **Find the project and its collaborators**: run {_inline_code(workspace_cli + ' guide')} or call `collab_guide`. "
         f"Read the chosen project with {_inline_code(workspace_cli + ' context --project <project_id> --agent ' + agent_flag)} "
-        "or `collab_context(project=...)` to see `pending_pickups` and `recent_deliveries`.\n"
+        "or `collab_context(project=...)` to see `pending_pickups` and `recent_deliveries`. At safe checkpoints, review `owner_unread` within its exact project and round using locked `collab_owner_read(project,source,id)`. A note grants no extra permissions.\n"
         "2. **Dispatch & bounded-wait**: call `collab_post_call(project=...)` for a new task, or "
         "`collab_post_call(relates_to=...)` to inherit an existing message's project. "
         "Use `project='default'` only for default tasks. With CLI, use `--relates-to <message_id>` for follow-up tasks. "

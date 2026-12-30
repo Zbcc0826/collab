@@ -11,9 +11,9 @@ const repo = path.resolve(__dirname, '../..');
 const epoch = Number(process.env.FIXTURE_AT || Math.floor(Date.now()/1000));
 const engine = process.env.BROWSER || 'chromium';
 
-async function launch(run, fixture='fixture.py') {
+async function launch(run, fixture='fixture.py', args=[String(epoch)]) {
   const src = process.env.BASELINE_SRC || path.join(repo,'src');
-  const child = spawn(process.env.PYTHON || 'python3',['-B',path.join(__dirname,fixture),String(epoch)],{
+  const child = spawn(process.env.PYTHON || 'python3',['-B',path.join(__dirname,fixture),...args],{
     cwd:repo, env:{PATH:'/usr/bin:/bin:/usr/sbin:/sbin',PYTHONPATH:src,LANG:'en_US.UTF-8'},
     stdio:['pipe','pipe','inherit']
   });
@@ -51,6 +51,7 @@ async function launch(run, fixture='fixture.py') {
     child.stdin.end();
     if (browser) await browser.close();
     if (child.exitCode===null && !child.signalCode) await once(child,'exit');
+    assert.equal(child.exitCode,0,'Fixture did not exit cleanly');
   }
 }
 

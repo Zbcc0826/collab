@@ -4,6 +4,10 @@ This is a condensed English reference: the concepts, the ticket lifecycle, and t
 
 CLI messages and the HUD are currently in Chinese. Commands below run from the repository root; after `pip install .` you can drop the `./bin/` prefix.
 
+## Workbench in the local 2.0 candidate
+
+Use the HUD to open Tasks, Worktrees or Messages. Search a specific run before reading its output or diff. A finished run can still need pickup, independent checks and a review. A note or queued supplement never starts a model. A question or a new task needs an explicit send and fresh OS verification on the sending computer. A separate owner decision can create a new local worktree from an accepted delivery. Paired endpoints deliver isolated changes only. See the [workbench guide](workbench.zh-CN.md) and [candidate compatibility notes](release-candidate.zh-CN.md).
+
 ## Concepts
 
 | Term | Meaning |
@@ -68,7 +72,7 @@ To hand a task to an agent with no runner (a desktop app or a chat session), omi
 | `worktree list\|diff\|cleanup` | Inspect or clean up the Git worktree of a ticket posted with `--worktree`. |
 | `pulse` / `watch` | Detect inbox changes. `watch --dispatch` can run tasks automatically; see below. |
 | `overlay serve\|start\|stop\|status` | The local HUD on `127.0.0.1:18790`. |
-| `mcp [--root] [--agent]` | Start the stdio MCP server (14 tools). |
+| `mcp [--root] [--agent]` | Start the stdio MCP server (15 tools). |
 | `setup --client <auto\|antigravity\|codex\|cursor\|claude\|generic\|custom\|all> [--apply] [--remove]` | Preview, install, or remove the skill file and MCP entry. Dry run by default. |
 | `api add-model\|list-models\|remove-model\|models\|chat\|serve` | OpenAI-compatible HTTP channel for models without a CLI. |
 | `memory query\|record\|resolve` | Per-project decisions and open questions. |
@@ -77,7 +81,7 @@ To hand a task to an agent with no runner (a desktop app or a chat session), omi
 
 ## MCP tools
 
-`collab mcp` exposes 14 tools: `collab_guide`, `collab_context`, `collab_list_messages`, `collab_show_message`, `collab_post_call`, `collab_post_review`, `collab_post_reply`, `collab_run`, `collab_wait`, `collab_pickup`, `collab_cancel`, `collab_api_chat`, `collab_memory_record`, and `collab_memory_resolve`.
+`collab mcp` exposes 15 tools: `collab_owner_read` (explicit read of one note in a locked executor session), `collab_guide`, `collab_context`, `collab_list_messages`, `collab_show_message`, `collab_post_call`, `collab_post_review`, `collab_post_reply`, `collab_run`, `collab_wait`, `collab_pickup`, `collab_cancel`, `collab_api_chat`, `collab_memory_record`, and `collab_memory_resolve`.
 
 - **Locked mode.** Start with `--agent <id>` (or set `COLLAB_AGENT`) to bind the session to one identity. Only a locked session can rerun with force, cancel, or confirm a pickup.
 - **Shared mode.** Without an identity the session is limited to the `default` project and cannot perform those actions.

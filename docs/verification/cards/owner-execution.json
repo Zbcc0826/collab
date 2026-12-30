@@ -1,0 +1,223 @@
+{
+  "schema": 1,
+  "card_id": "owner-execution",
+  "revision": 3,
+  "series": "2.0",
+  "feature": "只读提问、新任务和本轮回复",
+  "component": "owner-execution",
+  "risk": "high",
+  "entry": "工作台 → 消息 → 项目、设备与执行者 → 提问并请求回复或提交新任务 → 核对并验证。由本轮任务查看回复。",
+  "preconditions": [
+    "只用隔离候选根、临时 HOME、临时消息库、合成账号与假执行器。禁止真实模型、付费 API、生产配对、正式项目和真实用户内容。核验时保留失败与未测项。",
+    "运行 collab.test_owner_service 与 collab.test_owner_api，另按卡运行专项测试。浏览器脚本每次使用全新 qa-messages 目录，按 260 × 620、900 × 720、1440 × 900 拍摄一倍原图。",
+    "浏览器的两个节点均在本机。鉴权、执行器和测试报告使用桩，只有浏览器、服务与临时 Git 操作为实际实现。模拟结果不得登记为实机通过。",
+    "独立复验者在真实 Mac 上使用浏览器和本机临时 Git 项目。身份确认与 CLI 回答为模拟，实际运行隔离的 Python unittest 和 Node 测试。记录工作树、输出、文件与投递次数。",
+    "服务测试用总计 21 的合成回复。浏览器用 ABC 查找小写 a 的只读问答和 search.py 的文件任务。只读问答无工具或附件，查收与验收分开。"
+  ],
+  "selectors": [
+    "[data-view=messages]",
+    "#letter",
+    "#compose",
+    "role=button[name=提问并请求回复]",
+    "role=button[name=提交新任务]",
+    "role=button[name=核对并验证]",
+    "role=button[name=查收]",
+    "role=button[name=验收]",
+    "label=验收结论",
+    "role=option[name=验收通过]",
+    "label=验收意见",
+    "role=button[name=核对验收意见]",
+    "#inspector",
+    "[data-key=\"detail:message\"]"
+  ],
+  "tests": [
+    {
+      "id": "owner-contract",
+      "mode": "synthetic",
+      "platform": "any",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "-v",
+        "collab.test_owner_service",
+        "collab.test_owner_api"
+      ],
+      "cases": [
+        {
+          "category": "race",
+          "action": "同一提问并发提交十次，改正文复用编号，再尝试错轮查收、未查收即通过和改写既有结论。",
+          "expected": "同一请求只有一项任务和一次执行，回信总计 21。错轮、内容冲突及跳过查收被阻断。查收后仍未验证，独立决定后结论不可覆盖。",
+          "marker": "test_duplicate_submit_one_execution_and_immutable_pickup_review"
+        },
+        {
+          "category": "permission",
+          "action": "对排队任务中止，另在执行前移除目标。",
+          "expected": "拒绝错轮中止。成功中止或失去授权后启动次数为 0。",
+          "marker": "test_queued_cancellation_or_lost_authority_never_start"
+        },
+        {
+          "category": "negative",
+          "action": "模拟忙碌、超时、未知错误以及含敏感值的返回。",
+          "expected": "区分阻断、超时与待核对。不得泄露内部错误，敏感结果不形成交付。",
+          "marker": "test_errors_uncertainty_and_sensitive_results_not_disclosed"
+        },
+        {
+          "category": "race",
+          "action": "认领任务后模拟服务重启，再发送新问题。",
+          "expected": "中断任务保持待核对，不被重复发起。新任务绑定新轮次且只执行一次。",
+          "marker": "test_restart_does_not_launch_claim_again_or_replace_results"
+        }
+      ],
+      "screens": {}
+    },
+    {
+      "id": "execution-adapters",
+      "mode": "synthetic",
+      "platform": "any",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "-b",
+        "-v",
+        "collab.test_owner_runner.Restricted"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "用五种合成执行器测试本机提问和文字任务。",
+          "expected": "只交付最终文本。输入按固定协议传输，无隐式配对或额外项目文件。",
+          "marker": "test_local_unpaired_all_five_fixed_adapters_use_only_protocol_input"
+        },
+        {
+          "category": "negative",
+          "action": "尝试为提问附加文件、改动已核对正文或使用不受支持的任务入口。",
+          "expected": "不启动任何进程。",
+          "marker": "test_project_invalid_or_different_prompt_and_readonly_questions_never_launch"
+        },
+        {
+          "category": "permission",
+          "action": "让合成执行器输出不应出现的工具事件。",
+          "expected": "阻断未授权事件，不把它们作为最终回答交付。",
+          "marker": "test_tool_events_suppressed_for_all_cli_families"
+        },
+        {
+          "category": "race",
+          "action": "分别在执行前和交付前撤销执行条件。",
+          "expected": "启动前拒绝发起，执行中授权变化后禁止交付。",
+          "marker": "test_permission_withdrawal_before_launch_and_before_delivery"
+        }
+      ],
+      "screens": {}
+    },
+    {
+      "id": "owner-web",
+      "mode": "browser",
+      "platform": "any",
+      "command": [
+        "node",
+        "tests/workbench/messages.cjs",
+        "qa-messages"
+      ],
+      "cases": [
+        {
+          "category": "race",
+          "action": "提问在 ABC 中忽略大小写查找 a 的位置。挂起假执行器并排队追加说明，放行后刷新并重开原提问。",
+          "expected": "先显示执行中，随后原提问已回复且索引为 0。问答启动次数保持 1。",
+          "marker": "PASS 提问并请求回复"
+        },
+        {
+          "category": "positive",
+          "action": "提交修改 search.py 的新任务，指定固定测试 test_search.py。核对范围后模拟确认，查看完整改动。",
+          "expected": "页面可辨认允许改动与固定测试的路径。回复中的代码含 text.lower()，问答和新任务合计启动两次。",
+          "marker": "PASS 提交新任务"
+        }
+      ],
+      "screens": {
+        "execution-260.png": [
+          260,
+          620
+        ],
+        "execution-900.png": [
+          900,
+          720
+        ],
+        "execution-1440.png": [
+          1440,
+          900
+        ],
+        "reply-260.png": [
+          260,
+          620
+        ],
+        "reply-900.png": [
+          900,
+          720
+        ],
+        "reply-1440.png": [
+          1440,
+          900
+        ],
+        "failure-response-260.png": [
+          260,
+          620
+        ],
+        "failure-response-900.png": [
+          900,
+          720
+        ],
+        "failure-response-1440.png": [
+          1440,
+          900
+        ],
+        "busy-1440.png": [
+          1440,
+          900
+        ]
+      }
+    },
+    {
+      "id": "owner-macos",
+      "mode": "device",
+      "platform": "macos",
+      "command": [
+        "node",
+        "tests/workbench/project_device.cjs",
+        "qa-project"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "在隔离 Mac 以 codex 提交合成任务，核对唯一答复和真实测试报告。",
+          "expected": "一个执行请求只启动一次假执行器，两个测试入口均真实执行，结果关联本轮。",
+          "marker": "PASS macos one task, one reply, two real tests"
+        },
+        {
+          "category": "negative",
+          "action": "查收后立即检查验收选项。",
+          "expected": "独立复验前无法选择验收通过，也不能创建工作树。",
+          "marker": "PASS macos pickup cannot pass before independent checks"
+        },
+        {
+          "category": "positive",
+          "action": "从本轮任务进入对应工作树，核对库存改动。",
+          "expected": "无需手动刷新即可定位正确分支的差异。",
+          "marker": "PASS macos run-linked diff without manual refresh"
+        }
+      ],
+      "screens": {
+        "macos-scope-900.png": [
+          900,
+          720
+        ],
+        "macos-reply-900.png": [
+          900,
+          720
+        ]
+      }
+    }
+  ]
+}

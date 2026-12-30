@@ -258,12 +258,18 @@ def make_handler_class(
             limit = 4 * ((scene_api.MAX_UPLOAD + 2) // 3) + 8192 if self.path == "/api/scene-call" else 8192
             if self.path == "/api/peer":
                 limit = 710 * 1024
+            if self.path.startswith("/api/workbench/"):
+                limit = 24 * 1024
             if size > limit:
                 raise OverflowError("请求过大")
             raw = self.rfile.read(size)
             if len(raw) != size:
                 raise ValueError("请求不完整")
-            body = json.loads(raw.decode("utf-8"))
+            if self.path.startswith("/api/workbench/"):
+                from collab import owner_store
+                body = owner_store.unpack(raw.decode("utf-8"))
+            else:
+                body = json.loads(raw.decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("请求必须是 JSON 对象")
             return body
@@ -379,6 +385,10 @@ def make_handler_class(
 
         def do_POST(self) -> None:
             path = urlparse(self.path or "/").path
+            if path.startswith("/api/workbench/"):
+                from collab.overlay import owner_api
+                owner_api.serve(self)
+                return
             if path not in ("/api/peer", "/api/run", "/api/cancel", "/api/followup", "/api/projects", "/api/projects/update",
                             "/api/scene-call", "/api/scene-review", "/api/scene-revise"):
                 self._send_json(404, {"ok": False, "error": "未知路径"})
@@ -707,7 +717,7 @@ class OverlayServer(ThreadingHTTPServer):
 
 
 def serve_overlay(root: Path, port: int | None = None) -> int:
-    """前台启动只读浮层服务。端口非法或被占用时打印错误并返回非零。"""
+    """前台启动浮层与本机工作台。端口非法或被占用时打印错误并返回非零。"""
     resolved_root = root.resolve()
     resolved_port = resolve_port(port)
     try:
@@ -718,7 +728,7 @@ def serve_overlay(root: Path, port: int | None = None) -> int:
     actual_port = server.server_address[1]
     my_pid = os.getpid()
     previous_sigterm = None
-    peer_runtime = None
+    peer_runtime = owner = None
 
     def shutdown_on_sigterm(_signum, _frame):
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -728,6 +738,9 @@ def serve_overlay(root: Path, port: int | None = None) -> int:
             previous_sigterm = signal.signal(signal.SIGTERM, shutdown_on_sigterm)
         _write_pid_file(resolved_root, my_pid, actual_port)
         print(f"collab-overlay listening on http://{DEFAULT_HOST}:{actual_port} (workspace={resolved_root})", flush=True)
+        from collab.overlay.owner_api import Owner
+        owner = server.owner = Owner(resolved_root)
+        owner.start()
         if peer_api.project(resolved_root):
             from collab.peer_link import Runtime
             peer_runtime = Runtime(resolved_root)
@@ -736,6 +749,8 @@ def serve_overlay(root: Path, port: int | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if owner:
+            owner.close()
         if peer_runtime:
             peer_runtime.close()
         if previous_sigterm is not None:

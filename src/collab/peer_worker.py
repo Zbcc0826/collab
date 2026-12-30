@@ -14,7 +14,7 @@ import time
 import tempfile
 from pathlib import Path
 
-from collab import peer_checks, peer_guard, peer_mac, peer_project
+from collab import deliveries, peer_checks, peer_guard, peer_mac, peer_project
 from collab.peer_actions import inspect_file
 from collab.peer_cursor import invocation
 from collab.peer_model import (AGY, CODEX, CURSOR, FILE, LINUX_PROJECT, MAC_TASKS, PROJECTS,
@@ -33,6 +33,31 @@ def exclusive(store, name):
             yield True
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def execution_slot(store, *, probe=False):
+    """One active run across the peer worker and owner service for this root.
+
+    executor.lock marks a live daemon and is held even when it is idle. This
+    shorter lock starts before claim, so a busy worker never consumes a job.
+    """
+    from collab.peer_store import _safe
+    name = "execution.lock"
+    if not probe:
+        store.path.mkdir(mode=0o700, exist_ok=True)
+    try:
+        _safe(store.path, True)
+        if probe:
+            _safe(store.path / name, False)
+    except FileNotFoundError:
+        if not probe:
+            raise
+        yield True
+        return
+    with exclusive(store, name) as held:
+        _safe(store.path / name, False)
+        yield held
 
 
 def cursor_binary():
@@ -98,15 +123,26 @@ def _classify(stderr):
     raise Interrupted()
 
 
+def _tool_event(value):
+    """CLI families also report tools in nested assistant content or step events."""
+    if isinstance(value, list):
+        return any(_tool_event(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+    blocked = ("tool", "tool_call", "tool_use", "tool_result", "function_call", "command_execution", "mcp_tool_call")
+    return (any(value.get(key) in blocked for key in ("type", "event", "step_type"))
+            or bool(value.get("tool_call")) or any(_tool_event(item) for item in value.values()))
+
+
 def _task_answer(raw):
     # Never deliver intermediate text, tool transcripts, paths or diagnostics.
     answer = None
     for line in raw.splitlines():
         if not line.strip():
             continue
-        event = json.loads(line)
+        event = json.loads(line, object_pairs_hook=deliveries._unique_fields)
         require(isinstance(event, dict), "Cursor 输出格式不符")
-        if event.get("type") == "tool_call" or event.get("tool_call"):
+        if _tool_event(event):
             raise Interrupted("Cursor 尝试使用工具，已停止交付，请核对本轮用量")
         if event.get("type") == "result":
             require(answer is None, "Cursor 返回了多份结果")
@@ -192,6 +228,29 @@ def transform(store, plan, content, cancelled):
     return peer_tasks.output(plan, content, peer_tasks.normalized(content, answer))
 
 
+def model_available(store, action):
+    """Check the fixed CLI installation only. Callers must verify membership."""
+    try:
+        if action in MAC_TASKS:
+            return bool(peer_mac.binary(action))
+        if action == LINUX_PROJECT:
+            from collab import peer_cursor
+            if not (sys.platform.startswith("linux") and store.node["cursor"] and os.access(peer_cursor.BWRAP, os.X_OK)):
+                return False
+            program = cursor_binary()
+            if not program:
+                return False
+            # Match peer_cursor._linux before offering the action, without
+            # opening a sign-in file or starting the installed executable.
+            tool = Path(program).resolve(strict=True)
+            versions = (Path.home()/".local/share/cursor-agent/versions").resolve()
+            return (tool.name == "cursor-agent" and tool.parent.parent == versions
+                    and (tool.parent/"node").is_file())
+        return False
+    except (AttributeError, OSError, ValueError, RuntimeError):
+        return False
+
+
 def supports(store, action):
     """Only local configuration can make a named executor available."""
     try:
@@ -199,10 +258,8 @@ def supports(store, action):
             if not peer_mac.available(store, action):
                 return False
         elif action == LINUX_PROJECT:
-            from collab import peer_cursor, projects, registry
-            if not (sys.platform.startswith("linux") and store.node["cursor"] and cursor_binary()
-                    and os.access(peer_cursor.BWRAP, os.X_OK)
-                    and registry.read(store.root).get("cursor-cli", {}).get("enabled")):
+            from collab import projects, registry
+            if not (model_available(store, action) and registry.read(store.root).get("cursor-cli", {}).get("enabled")):
                 return False
             projects.require_collaborators(store.root, store.node["project"], "cursor-cli")
             with peer_checks._stdin():
@@ -274,8 +331,8 @@ def _project_answer(action, raw):
     for line in raw.splitlines():
         if not line.strip():
             continue
-        obj = json.loads(line)
-        require(isinstance(obj, dict))
+        obj = json.loads(line, object_pairs_hook=deliveries._unique_fields)
+        require(isinstance(obj, dict) and not _tool_event(obj))
         if action == CODEX:
             kind = obj.get("type")
             require(not complete and kind not in ("turn.failed", "turn.cancelled"))
@@ -313,7 +370,12 @@ def project_answer(store, plan, content, cancelled):
     action = plan["action"]
     if not supports(store, action):
         raise SetupFailure("本机 Agent 未启用、已离开项目或隔离测试环境未就绪")
-    prompt = peer_project.instruction(content)
+    return _restricted_answer(action, peer_project.instruction(content), cancelled)
+
+
+def _restricted_answer(action, prompt, cancelled):
+    """A single model call using only the existing sandbox and stdin protocol."""
+    require(action in PROJECTS, "未登记的执行动作")
     with contextlib.ExitStack() as stack:
         if action == LINUX_PROJECT:
             args, env, cwd = stack.enter_context(invocation(cursor_binary(), None))
@@ -334,6 +396,13 @@ def project_answer(store, plan, content, cancelled):
 
 
 def work_one(store, *, ask_fn=ask, task_fn=transform, project_fn=None, stop=None):
+    with execution_slot(store) as held:
+        if not held:
+            return False
+        return _work_one(store, ask_fn, task_fn, project_fn, stop)
+
+
+def _work_one(store, ask_fn, task_fn, project_fn, stop):
     job = store.claim()
     if not job:
         return False

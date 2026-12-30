@@ -174,6 +174,12 @@ kbd {font-size:11px; line-height:16px; text-align:center; flex:none; padding:0 5
 .sep {height:3px; width:3px; background:var(--edge); border-radius:50%}
 .actor {display:flex; align-items:center; gap:var(--s2); text-align:left; overflow:hidden}
 .actor-name {font-size:13px; font-weight:500; color:var(--ink)}
+.device-line {display:flex; align-items:baseline; gap:4px; overflow:hidden; white-space:nowrap}
+.device-live,.device-tag {flex:none}
+.device-name {flex:0 1 auto}
+.file-totals {display:flex; flex-wrap:wrap; column-gap:4px}
+.file-totals span {white-space:nowrap}
+.file-totals span+span::before {content:'· '; color:var(--muted)}
 .avatar {display:inline-grid; place-items:center; flex:none; width:26px; height:26px; overflow:hidden;
          background:#e8edf4; color:#384f6c; border-radius:50%; font-weight:640; font-size:11px; line-height:1}
 .avatar img,.avatar>span {grid-area:1/1}
@@ -207,7 +213,7 @@ kbd {font-size:11px; line-height:16px; text-align:center; flex:none; padding:0 5
 .lane-head>.icon {width:15px; height:15px}
 .lane-empty {padding:12px; font-size:12px; text-align:center; color:var(--muted);
              border:1px dashed var(--edge); border-radius:var(--r2)}
-.ticket {display:grid; grid-template-rows:18px 42px 22px 26px 28px; gap:8px; align-items:start; justify-content:stretch;
+.ticket {display:grid; grid-template-rows:18px 42px 22px 36px 28px; gap:8px; align-items:start; justify-content:stretch;
          padding:var(--s3); border:1px solid var(--edge); text-align:left; white-space:normal; width:100%}
 .ticket:hover {background:var(--side); border-color:#98a6b9}
 .ticket[aria-current] {border-color:var(--accent); background:#f3f8ff}
@@ -220,6 +226,8 @@ kbd {font-size:11px; line-height:16px; text-align:center; flex:none; padding:0 5
 .ticket .bar:last-child {padding-top:6px; border-top:1px solid var(--line); font-size:12px; font-weight:500}
 .ticket .go {display:flex; gap:4px; color:var(--accent); align-items:center}
 .ticket .note {font-weight:450}
+.ticket-context>.ell:only-child {display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
+   white-space:normal; overflow-wrap:anywhere; line-height:18px}
 .dep-titles,.dep-line {display:grid; grid-template-columns:minmax(0,1fr) 60px minmax(0,1fr); align-items:center;
                        padding:12px var(--pad); gap:12px; border-bottom:1px solid var(--line)}
 .dep-titles {position:sticky; top:0; background:var(--side); color:var(--muted); z-index:1; font-size:12px; padding-block:8px}
@@ -314,15 +322,38 @@ kbd {font-size:11px; line-height:16px; text-align:center; flex:none; padding:0 5
 #show-side {display:none}
 body.hide-sidebar #sidebar {display:none}
 body.hide-sidebar #show-side {display:flex}
+@container content (min-width:791px) and (max-width:1024px) {
+  .tasks-table {--columns:minmax(160px,1fr) minmax(184px,.5fr) 78px 74px 74px 72px 16px}
+}
+@container content (min-width:800px) and (max-width:1120px) {
+  .board {grid-template-columns:repeat(5,minmax(0,1fr)); gap:var(--s3)}
+  .ticket {padding-inline:var(--s2)}
+  .ticket .bar {gap:4px}
+  .ticket .avatar {display:none}
+  .ticket .bar:last-child {font-size:12px}
+  .ticket .bar:last-child .note {white-space:nowrap}
+}
+@container content (min-width:800px) and (max-width:919px) {
+  .board {gap:var(--s2); padding-inline:var(--s4)}
+  .ticket .badge .icon {display:none}
+}
+@container content (min-width:631px) and (max-width:799px) {
+  .board {display:flex; flex-direction:column}
+  .lane {width:100%;display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--s3)}
+  .lane-head,.lane-empty {grid-column:1/-1}
+}
+@container content (min-width:631px) and (max-width:790px) {
+  .tr .device-name {display:none}
+}
 @container content (max-width:790px) {
-  .table {--columns:minmax(150px,1fr) 114px 78px 68px 65px 62px}
+  .table {--columns:minmax(150px,1fr) 136px 78px 68px 65px 62px}
   .tree-table {--columns:minmax(150px,1fr) 96px 80px 82px 65px 68px}
   .tr {column-gap:8px; padding-inline:16px}
   .tr>.icon,.tr>.tail {display:none}
   .tr .avatar {width:22px; height:22px}
   .actor {gap:6px}
   .actor-name {font-size:12px}
-  .board {grid-template-columns:repeat(5,205px)}
+  .file-totals span+span::before {content:none}
 }
 @container content (max-width:630px) {
   .table .thead {display:none}
@@ -471,5 +502,7 @@ body.hide-sidebar #show-side {display:flex}
   .tree-table .tr .state-col {order:2}
   .tree-table .tr .tree-stat {order:2}
   .tree-table .tr .note {font-size:11px}
+  .file-totals .zero {display:none}
+  .file-totals span {display:block;max-width:100%;white-space:normal;word-break:keep-all;overflow-wrap:anywhere}
   .outline-children {margin-left:16px}
 }

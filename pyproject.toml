@@ -41,4 +41,5 @@ version = { attr = "collab.__version__" }
 
 [tool.setuptools.package-data]
 collab = ["overlay/ui.html", "overlay/peers.js", "overlay/peer_work.js", "overlay/peers.css", "overlay/assets/.gitkeep",
-          "overlay/workbench.html", "overlay/workbench.css", "overlay/workbench.js"]
+          "overlay/workbench.html", "overlay/workbench.css", "overlay/workbench.js",
+          "overlay/workbench-messages.css", "overlay/workbench-messages.js"]
