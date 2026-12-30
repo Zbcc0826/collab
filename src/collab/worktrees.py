@@ -187,32 +187,29 @@ def _worktree_summary(message: dict[str, Any], run: dict[str, Any] | None, meta:
 def diff_worktree(
     root: Path, message_id: str, *, run_id: str | None = None, max_bytes: int = DEFAULT_DIFF_MAX_BYTES,
 ) -> dict[str, Any]:
-    from collab import runners
+    from collab import workbench_trees
 
     if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 0:
         raise ValueError("max_bytes 必须是非负整数")
     _, message = schema.find_message(root, message_id)
     run, meta = _target_worktree(message, run_id)
-    wt_path = _checked_path(root.resolve() / "projects", meta)
-    if meta.get("status") == "removed" or not wt_path.is_dir():
-        raise ValueError("worktree 已移除或不存在")
-
-    meta = inspect_worktree(meta)
-    diff = _git_output(
-        _run_git(wt_path, ["diff", "--no-ext-diff", "--no-textconv", "--end-of-options", meta["base_commit"], "--"]),
-        "读取 worktree 差异",
-    )
-    untracked = _git_output(
-        _run_git(wt_path, ["ls-files", "--others", "--exclude-standard", "-z", "--"]),
-        "读取 worktree 未跟踪文件",
-    )
-    diff, truncated = runners._truncate_utf8_codepoints(runners._redact_text(diff), max_bytes)
+    if (run is None or run.get("worktree") != meta or message.get("id") != message_id
+            or not isinstance(meta.get("path"), str) or not isinstance(meta.get("branch"), str)
+            or sum(r["run_id"] == run["run_id"] for r in schema.get_call_runs(message)) != 1):
+        raise ValueError("worktree 与指定轮次不符")
+    schema.validate_run_id(run["run_id"])
+    project = projects._validate_project_id(message.get("project", projects.DEFAULT_ID))
+    _checked_path(worktree_base_dir(root.resolve(), project), meta)
+    # Share the read-only policy with the workbench. In particular, a path
+    # inside projects/ is insufficient to prove ownership by this exact run.
+    tree = workbench_trees._managed(root.resolve(), project, message, run, None)
+    with workbench_trees._preview_slot():
+        info = workbench_trees._read_detail(root.resolve(), tree, max_bytes)
     return {
         **_worktree_summary(message, run, meta),
-        **{key: meta[key] for key in ("base_ref", "base_commit", "head_commit", "dirty", "changed_files", "commits_ahead")},
-        "untracked_files": untracked.split("\0")[:-1],
-        "diff": diff,
-        "truncated": truncated,
+        **{key: info[key] for key in ("branch", "base_ref", "base_commit", "head_commit", "dirty", "changed_files",
+                                      "untracked_files", "diff", "truncated")},
+        "commits_ahead": info["ahead"],
     }
 
 

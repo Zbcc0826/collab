@@ -344,7 +344,9 @@ function buildInitialDom() {
   mbox.append(mhead, mcontent);
   modal.append(mbox);
 
-  hud.append(topbar, qpop, chanbar, fpop, pickupBar, syncError, feed, recentBar, footer, modal);
+  const scopes = mk('div', 'scope-row');
+  scopes.append(mk('nav','peer-bar'), mk('nav','work-links'));
+  hud.append(topbar, qpop, chanbar, fpop, scopes, pickupBar, syncError, feed, recentBar, footer, modal);
   doc.body.append(hud);
 }
 buildInitialDom();

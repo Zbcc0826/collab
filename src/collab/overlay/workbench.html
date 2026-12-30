@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>任务工作台 · Collab</title>
+<link rel="stylesheet" href="/workbench.css">
+<script type="module" src="/workbench.js"></script>
+</head>
+<body>
+<a href="#workspace" class="skip">跳到工作区</a>
+<div id="app">
+  <aside id="sidebar" aria-label="工作台导航">
+    <div class="mast">
+      <svg class="logo" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M10.8 4H7.6L3 12l4.6 8h3.2M13.2 4h3.2L21 12l-4.6 8h-3.2" stroke="currentColor" fill="none" stroke-width="2.8" />
+        <path d="M12 8.6l3.4 3.4-3.4 3.4L8.6 12Z" fill="currentColor"/>
+      </svg>
+      <strong>Collab</strong>
+      <button class="icon-only" data-icon="panel" id="hide-side" title="收起侧栏" aria-label="收起侧栏"></button>
+    </div>
+    <nav id="sections" aria-label="视图">
+      <button type="button" data-view="tasks" data-icon="inbox" aria-current="page">任务</button>
+      <button type="button" data-view="trees" data-icon="branch">工作树</button>
+      <button type="button" data-view="messages" data-icon="message">消息</button>
+    </nav>
+    <div class="side-title"><h2>项目</h2>
+      <button id="fold-all" class="icon-only" title="收起项目树" aria-label="收起项目树" data-icon="fold"></button>
+    </div>
+    <div id="hierarchy" tabindex="-1" aria-label="项目与任务"></div>
+    <button type="button" id="all-projects" data-icon="layers">全部项目</button>
+  </aside>
+  <main id="workspace" tabindex="-1">
+    <header id="head">
+      <button id="show-side" aria-label="展开侧栏" title="展开侧栏" class="icon-only" data-icon="panel"></button>
+      <nav id="crumbs" aria-label="当前位置"></nav>
+      <span id="refreshed" title="最后刷新时间">尚未刷新</span>
+      <button id="refresh" class="icon-only" aria-label="刷新工作台" title="刷新工作台" data-icon="refresh"></button>
+      <button id="compose" class="primary" data-icon="write">发消息</button>
+    </header>
+    <div id="notice" role="status" hidden></div>
+    <div id="controls">
+      <div class="heading">
+        <h1 id="heading">任务</h1><span id="count" class="num"></span>
+        <div id="modes" role="group" aria-label="显示方式"></div>
+        <label class="search" for="search"><span data-icon="search"></span>
+          <input type="search" id="search" aria-label="搜索标题、分支、工单或运行 ID" placeholder="搜索标题、分支或 ID" autocomplete="off" maxlength="180">
+          <kbd>/</kbd>
+        </label>
+        <button type="button" id="filter-button" data-icon="filter" aria-expanded="false" aria-controls="filters">筛选</button>
+      </div>
+      <div id="filters" role="group" aria-label="筛选条件">
+        <label><span data-icon="folder"></span><select id="project" aria-label="项目"><option value="">全部项目</option></select></label>
+        <label><span data-icon="device"></span><select id="device" aria-label="设备"><option value="">全部设备</option></select></label>
+        <label><span data-icon="person"></span><select id="agent" aria-label="执行者"><option value="">全部执行者</option></select></label>
+        <label><span data-icon="calendar"></span><select id="period" aria-label="时间">
+          <option value="">全部时间</option><option value="1">近 24 小时</option><option value="7">近 7 天</option><option value="30">近 30 天</option>
+        </select></label>
+        <label><span data-icon="filter"></span><select id="state" aria-label="状态"><option value="">全部状态</option></select></label>
+        <button id="clear" class="text" hidden>重置</button>
+        <label id="sort-label"><span data-icon="sort"></span><select id="sort" aria-label="排序">
+          <option value="priority">需关注优先</option><option value="latest">最近派单</option><option value="oldest">最早派单</option>
+        </select></label>
+      </div>
+    </div>
+    <div id="tree-meta" hidden></div>
+    <div id="stage">
+      <section id="content" tabindex="-1" aria-label="任务列表">
+        <p class="loading" role="status">正在读取本机工单…</p>
+      </section>
+      <aside id="inspector" aria-labelledby="detail-heading" tabindex="-1" hidden></aside>
+    </div>
+    <footer id="foot">
+      <span id="footnote"></span><span id="sync-state"></span>
+    </footer>
+  </main>
+  <div id="shade" hidden></div>
+</div>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

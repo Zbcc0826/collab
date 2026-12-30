@@ -372,6 +372,20 @@ body:not(.collapsed) #hud.narrow-bar #topbar{padding:0 6px 0 9px;gap:3px}
 #hud.narrow-foot .av{width:25px;height:25px}
 #hud.narrow-foot .m-acts .cbtn{padding-inline:6px}
 
+#scope-row,#work-links,#work-links button{display:flex;align-items:center}
+#scope-row{flex:none;justify-content:space-between;gap:4px;border-bottom:1px solid var(--line);padding:6px 10px 7px}
+#scope-row #peer-bar{border:none;padding:0}
+#work-links{gap:2px}
+#work-links button{justify-content:center;gap:4px;border:0;border-radius:7px;background:transparent;
+  min-width:29px;min-height:29px;color:var(--fg2);font-size:12px;white-space:nowrap;cursor:pointer;padding:0 6px}
+#work-links button:hover,#work-links button:focus-visible{background:#fff;color:var(--accent)}
+#work-links svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linejoin:round;stroke-linecap:round}
+#hud.narrow-bar #peer-bar:not([hidden]) + #work-links button:not(:first-child) span,
+#hud.narrow-foot #peer-bar:not([hidden]) + #work-links button span{display:none}
+#hud.narrow-foot #scope-row{padding-inline:6px}
+#hud.narrow-foot #peer-bar button{padding-inline:7px}
+#hud.narrow-foot #work-links button{padding-inline:4px}
+body.collapsed #scope-row{display:none}
 /* Collapsed Capsule Mode */
 body.desktop-mode.collapsed #hud{flex-direction:row;align-items:center;height:38px;border-radius:999px;background:var(--bg) padding-box,var(--edge) border-box}
 body.desktop-mode.collapsed #topbar{height:38px;border-bottom:0;padding:0 2px 0 10px;flex:0 0 auto;max-width:55%;min-width:0;background:transparent}
@@ -497,7 +511,17 @@ button:enabled:active{transform:scale(.96)}
     <button id="all-usage" disabled aria-label="全部通道用量"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.6" aria-hidden="true"><path d="M3 13V9m5 4V3m5 10V6"/></svg>用量</button>
   </div>
   <div id="fpop"></div>
-  <nav id="peer-bar" hidden aria-label="协作范围"></nav>
+  <div id="scope-row">
+    <nav id="peer-bar" hidden aria-label="协作范围"></nav>
+    <nav id="work-links" aria-label="打开独立工作台">
+      <button type="button" data-workbench="tasks" title="任务工作台" aria-label="任务工作台">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 3v10m3-7h3m-3 4h2"/></svg><span>工作台</span></button>
+      <button type="button" data-workbench="trees" title="工作树" aria-label="工作树">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="4" cy="12.5" r="1.75"/><circle cx="12" cy="4" r="1.75"/><path d="M4 2v8.5M12 6c0 2.7-2 3-4 3s-3 .5-4 2"/></svg><span>工作树</span></button>
+      <button type="button" data-workbench="messages" title="给执行者发消息" aria-label="给执行者发消息">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5h8a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7l-4 2.5v-2.8a2 2 0 0 1-1-1.7v-5a2 2 0 0 1 2-2Z"/><path d="M5 6h6M5 8.5h3"/></svg><span>发消息</span></button>
+    </nav>
+  </div>
   <section id="peer-feed" hidden aria-label="跨设备工单"></section>
   <div id="scene-bar" hidden><strong id="scene-title"></strong><span id="scene-summary"></span><button type="button" id="scene-post" class="cbtn run-primary">派单</button></div>
   <div id="pickup-bar"></div>
@@ -641,6 +665,19 @@ button:enabled:active{transform:scale(.96)}
   // 「全部项目」视图的占位值。项目 id 只允许字母、数字、点、下划线和短横线，'*' 不会与真实项目重名。
   const ALL_PROJECTS = '*';
   const isAllProjects = () => state.project === ALL_PROJECTS;
+  function openWorkbench(view, agent = '') {
+    const project = isAllProjects() ? '' : state.project || '';
+    const entry = { type:'openWorkbench', view, project, agent };
+    if (macBridge()) macBridge().postMessage(entry);
+    else {
+      const params = new URLSearchParams({view, project, agent});
+      window.open('/workbench?' + params, '_blank', 'noopener');
+    }
+  }
+  $('work-links').addEventListener('click', e => {
+    const view = e.target.closest('[data-workbench]')?.dataset.workbench;
+    if (view) openWorkbench(view);
+  });
   const CANCEL_WAIT_NOTE = '客户端取消等待 ≠ 中止任务；如需强制中止后台执行请调用 collab_cancel(id, run_id) 或点击「中止」按钮。';
   function copyText(text) {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -1248,6 +1285,14 @@ button:enabled:active{transform:scale(.96)}
     }
     const h = el('div', 'qp-row qcard-hd');
     h.append(el('span', '', `${ch.label} · ${ch.status}`), el('span', '', badge));
+    if (focusedFlag && state.agents.some(a => a.id === ch.id && a.enabled !== false)) {
+      const contact = el('button','cbtn','发消息');
+      contact.type = 'button';
+      contact.title = '给本机 ' + ch.id + ' 发消息';
+      contact.setAttribute('aria-label', contact.title);
+      contact.addEventListener('click', () => openWorkbench('messages',ch.id));
+      h.append(contact);
+    }
     c.append(h, el('div', 'qp-div'));
     const addRow = (k, v) => { const r = el('div', 'qp-row'); r.append(el('span', '', k), el('span', '', v)); c.append(r); };
     // 详情卡：给绑定到上/下弧的指标挂 arc-pill（含 display 提示）

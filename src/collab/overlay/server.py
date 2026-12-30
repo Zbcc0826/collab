@@ -179,6 +179,16 @@ def make_handler_class(
     """构造绑定指定协作工作区的请求处理器。"""
     approvals = scene_api.Approvals()
     inbox_index = history.InboxIndex()
+    workbench = None
+    view_lock = threading.Lock()
+
+    def workbench_service():
+        nonlocal workbench
+        from collab.overlay.workbench_api import Workbench
+        with view_lock:
+            if workbench is None:
+                workbench = Workbench(root)
+            return workbench
 
     class OverlayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -210,6 +220,10 @@ def make_handler_class(
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
+            if self.path.split("?", 1)[0] == "/workbench":
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Content-Security-Policy", "default-src 'self'; base-uri 'none'; "
+                                 "frame-ancestors 'none'; object-src 'none'; form-action 'none'")
             self.send_header("Connection", "close")
             # 关闭浮窗或切换页面时，客户端可能已丢弃在途的轮询，不能再发送第二次响应。
             with suppress(BrokenPipeError, ConnectionResetError):
@@ -459,6 +473,17 @@ def make_handler_class(
                 if path in ("/", "/index.html"):
                     html = UI_HTML_PATH.read_bytes()
                     self._send_bytes(200, "text/html; charset=utf-8", html)
+                    return
+
+                if path.startswith(("/workbench", "/api/workbench/")):
+                    from collab.overlay import workbench_api
+                    if path in workbench_api.ASSETS:
+                        asset, mime = workbench_api.ASSETS[path]
+                        self._send_bytes(200, mime + "; charset=utf-8", UI_HTML_PATH.with_name(asset).read_bytes())
+                    elif path.startswith(workbench_api.PREFIX):
+                        workbench_api.serve(self, workbench_service, parsed)
+                    else:
+                        self._send_json(404, {"ok": False, "error": "未知路径"})
                     return
 
                 if path in ("/peers.js", "/peer_work.js", "/peers.css"):
