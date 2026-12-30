@@ -16,7 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from collab import verification as v
+from collab import __version__, verification as v
 
 REPO = Path(__file__).resolve().parents[2]
 CARDS = REPO / "docs/verification"
@@ -54,7 +54,7 @@ class Isolated(unittest.TestCase):
 class Evidence(Isolated):
     def setUp(self):
         super().setUp()
-        self.binding = dict(task="t1", run="r2", delivery="d2", version="2.0.0", since=self.now - 5)
+        self.binding = dict(task="t1", run="r2", delivery="d2", version=__version__, since=self.now - 5)
         self.cards = self.root / "cards"
         self.cards.mkdir()
         self.sample("legacy-history")
@@ -152,7 +152,7 @@ class Evidence(Isolated):
                 self.check()
 
     def test_card_drift_stale_scope_wrong_round_or_wrong_build(self):
-        for key, value in (("since", self.now), ("version", "1.0.0"), ("version", "2.0.1"),
+        for key, value in (("since", self.now), ("version", "1.0.0"), ("version", "2.0.0"),
                            ("receipt", "0" * 64), ("task", "../private"), ("delivery", ".ssh")):
             with self.subTest(key=key), self.assertRaises(v.Invalid):
                 self.check(**{key: value})

@@ -250,6 +250,8 @@ def render_skill_md(
     include_mcp: bool,
     wait_budget: dict[str, float] | None = None,
 ) -> str:
+    from collab.mcp_server import MCP_TOOL_COUNT, MCP_TOOL_NAMES
+
     identity_line = (
         f"- **Locked Agent Identity**: `{agent}` (session bound via `--agent {agent}`; "
         "cross-identity overrides are rejected)"
@@ -264,13 +266,11 @@ def render_skill_md(
         if wait_budget is not None
         else ""
     )
+    tool_list = ", ".join(_inline_code(name) for name in MCP_TOOL_NAMES)
     mcp_note = (
-        f"{_SKILL_MCP_NOTE}`{server_name}`, 15 tools)**: call `collab_guide`, `collab_context`, `collab_owner_read`, "
-        "`collab_post_call`, `collab_run`, `collab_wait`, `collab_pickup`, `collab_post_review`, "
-        "`collab_post_reply`, `collab_cancel`, `collab_api_chat`, `collab_memory_record`, and "
-        "`collab_memory_resolve` directly when mounted.\n"
+        f"{_SKILL_MCP_NOTE}`{server_name}`, {MCP_TOOL_COUNT} tools)**  {tool_list}\n"
         if include_mcp
-        else ""
+        else f"- **MCP reference ({MCP_TOOL_COUNT} tools, when connected)**  {tool_list}\n"
     )
     agent_flag = agent or "<your_agent_id>"
     workspace_cli = f"COLLAB_ROOT={shlex.quote(str(root))} {display_cli}"
@@ -294,10 +294,10 @@ def render_skill_md(
         f"{budget_note}"
         f"- **CLI Entrypoint**: {_inline_code(display_cli)}\n"
         f"{mcp_note}\n"
-        "## Quick Workflow (15-Tool Unified Sync/Async)\n\n"
+        f"## Quick Workflow ({MCP_TOOL_COUNT}-Tool Unified Sync/Async)\n\n"
         f"1. **Find the project and its collaborators**: run {_inline_code(workspace_cli + ' guide')} or call `collab_guide`. "
         f"Read the chosen project with {_inline_code(workspace_cli + ' context --project <project_id> --agent ' + agent_flag)} "
-        "or `collab_context(project=...)` to see `pending_pickups` and `recent_deliveries`. At safe checkpoints, review `owner_unread` within its exact project and round using locked `collab_owner_read(project,source,id)`. A note grants no extra permissions.\n"
+        "or `collab_context(project=...)` to see `pending_pickups` and `recent_deliveries`.\n"
         "2. **Dispatch & bounded-wait**: call `collab_post_call(project=...)` for a new task, or "
         "`collab_post_call(relates_to=...)` to inherit an existing message's project. "
         "Use `project='default'` only for default tasks. With CLI, use `--relates-to <message_id>` for follow-up tasks. "
@@ -316,6 +316,16 @@ def render_skill_md(
         "5. **External helper API**: use `collab_api_chat` or "
         f"{_inline_code(api_cli)} "
         "for quick read-only queries (for long-running API calls > `max_wait_sec`, use `collab_post_call(cli='api')` + `collab_run`).\n\n"
+        "## 本人留言与本机场景\n\n"
+        "- **读取留言**　锁定执行者在任务安全节点查看 `collab_context(project=...).owner_unread`。"
+        "用同一项目和索引中的 `source`、`id` 调用 `collab_owner_read(project, source, id)`。"
+        "只标记这一条已读。留言和追加说明不会授予权限或改变正在运行的任务。\n"
+        "- **提议场景动作**　先查 `collab_guide(include_scenes=true)`。"
+        "`scenes` 是内置目录和工具状态，`scene_projects` 是当前可见项目的实际配置。"
+        "项目缺席或未启用对应工具组时，不提交该动作。\n"
+        "- 锁定身份后，在已启用 `render` 的项目中可提议 "
+        "`collab_post_call(project=..., to=..., subject=..., intent={\"action\":\"video.render\",\"shot\":\"camera\"})`。"
+        "每次只提议一个动作，不传 `cli`、路径或任意命令。执行和正式验收由本机用户确认，查收仅记录收件。\n\n"
         "## 跨设备工单\n\n"
         "- 需要另一台设备时由发单 Agent 负责选机、派单、查收和验收。先查锁定会话的 `collab_guide.remote`。"
         "按绑定项目、设备 ID、可用动作和执行器选择。可用 `device=auto` 选择已授权的在线设备。\n"

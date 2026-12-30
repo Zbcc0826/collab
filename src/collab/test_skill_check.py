@@ -119,6 +119,32 @@ class SkillCheckTests(unittest.TestCase):
             snapshot,
         )
 
+    def test_skill_refresh_replaces_outdated_guide_without_changing_mcp_config(self):
+        installed = self.install_skill("codex", mode="both")
+        self.register_copy("codex", installed)
+        config = self.home / ".codex/config.toml"
+        before = config.read_bytes()
+        body = STAMP.sub(b"", installed.read_bytes()).split(b"## Quick Workflow")[0]
+        body += b"## Quick Workflow (legacy)\n"
+        marker = b"<!-- collab setup: managed skill -->\n"
+        stamp = hashlib.sha256(body).hexdigest()[:12].encode()
+        previous = body.replace(marker, marker + b"<!-- collab skill-content-version: " + stamp + b" -->\n")
+        installed.write_bytes(previous)
+        stale, = self.check_copies(status=2)["skills"]["copies"]
+        self.assertEqual(stale["status"], "outdated")
+        preview = shlex.split(stale["preview_command"])[1:]
+        self.run_cli(*preview)
+        self.assertEqual(installed.read_bytes(), previous)
+        self.run_cli(*preview, "--apply")
+        current, = self.check_copies()["skills"]["copies"]
+        self.assertEqual(current["status"], "current")
+        text = installed.read_text(encoding="utf-8")
+        for term in ("collab_owner_read", "intent", "collab_list_messages", "collab_show_message"):
+            self.assertIn(term, text)
+        report, _ = self.run_cli(*preview, "--json")
+        self.assertEqual(json.loads(report)["targets"][0]["actions"][0]["status"], "unchanged")
+        self.assertEqual(config.read_bytes(), before)
+
     def test_outdated_missing_and_workspace_exit_codes(self):
         projects.ensure_default(self.root)
         old = self.install_skill("codex")

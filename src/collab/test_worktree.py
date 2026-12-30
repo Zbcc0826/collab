@@ -313,7 +313,7 @@ class WorktreeTests(unittest.TestCase):
         self.assertIn("路径不能经过符号链接", self.command("worktree", "cleanup", call_id, "--force", expected_code=2))
         self.assertTrue(real_path.is_dir())
 
-    def test_mcp_posts_worktree_with_exactly_fourteen_tools(self) -> None:
+    def test_mcp_posts_worktree_with_registered_tools(self) -> None:
         repo = self.init_repo()
         server = mcp_server.CollabMCPServer(self.root, default_agent="test-sender")
         definitions = server.tool_definitions()

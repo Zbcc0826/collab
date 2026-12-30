@@ -310,19 +310,30 @@ class MemoryInterfaceTests(unittest.TestCase):
         self.assertIn("一次性执行器任务", body)
         self.assertIn(decision_id, body)
 
-    def test_setup_skill_mentions_fifteen_tools(self) -> None:
+    def test_setup_skill_matches_mcp_tools_and_explains_owner_and_scene_scope(self) -> None:
         from collab import setup_client
 
-        text = setup_client.render_skill_md(
-            self.root,
-            display_cli="/tmp/collab",
-            agent="cursor-cli",
-            server_name="collab",
-            include_mcp=True,
-        )
-        self.assertIn("15 tools", text)
-        self.assertIn("collab_memory_record", text)
-        self.assertIn("15-Tool", text)
+        server = mcp_server.CollabMCPServer(self.root)
+        names = [item["name"] for item in server.tool_definitions()]
+        self.assertEqual(len(names), 15)
+        self.assertEqual(set(names), set(server._handlers))
+        for include_mcp in (True, False):
+            with self.subTest(include_mcp=include_mcp):
+                text = setup_client.render_skill_md(
+                    self.root, display_cli="/tmp/collab", agent="cursor-cli",
+                    server_name="collab", include_mcp=include_mcp,
+                )
+                self.assertIn(f"{len(names)}-Tool", text)
+                self.assertIn(f"{len(names)} tools", text)
+                self.assertIn(", ".join(f"`{name}`" for name in names), text)
+                self.assertIn("owner_unread", text)
+                self.assertIn("collab_owner_read(project, source, id)", text)
+                self.assertIn("collab_guide(include_scenes=true)", text)
+                self.assertIn("scene_projects", text)
+                self.assertIn('intent={"action":"video.render"', text)
+                self.assertIn("锁定", text)
+                self.assertIn("已读", text)
+                self.assertIn("本机用户", text)
 
     def _seed_default_decision(self, text: str = "default 项目决定不应泄漏") -> dict[str, Any]:
         from collab import memory

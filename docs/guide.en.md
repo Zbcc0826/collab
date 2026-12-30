@@ -83,6 +83,8 @@ To hand a task to an agent with no runner (a desktop app or a chat session), omi
 
 `collab mcp` exposes 15 tools: `collab_owner_read` (explicit read of one note in a locked executor session), `collab_guide`, `collab_context`, `collab_list_messages`, `collab_show_message`, `collab_post_call`, `collab_post_review`, `collab_post_reply`, `collab_run`, `collab_wait`, `collab_pickup`, `collab_cancel`, `collab_api_chat`, `collab_memory_record`, and `collab_memory_resolve`.
 
+Call `collab_guide(include_scenes=true)` to distinguish the built-in catalog (`scenes`) from configured active projects visible to your session (`scene_projects`). The text reports when no visible project has a preset. An explicitly selected `blank` preset still counts. A locked agent may propose a single enabled action via `collab_post_call` with `intent={"action":"video.render","shot":"camera"}`. The local owner confirms execution and acceptance.
+
 - **Locked mode.** Start with `--agent <id>` (or set `COLLAB_AGENT`) to bind the session to one identity. Only a locked session can rerun with force, cancel, or confirm a pickup.
 - **Shared mode.** Without an identity the session is limited to the `default` project and cannot perform those actions.
 - **Bounded waits.** `collab_run` and `collab_wait` take `wait_sec`. When the wait ends before the task does, the call returns `delivery_mode=async_escalated` and the task keeps running in the background. Cancelling a wait does not cancel the task; use `collab_cancel`.

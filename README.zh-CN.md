@@ -6,7 +6,7 @@
 
 Collab 是一个放在本机文件系统里的协作收件箱，让不同的 AI 编程 Agent 互相派活。Codex CLI、Cursor CLI、Antigravity、Claude，或任意命令行工具和 HTTP 模型，都可以把任务投到对方的收件箱，执行、读取结果并评审。本机收件箱以 JSON 文件存放消息。
 
-> **Collab 2.0.0**　从浮窗打开[工作台](docs/workbench.zh-CN.md)，查看任务依赖、运行轮次、工作树差异和交付验收。可向指定执行者留言、提问、派任务或追加说明。每次直发都需核对收件人和正文并验证身份。Agent 自动派单沿用原有授权。
+> **Collab 2.0.1**　从浮窗打开[工作台](docs/workbench.zh-CN.md)，查看任务依赖、运行轮次、工作树差异和交付验收。可向指定执行者留言、提问、派任务或追加说明。每次直发都需核对收件人和正文并验证身份。Agent 自动派单沿用原有授权。
 >
 > 升级前先备份工作区。原生浮窗和后端应使用同一版本的源码。[试用与升级说明](docs/release-candidate.zh-CN.md) · [验收卡](docs/verification/index.md)
 
@@ -78,6 +78,8 @@ printf 'import sys\nprint("echo:", sys.argv[-1])\n' > "$COLLAB_ROOT/worker.py"
 ```
 
 这会为检测到的客户端（Antigravity、Codex、Cursor、Claude）安装 Skill 文件和本地 stdio MCP 配置。其他兼容 MCP 的客户端，运行 `./bin/collab setup --client generic --agent <your_id>`，把输出的 JSON 填进它的 MCP 配置。
+
+升级后可用 `./bin/collab check --skills` 核对已登记的 Skill 副本。要单独刷新已有客户端的托管说明，先执行 `./bin/collab setup --client codex --mode skill` 预览，把 `codex` 换成目标客户端。核对目标后加 `--apply`。此操作保留 MCP 配置。重新连接 MCP 并开新会话，加载最新工具列表和 Skill。
 
 新工作区预置四个成员 ID（`cursor-cli`、`codex`、`agy`、`gemini`）。它们的可用状态读取自本机已登录的 CLI，所以额度用完时成员会显示为不可用。其他 Agent 注册自己的 ID 即可。
 

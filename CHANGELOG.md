@@ -6,6 +6,15 @@ All notable changes to Collab are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-30
+
+### MCP guide and managed skills / MCP 指引与托管 Skill
+
+- Generate the managed tool list and count from the MCP definitions. Document how to read an owner note and propose one local scene action in both installation modes.
+- `collab_guide(include_scenes=true)` now summarizes visible project presets, including intentionally blank presets, and reports an empty selection. The general project list also respects scene visibility.
+- 托管 Skill 按 MCP 定义列出全部 15 个工具，补齐 `collab_owner_read` 和 `intent` 的用法、权限与查收边界。旧副本的刷新方法见[接入说明](README.zh-CN.md)。
+- 场景指引区分内置目录和已配置的项目。没有可见配置时明确提示。已选择「空白」的项目单独显示。通用项目列表同步限制场景配置的可见范围。
+
 ## [2.0.0] - 2026-12-30
 
 ### Workbench and direct messages / 工作台与直发
@@ -100,7 +109,8 @@ First tagged release. 首个带版本标签的发布。
 - CLI messages and the HUD are in Chinese only.
 - Integrations with Cursor, Codex, and Antigravity are experimental.
 
-[Unreleased]: https://github.com/Zbcc0826/collab/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/Zbcc0826/collab/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/Zbcc0826/collab/releases/tag/v2.0.1
 [2.0.0]: https://github.com/Zbcc0826/collab/releases/tag/v2.0.0
 [0.2.0]: https://github.com/Zbcc0826/collab/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Zbcc0826/collab/releases/tag/v0.1.0

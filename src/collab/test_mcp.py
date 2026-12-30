@@ -110,6 +110,11 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(init_res["result"]["serverInfo"]["version"], __version__)
         self.assertIn("agy", init_res["result"]["instructions"])
         self.assertIn(str(self.root.resolve()), init_res["result"]["instructions"])
+        instructions = init_res["result"]["instructions"]
+        self.assertIn(f"{len(srv_with_agent.tool_definitions())}-tool", instructions)
+        self.assertIn("collab_owner_read", instructions)
+        self.assertIn("owner_unread", instructions)
+        self.assertIn("intent", instructions)
 
         srv_plain = mcp_server.CollabMCPServer(self.root)
         init_fallback = srv_plain.handle_request(
@@ -337,6 +342,70 @@ class McpServerTests(unittest.TestCase):
         posted = rows[3]["result"]
         self.assertFalse(posted["isError"], msg=posted)
         self.assertTrue(Path(posted["structuredContent"]["call"]["input_path"]).is_relative_to(self.root.resolve()))
+
+    def test_guide_scene_empty_state_only_when_requested(self) -> None:
+        from collab import scenes
+
+        server = mcp_server.CollabMCPServer(self.root, default_agent="codex")
+        with patch.object(scenes, "catalog", side_effect=AssertionError("unexpected tool probe")):
+            for args in ({}, {"include_scenes": False}):
+                guide = server.call_tool("collab_guide", args)
+                self.assertFalse(guide.get("isError"))
+                self.assertNotIn("scenes", guide["structuredContent"])
+                self.assertNotIn("scene_projects", guide["structuredContent"])
+                self.assertNotIn("场景预设", guide["content"][0]["text"])
+        with patch("collab.media.check_available", return_value={}):
+            guide = server.call_tool("collab_guide", {"include_scenes": True})
+        self.assertEqual(guide["structuredContent"]["scene_projects"], {})
+        self.assertEqual({p["id"] for p in guide["structuredContent"]["scenes"]["presets"]},
+                         {"blank", "video"})
+        self.assertIn("当前无已配置场景预设", guide["content"][0]["text"])
+
+    def test_guide_scene_presets_respect_visibility_and_blank_is_configured(self) -> None:
+        from collab import media
+
+        registry.read(self.root)
+        video = dict(preset="video", enabled_groups=["render"], config_rev=0)
+        other = projects.create_project(self.root, "other", collaborators=["agy"], scene=video)
+        archived = projects.create_project(self.root, "archived", scene=video)
+        projects.update_project(self.root, archived["id"], archived=True)
+
+        def read(bound_agent, **extra):
+            server = mcp_server.CollabMCPServer(self.root, default_agent=bound_agent)
+            with patch.object(media, "check_available", return_value={}):
+                result = server.call_tool("collab_guide", dict(include_scenes=True, **extra))
+            self.assertFalse(result.get("isError"), result.get("content"))
+            return result["structuredContent"], result["content"][0]["text"]
+
+        hidden, note = read("codex")
+        self.assertIn("当前无已配置场景预设", note)
+        self.assertEqual(hidden["scene_projects"], {})
+        self.assertFalse(any("scene" in row for row in hidden["projects"]))
+        blank = projects.create_project(self.root, "plain", collaborators=["codex"],
+                                        scene=dict(preset="blank", enabled_groups=[], config_rev=0))
+        for actor, project in (("codex", blank), ("agy", other)):
+            info, note = read(actor)
+            self.assertNotIn("当前无已配置场景预设", note)
+            self.assertEqual(info["scene_projects"], {project["id"]: project["scene"]})
+            self.assertIn(project["id"] + " → " + project["scene"]["preset"], note)
+            self.assertIn("intent", note)
+        for extra in ({}, {"agent": "agy"}):
+            info, note = read(None, **extra)
+            self.assertFalse(info["scene_projects"])
+            self.assertFalse(any("scene" in row for row in info["projects"]))
+            self.assertIn("当前无已配置场景预设", note)
+        projects.update_project(self.root, "default", scene=video)
+        info, note = read(None, agent="agy")
+        self.assertEqual(list(info["scene_projects"]), ["default"])
+        self.assertIn("default → video", note)
+        self.assertNotIn("当前无已配置场景预设", note)
+        self.assertIn("锁定", note)
+        registry.set_enabled(self.root, "agy", False)
+        for actor in ("agy", "unregistered"):
+            info, note = read(actor)
+            self.assertFalse(info["scene_projects"])
+            self.assertFalse(any("scene" in row for row in info["projects"]))
+            self.assertIn("当前无已配置场景预设", note)
 
     def test_guide_lists_api_models_without_leaking_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as priv_tmp:

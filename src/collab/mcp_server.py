@@ -80,8 +80,6 @@ PICKUP_NOTE = (
     "核对无误后，发起方需在锁定会话显式调用 "
     "collab_pickup(id=..., run_id=..., snapshot_id=..., ack=True)，标记该轮「已查收」。"
 )
-# 含 collab_memory_record / collab_memory_resolve 后的固定工具数
-MCP_TOOL_COUNT = 15
 # MCP context 文本通道中项目记忆摘要的字数上限（structuredContent 仍保留完整 query 结果）
 _MEMORY_CONTEXT_TEXT_MAX_CHARS = 4_000
 
@@ -1166,7 +1164,9 @@ class CollabMCPServer:
 
         self.default_wait_sec, self.max_wait_sec = validate_wait_budget(default_wait_sec, max_wait_sec)
         self._tls = threading.local()
-        self._tools: list[dict[str, Any]] = self._build_tool_definitions()
+        self._tools = self._build_tool_definitions(
+            default_wait_sec=self.default_wait_sec, max_wait_sec=self.max_wait_sec,
+        )
         from collab import peer_agents
         peer_agents.extend(self._tools)
         self._input_schemas = {tool["name"]: tool["inputSchema"] for tool in self._tools}
@@ -1217,7 +1217,10 @@ class CollabMCPServer:
             "Omit cli to deliver an inbox-only task for the recipient to handle. "
             "For authorized devices use collab_guide.remote, then collab_post_call(device, remote, project, to, subject). "
             "The locked initiator runs, picks up and reviews that exact round. Never confirm a human permission prompt. "
-            "For scene projects use collab_guide(include_scenes=true). A locked agent may propose a scene intent. "
+            "At safe checkpoints, locked executors can use collab_owner_read(project, source, id) for one entry "
+            "from collab_context.owner_unread. This marks it read without granting permissions or changing the active run. "
+            "For local scene projects check collab_guide(include_scenes=true).scene_projects first. "
+            "Only a locked agent may propose one enabled action with collab_post_call(intent=...). "
             "Only a local owner can approve its execution or issue a formal verdict. Pickup is a receipt only. "
             "Project memory: query via collab_context include_memory/memory_search/memory_ref; "
             "locked-only writes via collab_memory_record / collab_memory_resolve; "
@@ -1225,8 +1228,11 @@ class CollabMCPServer:
             f"{CANCEL_WAIT_NOTE}"
         )
 
-    def _build_tool_definitions(self) -> list[dict[str, Any]]:
-        wait_max = float(self.max_wait_sec)
+    @staticmethod
+    def _build_tool_definitions(
+        *, default_wait_sec: float = DEFAULT_WAIT_SEC, max_wait_sec: float = MAX_WAIT_SEC,
+    ) -> list[dict[str, Any]]:
+        wait_max = float(max_wait_sec)
         return [
             {
                 "name": "collab_guide",
@@ -1242,7 +1248,13 @@ class CollabMCPServer:
                             "description": "Include configured public API helper model aliases (secrets never included).",
                             "default": True,
                         },
-                        "include_scenes": {"type": "boolean", "default": False, "description": "Read local presets, project choices and tool readiness."},
+                        "include_scenes": {
+                            "type": "boolean", "default": False,
+                            "description": (
+                                "Return the built-in catalog and readiness in scenes, and active visible project "
+                                "presets in scene_projects (empty when none are configured for this session)."
+                            ),
+                        },
                         "agent": {
                             "type": "string",
                             "description": "Optional caller agent id (must match --agent in locked mode; pass registered id in shared mode to include visible pending_pickups).",
@@ -1474,7 +1486,7 @@ class CollabMCPServer:
                             "type": "number",
                             "minimum": 0,
                             "maximum": wait_max,
-                            "description": f"Bounded RPC wait budget in seconds (0..{wait_max:g}; defaults to server --default-wait-sec={self.default_wait_sec:g}).",
+                            "description": f"Bounded RPC wait budget in seconds (0..{wait_max:g}; defaults to server --default-wait-sec={default_wait_sec:g}).",
                         },
                         "expected_run_id": {
                             "type": "string",
@@ -1507,7 +1519,7 @@ class CollabMCPServer:
                             "type": "number",
                             "minimum": 0,
                             "maximum": wait_max,
-                            "description": f"Bounded RPC wait budget in seconds (0..{wait_max:g}; defaults to {self.default_wait_sec:g}).",
+                            "description": f"Bounded RPC wait budget in seconds (0..{wait_max:g}; defaults to {default_wait_sec:g}).",
                         },
                         "max_output_chars": {"type": "integer", "minimum": 200, "maximum": MAX_OUTPUT_PREVIEW_CHARS},
                     },
@@ -1807,14 +1819,25 @@ class CollabMCPServer:
                 "（依赖本机可信协作者；范围限默认项目 default，禁止 force 重跑、collab_cancel 与 pickup ack=true）",
             )
 
+        # The public project directory and the optional scene index must agree on visibility.
+        visible = allowed_projects or set()
+        for row in guide["projects"]:
+            if row["id"] not in visible:
+                row.pop("scene", None)
         if _optional_bool(args, "include_scenes", default=False):
             from collab import scenes
+
             guide["scenes"] = scenes.catalog()
-            guide["scene_projects"] = {
-                row["id"]: row["scene"] for row in projects.list_projects(self.root)
-                if "scene" in row and row["id"] in (allowed_projects or set())
-            }
-            lines.append("用 intent 提议一项场景动作。执行和正式裁决均由本机用户核对。")
+            configured = {row["id"]: row["scene"] for row in guide["projects"] if "scene" in row}
+            guide["scene_projects"] = configured
+            if configured:
+                lines.append("当前可见的场景项目与预设")
+                for pid, scene in configured.items():
+                    groups = ", ".join(scene["enabled_groups"]) or "未启用工具组"
+                    lines.append(f"  - {pid} → {scene['preset']}（{groups}）")
+            else:
+                lines.append("当前无已配置场景预设（仅统计当前会话可见的活跃项目）。")
+            lines.append("锁定身份后可用 intent 提议已启用的场景动作。执行和正式裁决均由本机用户核对。")
         if pickup_viewer is not None:
             views = collect_delivery_views(
                 self.root,
@@ -3036,3 +3059,8 @@ class CollabMCPServer:
                     write_q.put(_WRITER_STOP, timeout=0.5)
                 writer_thread.join(timeout=1.0)
         return 0
+
+
+# The managed Skill and MCP initialization share the same catalog, without starting a session.
+MCP_TOOL_NAMES = tuple(tool["name"] for tool in CollabMCPServer._build_tool_definitions())
+MCP_TOOL_COUNT = len(MCP_TOOL_NAMES)

@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 Collab is a local, file-backed mailbox that lets different AI coding agents hand work to each other. Codex CLI, Cursor CLI, Antigravity, Claude, or any CLI or HTTP model can post a task to another agent's inbox, run it, read the result, and review it. The local mailbox stores its messages as JSON files.
 
-> **Collab 2.0.0** brings tasks, dependencies, worktree diffs and delivery reviews into one [workbench](docs/workbench.zh-CN.md). Send a note, ask a question or assign work to a specific agent. Each direct send requires you to review the recipient and message and verify your identity. Existing agent dispatch retains its own permissions. See the [source preview and upgrade guide](docs/release-candidate.zh-CN.md) and the [verification cards](docs/verification/index.md).
+> **Collab 2.0.1** brings tasks, dependencies, worktree diffs and delivery reviews into one [workbench](docs/workbench.zh-CN.md). Send a note, ask a question or assign work to a specific agent. Each direct send requires you to review the recipient and message and verify your identity. Existing agent dispatch retains its own permissions. See the [source preview and upgrade guide](docs/release-candidate.zh-CN.md) and the [verification cards](docs/verification/index.md).
 
 - **Core mailbox** uses Python 3.9 or later and the standard library on macOS and Linux.
 - **[Local scenes and per-run review (Chinese)](docs/local-scenes.zh-CN.md)** support manual tasks in blank projects and optional CPU video workflows with FFmpeg, ffprobe and process isolation.
@@ -76,6 +76,8 @@ Preview what would be written, then apply. Nothing is changed without `--apply`.
 ```
 
 This installs a skill file and a local stdio MCP entry for the clients it finds (Antigravity, Codex, Cursor, Claude). For any other MCP client, run `./bin/collab setup --client generic --agent <your_id>` and paste the printed JSON into its MCP configuration.
+
+After upgrading, check registered skill copies with `./bin/collab check --skills`. To refresh just the managed instructions for an existing client, preview `./bin/collab setup --client codex --mode skill` (replace `codex` with your client), check the target and add `--apply`. Reconnect the MCP server and open a new session to load the current tool list and skill.
 
 A new workspace comes with four member IDs (`cursor-cli`, `codex`, `agy`, `gemini`). Their availability is read from the CLIs logged in on your machine, so a member can show as unavailable when its quota is used up. Register your own IDs for anything else.
 

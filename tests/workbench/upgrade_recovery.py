@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 
 PROJECT = "default"
+CURRENT_VERSION = "2.0.1"
 CRASH = 72
 V1_FIELDS = {"uid", "worker", "seq", "event", "ack"}
 RUNS = ("history", "live", "fallback")
@@ -612,7 +613,7 @@ def child(name):
                         peer_worker, projects, registry, runners, schema, watch)
 
     v2 = release == "v2"
-    check(collab.__version__ == ("2.0.0" if v2 else "1.0.0"), "Wrong source version")
+    check(collab.__version__ == (CURRENT_VERSION if v2 else "1.0.0"), "Wrong source version")
     _test_vault.install(home / "synthetic-vault")
     peer_worker.supports = lambda store, action: action == peer_model.CODEX
     if v2:
@@ -671,7 +672,7 @@ def checkpoint(folder, name):
 def exercise(folder, baseline):
     script = Path(__file__).resolve()
     versions = {"1.0.0": release(baseline, folder / "v1"),
-                "2.0.0": release(script.parents[2], folder / "v2")}
+                CURRENT_VERSION: release(script.parents[2], folder / "v2")}
     for subdir in ("home", "tmp", "empty"):
         (folder / subdir).mkdir(mode=0o700)
     env = dict(HOME=str(folder / "home"), TMPDIR=str(folder / "tmp"), PATH=str(folder / "empty"),

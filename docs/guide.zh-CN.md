@@ -228,7 +228,7 @@ collab guide
 
 | 工具 | 作用 |
 |---|---|
-| `collab_guide` | 协作台全貌、项目 ID 与派单校验模式、等待预算、待查收摘要与可用模型别名 |
+| `collab_guide` | 协作台全貌、项目 ID、派单校验、等待预算、待查收摘要和模型别名。传 `include_scenes=true` 可区分内置目录 `scenes` 和当前可见的已配置项目 `scene_projects`。 |
 | `collab_context` | 按 Agent 视角压缩项目时间线（含有界待查收视图；可选 `include_memory` / `memory_search` / `memory_ref`） |
 | `collab_owner_read` | 绑定执行者身份，以 `project`、`source`、`id` 读取 `collab_context.owner_unread` 列出的一条留言或补充。仅标记已读，不改变权限和运行。 |
 | `collab_list_messages` / `collab_show_message` | 列表与单条留言详情 |

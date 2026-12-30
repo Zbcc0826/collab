@@ -39,14 +39,21 @@ class BrowserOwner(Workspace):
         headers={"Content-Type":"application/json","X-Collab-View":"workbench","Origin":"http://"+self.host}
         if path!="session" and self.token:
             headers["X-Collab-Session"]=self.token
+        # Queue the small fixture body before an early header rejection can close
+        # the socketpair between HTTPConnection's two writes.
+        request_sent=threading.Event()
         def owner_handler(conn,address,backend):
+            request_sent.wait(timeout=5)
             backend.owner=self.owner
             self.handler(conn,address,backend)
         headers.update(overrides)
         data=body if type(body) is bytes else json.dumps(body if body is not None else {}).encode()
         with socketpair_http(owner_handler,self.port),contextlib.closing(
                 http.client.HTTPConnection("127.0.0.1",self.port,timeout=5)) as client:
-            client.request("POST","/api/workbench/"+path,data,headers)
+            try:
+                client.request("POST","/api/workbench/"+path,data,headers)
+            finally:
+                request_sent.set()
             response=client.getresponse()
             result=json.loads(response.read())
             self.assertEqual(response.status,status,result)
