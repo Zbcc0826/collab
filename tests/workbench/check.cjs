@@ -64,11 +64,46 @@ async function check(data) {
     await key('/');assert.ok(await find('#search').evaluate(n=>n===document.activeElement));
     await input('#search','run_00000601');
     assert.equal(await find(rows).count(),1);
+    for(const [view,sel] of [['list',rows],['board','.ticket'],['graph','.dep-line > .dep-node']]){
+      await mode(view);
+      const hit=find(sel);
+      assert.match(await hit.innerText(),/超时/);
+      assert.doesNotMatch(await hit.innerText(),/已结束|待查收/);
+      if(view!=='graph') assert.match(await hit.innerText(),/已查收/);
+      assert.match(await hit.getAttribute('aria-label'),/超时，已查收/);
+      await find('#state').selectOption('error');assert.equal(await hit.count(),1);
+      await find('#state').selectOption('');await frames(p);
+    }
+    await mode('list');
     await click(rows);await inspect('撤销');
     assert.ok((await find('.splits').innerText()).includes('超时'));
     await dialogClose();
     await input('#search','');
-    pass('只在点击命中的旧运行时查看旧结果，不覆盖重跑后的交付');
+    await input('#search','codex');
+    assert.match(await find('.tasks-table').innerText(),/由 codex 发起/);
+    await click(byKey('only-agent'));assert.equal(await find(rows).count(),3);
+    await click('#clear');
+    pass('搜索旧轮时，三视图、状态过滤和详情一致。区分发起人和执行者');
+    const cold=await data.page(260,620);
+    try{
+      let ready=false;
+      await cold.route('**/api/workbench/snapshot*',async route=>{
+        const response=await route.fetch(),json=await response.json();
+        if(!ready) Object.assign(json,{trees:[],pending:true,scanned_at:0});
+        await route.fulfill({response,json});
+      });
+      await cold.goto(data.url+'/workbench');
+      await cold.locator(task(11)).first().click();
+      await cold.getByText('正在核对分支和差异…').waitFor();
+      await cold.locator('#output summary').click();
+      await cold.locator(byKey('detail:compose')).focus();ready=true;
+      await cold.locator(byKey('detail:diff')).waitFor();
+      assert.ok(await cold.locator('#output').evaluate(n=>n.open));
+      assert.ok(await cold.locator(byKey('detail:compose')).evaluate(n=>n===document.activeElement));
+      await cold.locator(byKey('detail:diff')).click();
+      await cold.locator('.patch').getByText(/text.lower/).first().waitFor();
+    }finally{await cold.close()}
+    pass('扫描先于或晚于任务详情返回，都能从原地查看本轮差异，保留焦点和已打开的输出');
     await mode('board');await measure(p,'看板');
     assert.deepEqual(await allKeys('.ticket'),ids);
     await click(task(10));await inspect('切换文档');await dialogClose();

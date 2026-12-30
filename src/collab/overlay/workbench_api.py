@@ -86,7 +86,8 @@ def _nodes(root, issues):
 
 def _rounds(row):
     return [{k: r.get(k) for k in ("run_id", "execution", "delivery", "review", "created",
-                                    "finished", "delivery_id", "snapshot_id")} for r in row["runs"]]
+                                    "finished", "delivery_id", "snapshot_id", "risk", "stage", "reason",
+                                    "started", "duration", "evidence_count")} for r in row["runs"]]
 
 
 def _summary(row):

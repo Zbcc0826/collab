@@ -129,6 +129,7 @@ function byRef(pid,ref) {
   return ref ? state.taskMap.get(taskKey({...ref,project:pid})) : null;
 }
 function exactTask(t) {
+  if(!t) return null;
   const task=state.taskMap.get(taskKey(t));
   if(!task) return null;
   if(!t.run_id) return task.run_id?null:task;
@@ -316,7 +317,7 @@ function visibleRows(){
       || ((exactTask(b)?.created||0)-(exactTask(a)?.created||0))*(f.sort==='oldest'?-1:1)
       ||(a.branch||'').localeCompare(b.branch||''));
   }
-  return state.data.tasks.filter(t=>taskMatch(t)).sort((a,b)=>
+  return state.data.tasks.map(pickRound).filter(t=>taskMatch(t)).sort((a,b)=>
     (f.sort==='priority'?(a.stage==='approve'?-1:risks[a.risk])-(b.stage==='approve'?-1:risks[b.risk]):0)
     ||(b.created-a.created)*(f.sort==='oldest'?-1:1));
 }
@@ -465,7 +466,7 @@ function sidebar(){
   if(!pinned) all.setAttribute('aria-current','true');
   else all.removeAttribute('aria-current');
   const byProject=new Map();
-  const matches=state.data.tasks.filter(t=>state.view!=='tasks'||taskMatch(t,{ignoreScope:true}));
+  const matches=state.view==='tasks'?state.data.tasks.map(pickRound).filter(t=>taskMatch(t,{ignoreScope:true})):state.data.tasks;
   for(const t of matches) {
     if(!byProject.has(t.project)) byProject.set(t.project,[]);
     byProject.get(t.project).push(t);
@@ -592,6 +593,9 @@ function gridHeader(labels){
 function cell(key,text) {
   return span('state-col '+key,status(text,({execution:'执行',delivery:'交付',review:'验收'})[key]));
 }
+function senderHit(t) {
+  return state.query && contains(t.sender,state.query) && !contains(t.agent,state.query) && !contains(actorName(t.agent),state.query);
+}
 function taskTitle(t) {
   const sub=span('subline',marked(spaces(t.project)));
   const wt=linkedTree(t);
@@ -602,16 +606,16 @@ function taskTitle(t) {
   }
   if(t.kind==='peer'||t.peer) sub.append(icon('device'));
   if(t.run_count>1) sub.append(span('runmark',icon('repeat'),t.run_count+' 轮'));
-  const hit=pickRound(t);
-  if(hit.prior) sub.append(marked('命中旧轮 · '+short(hit.run_id),'wait'));
+  if(t.prior) sub.append(marked('命中旧轮 · '+short(t.run_id),'wait'));
+  else if(senderHit(t)) sub.prepend(marked('由 '+t.sender+' 发起'),span('sep'));
   else if(t.reason) sub.append(span('sep'),marked(t.reason,tones[t.risk]));
   return span('stack',marked(t.subject,'task-title'),sub);
 }
 function listView(rows) {
   const table=box('table tasks-table',gridHeader(['任务名称','执行者 / 设备','执行','交付','验收','派单时间']));
   for(const task of rows) {
-    const t=task,hit=pickRound(task),n=taskButton(hit,'tr');
-    if(hit.prior) n.title='命中历史轮次 '+hit.run_id+'，打开查看该轮详情';
+    const t=task,n=taskButton(t,'tr');
+    if(t.prior) n.title='命中历史轮次 '+t.run_id+'，打开查看该轮详情';
     n.append(taskTitle(t),actor(t),cell('execution',t.execution),cell('delivery',t.delivery),cell('review',t.review),
              span('timecol',clock(t.created)),icon('right'));
     table.append(n);
@@ -629,9 +633,9 @@ function boardView(rows) {
     lane.setAttribute('aria-label',title);lane.dataset.lane=id;
     if(!tasks.length) lane.append(box('lane-empty','暂无任务'));
     for(const t of tasks) {
-      const b=taskButton(pickRound(t),'ticket');
+      const b=taskButton(t,'ticket');
       if(t.peer) b.classList.add('cross-device');
-      b.append(span('bar',marked(spaces(t.project),'note'),clock(t.created)),
+      b.append(span('bar',marked(t.prior?'旧轮 · '+short(t.run_id):senderHit(t)?'由 '+t.sender+' 发起':spaces(t.project),'note'),clock(t.created)),
         marked(t.subject,'task-title'),span('bar',actor(t,true),status(t.execution)),
         marked(t.peer?nodeName(t.device)+' · '+(t.reason||t.device_status):t.reason||nodeName(t.device),
                'note '+(t.reason?tones[t.risk]:'muted')),
@@ -647,7 +651,7 @@ function depsView(rows) {
   // This projection draws only explicit dependency edges. Absent and filtered references stay distinct.
   for(const item of rows) {
     const t=item;
-    const b=taskButton(pickRound(item),'dep-node');
+    const b=taskButton(item,'dep-node');
     b.append(taskTitle(t),span('subline',marked(t.agent),marked(t.execution)));
     const line=box('dep-line',b),edge=box('dep-edge'),targets=box('dep-stack');
     if(t.dependencies.length){
@@ -753,6 +757,9 @@ function draw({reset=false}={}){
   if(!rows.length) {
     const isFiltering=!$('clear').hidden;
     if(trees&&state.data.pending) result=box('loading','正在核对工作树，其他视图仍可使用…');
+    else if(trees && state.filters.project && !all.some(t=>t.project===state.filters.project))
+      result=empty('branch','这个项目暂无工作树','没有查到已登记的 Git 工作树或可用的受管记录。非 Git 项目可以直接查看任务和交付。',
+        button('查看项目任务',()=>{const pid=state.filters.project;switchView('tasks');resetAll(pid)},'secondary'));
     else if(isFiltering) result=empty('search','没有匹配的记录',
       trees&&state.filters.device&&state.filters.device!=='local'
       ?'没有授权的远端工作树摘要。请在任务中查看该设备的交付。'
@@ -763,6 +770,12 @@ function draw({reset=false}={}){
     result=renderers[state.view][view](rows.slice(0,state.expanded));
   }
   const parts=[result];
+  if(!trees && state.query && !state.filters.agent && rows.some(senderHit)) {
+    const match=Array.from($('agent').options).find(o=>o.value.toLowerCase()===state.query);
+    if(match) parts.unshift(box('more',keyed(button('只看 '+match.value+' 执行的任务',()=>{
+      $('agent').value=match.value;$('search').value='';applyFilters();
+    },'secondary','filter'),'only-agent')));
+  }
   if(rows.length>state.expanded) {
     const more=button('再显示 '+Math.min(70,rows.length-state.expanded)+' 项',()=>{
       state.expanded+=70;draw();
@@ -860,13 +873,25 @@ async function inspect(kind,choice,{anchor='',update=false,focus=true,back=null}
     const previousY=update?current?.scrollTop||0:0;
     const active=inspector.contains(document.activeElement)?document.activeElement.dataset.key:null;
     const opened=new Map([...inspector.querySelectorAll('details')].map(n=>[n.dataset.section,n.open]));
-    if(update&&JSON.stringify(state.detail)===JSON.stringify(data)) return;
-    state.detail=data;
+    // Related WT scans and dependency updates have their own lifecycle. A task may
+    // be unchanged while its branch, status or the existence of a diff has changed.
+    const context=kind==='task' ? JSON.stringify([linkedTree(data) || !!state.data.pending,
+      data.dependencies.map(ref=>byRef(data.project,ref)?.review),state.groups.get(data.project+':'+data.group_id)]) :
+      JSON.stringify(exactTask(data));
+    if(update&&context===state.detailContext&&JSON.stringify(state.detail)===JSON.stringify(data)) return;
+    state.detail=data;state.detailContext=context;
+    const onPage=update&&previousY>0&&[...current.querySelectorAll('h3,summary')].find(
+      n=>n.getBoundingClientRect().top>=current.getBoundingClientRect().top);
+    const cursor=onPage && [onPage.textContent,onPage.getBoundingClientRect().top];
     if(kind==='tree') treeDetail(data); else taskDetail(data);
     const body=inspector.querySelector('.detail-body');
     if(update) {
       for(const elem of body.querySelectorAll('details')) if(opened.has(elem.dataset.section)) elem.open=opened.get(elem.dataset.section);
       body.scrollTop=previousY;
+      if(cursor){
+        const next=[...body.querySelectorAll('h3,summary')].find(n=>n.textContent===cursor[0]);
+        if(next) body.scrollTop+=next.getBoundingClientRect().top-cursor[1];
+      }
     }
     if(active) (activeKey(active,inspector)||inspector).focus({preventScroll:true});
     if(anchor) {
@@ -930,6 +955,8 @@ function taskDetail(t){
     const b=button('',()=>inspectTree(wt,{back:t}),'info-link');
     b.append(icon('branch'),marked(wt.branch||'关联工作树','mono'),icon('right'));
     body.append(section('本轮工作树',keyed(b,'detail:tree'),el('small','',treeCondition(wt)+' · '+cleanliness(wt))));
+  }else if(state.data.pending&&t.device==='local') {
+    body.append(section('本轮工作树',unavailable('正在核对分支和差异…')));
   }
   const linked=[];
   const ownerGroup=state.groups.get(t.project+':'+t.group_id);
@@ -1063,7 +1090,7 @@ async function refresh(force=false) {
       }else{
         draw();
         const side=state.selection;
-        if(side && (force||revisionChange||!d.pending)) {
+        if(side && (force||revisionChange||!d.pending||!side.id)) {
           if(side.id) inspectTree(side,{update:true,focus:false});
           else inspectTask(side,{update:true,focus:false});
         }
