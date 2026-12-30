@@ -242,8 +242,19 @@ def _from_rpc(result: dict[str, Any], fetched_at: str) -> dict[str, Any] | None:
     limits = result.get("rateLimits")
     if not isinstance(limits, dict):
         return None
-    rem_5h, reset_5h = _window_to_remaining(limits.get("primary"))
-    rem_wk, reset_wk = _window_to_remaining(limits.get("secondary"))
+    # A weekly-only account reports the week in primary. Prefer explicit
+    # durations, retaining positional defaults for older CLI responses.
+    windows = {}
+    for key, default in (("primary", 300), ("secondary", 10080)):
+        window = limits.get(key)
+        if isinstance(window, dict):
+            minutes = window.get("windowDurationMins")
+            if minutes is None:
+                windows.setdefault(default, window)
+            elif minutes in (300, 10080):
+                windows[minutes] = window
+    rem_5h, reset_5h = _window_to_remaining(windows.get(300))
+    rem_wk, reset_wk = _window_to_remaining(windows.get(10080))
     if rem_5h is None and rem_wk is None:
         return None
     plan_type = limits.get("planType") if isinstance(limits.get("planType"), str) else None

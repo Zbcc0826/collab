@@ -845,6 +845,20 @@ class ProjectCase(unittest.TestCase):
 
 
 class CodexProbeCase(unittest.TestCase):
+    def test_rpc_window_duration(self):
+        for primary, secondary, expected in [
+            ({"windowDurationMins": 10080, "usedPercent": 8}, None, (None, 92)),
+            ({"windowDurationMins": 300, "usedPercent": 6},
+             {"windowDurationMins": 10080, "usedPercent": 9}, (94, 91)),
+            ({"usedPercent": 6}, {"usedPercent": 9}, (94, 91)),
+        ]:
+            reading = codex_probe._from_rpc(
+                {"rateLimits": {"primary": primary, "secondary": secondary}},
+                self.now.isoformat(),
+            )
+            self.assertEqual((reading["quota_5h_remaining_pct"],
+                              reading["quota_week_remaining_pct"]), expected)
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
         self.root = Path(self._tmp.name)

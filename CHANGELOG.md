@@ -6,6 +6,35 @@ All notable changes to Collab are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [2.0.0rc1] - 2026-12-30
+
+### Local release candidate / 本地候选版
+
+- 新增独立任务工作台、任务依赖、列表与看板、工作树关系图和本轮差异。执行、交付、验收和合入分别显示。
+- 所有者可定向留言、排队追加、提问和提交任务。逐次核对目标、正文和权限并通过本机系统验证。已配对的升级端协商支持范围，旧端保留原有工单协议。
+- 文件任务交付后可查收、复验和评审。本机工作树另行授权，跨设备交付仅留在隔离副本，不自动合入。
+- 新增功能验收卡、证据校验、可重放状态测试和错误索引。运行数据、配对和系统凭据不进入源码包。
+- 长时间断线后补齐已读、交付和验收回执。已过期的请求不会重新执行。消息旧页随筛选和权限变化更新。
+- 本机、跨设备与混排列表初次显示近 7 天的工单。向上滚到顶部每次加载 10 张更早的卡片。自动轮询保留阅读位置，收起后展开或手动刷新回到最近 7 天。
+
+## [1.0.0] - 2026-12-28
+
+### Device collaboration / 跨设备协作
+
+- Locked agents select a paired executor over SSH, dispatch, collect and review an exact round. The read-only device HUD groups retries and supports device, direction and title filters.
+- 「全部项目」按时间混排本机和跨设备工单，标注所属项目。最新派单在底部，重发移到最新，回复、查收和验收保持原位。
+- 新增设备、扩权和合入导出由任一参与设备经系统验证确认。Cursor 自定义任务仅写独立副本，批准导出后由发单 Agent 判断文件替换。
+- Pair keys and private model credentials use the OS credential store. Outbound task text and deliverables pass through a local credential check. The video workflow measures all 120 frames before acceptance.
+- Linux 浮窗支持标题双击、拖动与保存交付包。保留本机每周单窗口额度识别和 4 小时的显式工单超时上限。
+- See [device setup and limits](docs/peers.zh-CN.md). Pairing and new execution actions are opt-in. Existing inboxes stay in place.
+
+### Local scenes / 本机场景
+
+- An opt-in video or blank preset controls which tools appear when posting a task. Each action needs a separate local confirmation. Existing projects keep their previous behavior.
+- 可选视频和空白预设。逐单核对输入、执行步骤和工具版本。支持媒体探测、CPU 样片合成、独立复建和同帧审片。
+- Attach each manifest and verdict to one run. An earlier report, a receipt or a retry cannot approve a newer delivery. See the [preview guide](docs/local-scenes.zh-CN.md) for workspace compatibility.
+- 文件按轮次保存，查收和通过分开记录。旧客户端跳过新式工单及其回执、验收和回应。
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

@@ -22,6 +22,8 @@ from collab import (
     quota,
     registry,
     runners,
+    scene_cli,
+    peer_cli,
     schema,
     setup_client,
     watch,
@@ -52,13 +54,15 @@ def _body(args: argparse.Namespace) -> str:
     return args.body or ""
 
 
-def _post_raw(raw: dict[str, Any]) -> int:
+def _post_raw(raw: dict[str, Any], **options) -> int:
     root = _root()
-    message = schema.post_message(root, raw)
+    message = schema.post_message(root, raw, **options)
     print(message["id"])
     print(schema.message_path(root, message))
     if message["kind"] == "call":
         print(f"project={message['project']}", file=sys.stderr)
+        if "plan" in message["call"]:
+            print(f"核对本轮计划：collab scene inspect {message['id']}", file=sys.stderr)
         if not raw.get("project") and not raw.get("relates_to"):
             print(f"警告：{schema.CALL_PROJECT_WARNING}", file=sys.stderr)
     return 0
@@ -113,8 +117,11 @@ def cmd_post_call(args: argparse.Namespace) -> int:
         call["mode"] = args.mode
     if args.model is not None:
         call["model"] = args.model
+    if args.max_tokens is not None:
+        call["max_tokens"] = args.max_tokens
     if getattr(args, "dispatch_mode", None):
         call["dispatch_mode"] = args.dispatch_mode
+    options = scene_cli.intent_args(root, args, call)
     raw: dict[str, Any] = {
         "v": 1,
         "kind": "call",
@@ -132,12 +139,12 @@ def cmd_post_call(args: argparse.Namespace) -> int:
         raw["project"] = args.project
     if getattr(args, "visibility", None) is not None:
         raw["visibility"] = args.visibility
-    if not getattr(args, "force", False):
+    if "scene" not in project and not args.action and not getattr(args, "force", False):
         statuses = availability.check_all(root)
         avail = statuses.get(args.to)
         if avail is not None and not avail["available"]:
             raise RuntimeError(availability.format_unavailable_message(args.to, avail))
-    return _post_raw(raw)
+    return _post_raw(raw, **options)
 
 
 def cmd_post_report(args: argparse.Namespace) -> int:
@@ -215,6 +222,9 @@ def cmd_post_review(args: argparse.Namespace) -> int:
         review["request_path"] = args.request
     if args.output:
         review["output_path"] = args.output
+    for field in ("run_id", "delivery_id", "manifest_digest"):
+        if getattr(args, field, None) is not None:
+            review[field] = getattr(args, field)
     raw: dict[str, Any] = {
         "v": 1,
         "kind": "review",
@@ -230,13 +240,13 @@ def cmd_post_review(args: argparse.Namespace) -> int:
         raw["project"] = args.project
     if getattr(args, "visibility", None) is not None:
         raw["visibility"] = args.visibility
-    if not getattr(args, "force", False):
+    if not args.run_id and not getattr(args, "force", False):
         root = _root()
         statuses = availability.check_all(root)
         avail = statuses.get(args.to)
         if avail is not None and not avail["available"]:
             raise RuntimeError(availability.format_unavailable_message(args.to, avail))
-    return _post_raw(raw)
+    return _post_raw(raw, owner_decision=args.owner_confirm, played=args.played)
 
 
 def cmd_post_reply(args: argparse.Namespace) -> int:
@@ -391,6 +401,7 @@ def cmd_run(
     detach: bool = False,
     expected_run_id: str | None = None,
     idempotency_key: str | None = None,
+    approve_plan: str | None = None,
 ) -> int:
     """执行一条 call（支持后台 --detach 预占位启动及内部 --worker 认领执行）。"""
     if detach and worker:
@@ -407,6 +418,7 @@ def cmd_run(
             idempotency_key=idempotency_key,
             no_feedback=no_feedback,
             require_expected_run_id=False,
+            approve_plan=approve_plan,
         )
         msg = started["message"]
         run_rec = started.get("run") or {}
@@ -417,7 +429,7 @@ def cmd_run(
             "status": run_rec.get("status") or msg.get("status"),
             "reused": bool(started.get("reused")),
             "runner_log_path": started.get("runner_log_path"),
-            "output_path": (msg.get("call") or {}).get("output_path"),
+            "output_path": schema.output_for_run(root, msg, started["run_id"]),
         }
         if run_rec.get("snapshot_id"):
             out["snapshot_id"] = run_rec["snapshot_id"]
@@ -444,7 +456,18 @@ def cmd_run(
             no_feedback=no_feedback,
             expected_run_id=expected_run_id,
             idempotency_key=idempotency_key,
+            approve_plan=approve_plan,
         )
+    if "plan" in message["call"]:
+        selected = (message.get("idempotency_keys") or {}).get(idempotency_key) if idempotency_key else run_id
+        run = schema.get_run_record(message, selected)
+        if not run:
+            raise ValueError("未找到对应轮次")
+        output = schema.output_for_run(root, message, run["run_id"])
+        print(f"{run['status']} exit={run.get('exit_code')} run={run['run_id']} {output or ''}".rstrip())
+        if run.get("status") != "done" and run.get("summary"):
+            print(run["summary"], file=sys.stderr)
+        return 0 if run.get("status") == "done" else 1
     print(f"{message['status']} exit={message.get('exit_code')} {message['call']['output_path']}")
     if message.get("stderr_tail") and message.get("status") != "done":
         print(message["stderr_tail"], file=sys.stderr)
@@ -586,8 +609,12 @@ def cmd_project(args: argparse.Namespace) -> int:
                 print(f"{row['id']}\t{row['name']}\t{','.join(row['collaborators'])}{cwd_part}{arch_part}")
         return 0
     if args.project_command == "create":
-        created = projects.create_project(root, args.name, args.agent, cwd=args.cwd)
+        created = projects.create_project(root, args.name, args.agent, cwd=args.cwd, **scene_cli.scene_args(args))
         print(created["id"])
+        return 0
+    if args.project_command == "scene":
+        updated = projects.update_project(root, args.id, **scene_cli.scene_args(args))
+        print(json.dumps(updated["scene"], ensure_ascii=False))
         return 0
     if args.project_command == "call-routing":
         if args.mode is not None:
@@ -1210,6 +1237,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=tuple(sorted(set(schema.AGY_MODES) | set(schema.CURSOR_MODES))),
         help="agy: plan/accept-edits；cursor: plan/ask/edit（默认 plan 只读）",
     )
+    call.add_argument("--max-tokens", type=int, help="API 输出上限，Astra 默认 128000")
     call.add_argument("--model", help="agy、cursor-cli、api 或自定义 runner 的模型名 / 别名")
     call.add_argument("--timeout", type=int, default=None, help="硬超时秒数（省略时 codex 默认 900，其余默认 600）")
     call.add_argument(
@@ -1379,6 +1407,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--no-feedback", action="store_true", help="执行结束后不自动向发起方投递 report 回执")
     run.add_argument("--worker", action="store_true", help="[内部入口] Detached Worker 认领预占位并执行（勿手动调用）")
     run.add_argument("--run-id", help="[内部参数] 配合 --worker 指定预占位轮次 run_id")
+    peer_cli.configure(sub)
+    scene_cli.configure(sub, project_sub, project_create, call, run, review)
 
     pickup_parser = sub.add_parser("pickup", help="列出待查收交付、分页读取快照或显式 --ack 确认")
     pickup_parser.add_argument("id", nargs="?", help="目标 call id；省略则列出待查收与运行中轮次")
@@ -1582,6 +1612,10 @@ def main(argv: list[str] | None = None) -> int:
             if api_argv[:1] == ["--"]:
                 api_argv = api_argv[1:]
             return api_channel.main(api_argv)
+        if args.command == "peer":
+            return peer_cli.command(_root(), args)
+        if args.command == "scene":
+            return scene_cli.command(_root(), args)
         if args.command == "project":
             return cmd_project(args)
         if args.command == "worktree":
@@ -1612,6 +1646,7 @@ def main(argv: list[str] | None = None) -> int:
                 detach=args.detach,
                 expected_run_id=args.expected_run_id,
                 idempotency_key=args.idempotency_key,
+                approve_plan=args.approve_plan,
             )
         if args.command == "pickup":
             return cmd_pickup(args)

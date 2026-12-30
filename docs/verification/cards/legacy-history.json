@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "card_id": "legacy-history",
+  "revision": 1,
+  "series": "2.0",
+  "component": "hud-history",
+  "risk": "standard",
+  "feature": "旧浮层的本机、跨设备和全部项目历史分页",
+  "entry": "浮层 → 跨设备或本机消息 → 向上滚动；项目选择器切换到全部项目。",
+  "preconditions": [
+    "隔离预览根、临时 HOME、Node.js、已安装的 Playwright 和 WebKit。设置 COLLAB_UI_SCREENSHOTS 指向本次卡目录。",
+    "history_fixture.py 生成本机和跨设备各 31 单，各有 8 单在近 7 天。另有一个只有 4 条历史的项目。仅使用临时配对和本机回环，不调用执行器。",
+    "本卡只验历史读取范围，设备撤权和用户身份验证由权限卡独立核验。"
+  ],
+  "selectors": [
+    "role=button[name=本机消息]",
+    "#project",
+    "#peer-query",
+    "#btn-refresh",
+    "#feed",
+    "#stats",
+    "[data-message=\"card-22\"] .call-toggle",
+    "#feed .history-more"
+  ],
+  "tests": [
+    {
+      "id": "history",
+      "mode": "browser",
+      "platform": "any",
+      "command": [
+        "node",
+        "tests/peer-ui/history.cjs",
+        "webkit"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "在 390 × 620 的跨设备列表连续向上滚动，筛选上周，再收起展开或手动刷新。",
+          "expected": "按 8、18、28、31 单加载。锚点偏移小于 2 像素，筛选可加载 10 单，重置后回到最新 8 单。",
+          "marker": "webkit PASS cross-device 8+10+10+3, anchors, filters, collapse, refresh"
+        },
+        {
+          "category": "permission",
+          "action": "本机展开 card-22 并继续翻页。切到 320 × 550 的仅历史项目，从最近消息打开一项，再用回车加载。",
+          "expected": "展开状态和全量统计不丢失。单条历史接口仅返回一条，列表仍空。主动加载只显示该项目 4 条，重载恢复近 7 天空态。",
+          "marker": "webkit PASS local history, complete threads, full counts, wheel, keyboard, empty week, reload"
+        },
+        {
+          "category": "race",
+          "action": "在 430 × 610 切换全部项目，向上翻页，阅读旧单时注入一条新本机工单。",
+          "expected": "16 单变为 26 单，两种来源各 13 单。新单到达后显示 27 单且视口稳定，再翻到 37 单，刷新只留 17 单。",
+          "marker": "webkit PASS mixed single 10-card budget, live arrivals, reload, pin latest"
+        },
+        {
+          "category": "negative",
+          "action": "将一次旧页请求置为 HTTP 503，手动重试，再阻塞下一页并在收起展开后释放响应。",
+          "expected": "失败后保留 17 单，重试后为 27 单。过期响应不能覆盖重置后的 17 单，无横向溢出和脚本错误。",
+          "marker": "webkit PASS failure + retry, stale response after reset discarded"
+        }
+      ],
+      "screens": {
+        "peer-older.png": [
+          390,
+          620
+        ],
+        "local-older.png": [
+          320,
+          550
+        ],
+        "empty-week.png": [
+          320,
+          550
+        ],
+        "mixed-older.png": [
+          430,
+          610
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,130 @@
+{
+  "schema": 1,
+  "card_id": "workbench-shell",
+  "revision": 1,
+  "series": "2.0",
+  "component": "native-shell",
+  "risk": "high",
+  "feature": "桌面工作台打开、重用与返回浮层，以及用户核对的取消路径",
+  "entry": "浮层打开工作台 → 切换任务、消息和工作树 → 关闭窗口；核对长消息后选择稍后。",
+  "preconditions": [
+    "在隔离 macOS 源码根安装 Python 3、Node.js、Swift，运行带详细输出的模拟测试，收集标准输出与标准错误。不能跳过 Swift 或 Node.js。",
+    "独立复验者在隔离 Linux 设备准备 GTK 3、WebKitGTK 4.1、Xvfb、D-Bus 与 PyGObject，执行真实 GTK 浏览器测试。使用临时 HOME 和本机合成页面。",
+    "核对框只走取消路径，严禁启动真实系统鉴权。本卡不证明 macOS 实际窗口交互、本人鉴权成功、跨机执行或生产上线。"
+  ],
+  "selectors": [
+    "bridge=collabMac.openWorkbench",
+    "bridge=window.__collabOpen",
+    "#draft",
+    "native=Gtk.TextView",
+    "native=Gtk.ResponseType.ACCEPT",
+    "native=Gtk.ResponseType.CANCEL"
+  ],
+  "tests": [
+    {
+      "id": "native-shell",
+      "mode": "synthetic",
+      "platform": "macos",
+      "command": [
+        "python3",
+        "-B",
+        "tests/workbench/native_shell.py",
+        "-v"
+      ],
+      "cases": [
+        {
+          "category": "permission",
+          "action": "从错误地址、错误管理器与合法浮层分别发送路由。",
+          "expected": "只有同实例的合法浮层可以打开固定地址，工作台无新增桥接权限。",
+          "marker": "test_hud_route_and_context_boundaries"
+        },
+        {
+          "category": "race",
+          "action": "页面未加载时连续打开不同视图，然后更改置顶设置并关闭。",
+          "expected": "最后一次选择生效，复用页面，不改原浮层的折叠状态。",
+          "marker": "test_reopen_selects_latest_without_reloading_or_changing_hud"
+        },
+        {
+          "category": "negative",
+          "action": "模拟错误导航、文件选择、下载与首次加载失败。",
+          "expected": "禁止外部跳转、申请权限和下载，失败可重新打开。",
+          "marker": "test_navigation_restricted_and_failed_start_recoverable"
+        },
+        {
+          "category": "positive",
+          "action": "将旧手势消息送入浮层。",
+          "expected": "原手势处理仍生效。",
+          "marker": "test_old_gestures_still_delegate"
+        },
+        {
+          "category": "race",
+          "action": "用 Node.js 延迟初始化双方回调。",
+          "expected": "过时请求不覆盖新目标，切换不清空草稿。",
+          "marker": "test_delayed_javascript_dispatch_on_both_platforms"
+        },
+        {
+          "category": "negative",
+          "action": "分别解析旧授权、14 KiB 正文及非法信封。",
+          "expected": "保留所有合法字节和旧授权语义，超限或非法内容被拒绝。",
+          "marker": "test_bounded_complete_text_and_legacy_envelope"
+        },
+        {
+          "category": "negative",
+          "action": "模拟正文未显示、行高缺失和末尾不可见。",
+          "expected": "不具备授权条件。",
+          "marker": "test_unmapped_incomplete_or_unlaid_out_text_is_ineligible"
+        },
+        {
+          "category": "permission",
+          "action": "组合滚到底与手动点击两种操作。",
+          "expected": "两项均满足才可申请验证，默认选项是稍后。",
+          "marker": "test_review_needs_visible_text_and_manual_confirmation"
+        },
+        {
+          "category": "race",
+          "action": "使用假鉴权，在鉴权前后分别令请求过期。",
+          "expected": "过期、取消、拒绝及鉴权失败均不会批准。",
+          "marker": "test_fake_policy_requires_fresh_approval_and_rechecks_expiry"
+        },
+        {
+          "category": "permission",
+          "action": "模拟 polkit 静默成功、策略缓存和交互返回。",
+          "expected": "静默成功和可复用认证均不通过。",
+          "marker": "test_polkit_never_accepts_silent_or_cached_authentication"
+        },
+        {
+          "category": "positive",
+          "action": "在 macOS 独立解析 Swift 窗口路由、尺寸和请求信封。",
+          "expected": "正确路由可用，小屏受限，非法请求被拒绝。",
+          "marker": "test_route_and_request_parsers_without_starting_appkit"
+        }
+      ],
+      "screens": {}
+    },
+    {
+      "id": "native-gtk",
+      "mode": "device",
+      "platform": "linux",
+      "command": [
+        "/usr/bin/python3",
+        "-B",
+        "tests/workbench/native_gtk.py"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "在 1024 × 640 虚拟显示中打开真实 GTK 工作台，输入草稿，延迟注册回调，再切换消息和工作树并关闭。",
+          "expected": "窗口在屏幕内可缩放，无新增通道，复用窗口且草稿保留，关闭后浮层几何信息一致。",
+          "marker": "PASS independent window, bounded route, delayed switch, retained draft, HUD restoration"
+        },
+        {
+          "category": "permission",
+          "action": "显示 600 行合成正文的真实 GTK 核对框，滚动至末尾后取消。",
+          "expected": "完整标题和正文可核对，末尾可见才启用验证按钮。取消没有调用系统鉴权。",
+          "marker": "PASS visible full native review and scrolling gate, cancelled without system authentication"
+        }
+      ],
+      "screens": {}
+    }
+  ]
+}

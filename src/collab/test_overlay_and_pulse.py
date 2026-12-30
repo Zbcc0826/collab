@@ -31,6 +31,8 @@ from collab.overlay import server as overlay_server
 
 class OverlayAndPulseCase(unittest.TestCase):
     def setUp(self) -> None:
+        from collab._test_vault import mock_vault
+        mock_vault(self)
         self._tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
         self.root = Path(self._tmp.name)
         self.task = self.root / "task.md"
@@ -1192,14 +1194,16 @@ for grip in [NSRect(x: 0, y: 582, width: 430, height: 38),
     def test_ui_message_time_shows_date_before_today(self) -> None:
         # 今天的消息只显示时间；自然日更早的加「月-日」，跨年再加年份
         ui_text = (Path(overlay_data.__file__).parent / "ui.html").read_text(encoding="utf-8")
-        match = re.search(r"const rawTime = String\(m\.time \|\| m\.created_at\);\n(.*?)\n\s*const timeEl = ", ui_text, re.S)
+        match = re.search(r"(const rawTime = .*?)\n\s*const timeEl = ", ui_text, re.S)
         self.assertIsNotNone(match)
         node = shutil.which("node")
         if node is None:
             self.skipTest("node is required for this UI check")
         script = (
             "const assert = require('node:assert/strict');\n"
-            "function fmt(rawTime) {\n" + match.group(1) + "\n  return timeText;\n}\n"
+            "function fmt(time, dispatch, mix = false, child = false) {\n"
+            "  const m = {time}, thread = {root: child ? {} : m, dispatch};\n"
+            + match.group(1) + "\n  return timeText;\n}\n"
             "const now = new Date();\n"
             "const noon = (y, mo, d) => new Date(y, mo, d, 12, 34, 56).toISOString();\n"
             "const p2 = n => String(n).padStart(2, '0');\n"
@@ -1208,6 +1212,12 @@ for grip in [NSRect(x: 0, y: 582, width: 430, height: 38),
             "const yText = fmt(noon(y.getFullYear(), y.getMonth(), y.getDate()));\n"
             "assert.ok(yText.endsWith(`${p2(y.getMonth() + 1)}-${p2(y.getDate())} 12:34:56`), yText);\n"
             "assert.equal(fmt(noon(now.getFullYear() - 2, 2, 5)), `${now.getFullYear() - 2}-03-05 12:34:56`);\n"
+            # All projects uses the most recent dispatch only on the grouped call.
+            "const later = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 15, 6, 7).getTime();\n"
+            "const prior = noon(y.getFullYear(), y.getMonth(), y.getDate());\n"
+            "assert.equal(fmt(prior, later, true), '15:06:07');\n"
+            "assert.equal(fmt(prior, later, true, true), yText);\n"
+            "assert.equal(fmt(prior, later), yText);\n"
             # 解析不了的时间串退回原来的截取方式
             "assert.equal(fmt('garbageT09:08:07xyz'), '09:08:07');\n"
         )
@@ -1232,7 +1242,12 @@ for grip in [NSRect(x: 0, y: 582, width: 430, height: 38),
         self.assertIn("#project.all-proj{", ui_text)
         self.assertIn(".tag.proj-tag{", ui_text)
         # 切换项目（下拉、新建、归档）后第一次渲染要落到最新一条
-        self.assertEqual(ui_text.count("state.pinBottom = true;"), 3)
+        for action in ("state.project = peers ?", "state.project = data.project.id;",
+                       "state.project = 'default';",
+                       "function resetMessages()"):
+            with self.subTest(action=action):
+                block = ui_text.rsplit(action, 1)[1].split("}", 1)[0]
+                self.assertIn("state.pinBottom = true;", block)
         self.assertIn("{ scrollToBottom: pin }", ui_text)
         # '*' 不是合法项目 id，不会与真实项目重名
         with self.assertRaises(ValueError):

@@ -1,0 +1,325 @@
+{
+  "schema": 1,
+  "card_id": "owner-routing",
+  "revision": 4,
+  "series": "2.0",
+  "feature": "指定设备、双向直发与旧端兼容",
+  "component": "owner-routing",
+  "risk": "high",
+  "entry": "工作台 → 消息 → 选择已配对设备和执行者 → 发送留言或发起执行。打开回信核对设备、轮次及交付。",
+  "preconditions": [
+    "只用隔离候选根、临时 HOME、临时消息库、合成账号与假执行器。禁止真实模型、付费 API、生产配对、正式项目和真实用户内容。核验时保留失败与未测项。",
+    "运行 collab.test_owner_service 与 collab.test_owner_api，另按卡运行专项测试。浏览器脚本每次使用全新 qa-messages 目录，按 260 × 620、900 × 720、1440 × 900 拍摄一倍原图。",
+    "浏览器的两个节点均在本机。鉴权、执行器和测试报告使用桩，只有浏览器、服务与临时 Git 操作为实际实现。模拟结果不得登记为实机通过。",
+    "由独立复验者在 Mac 启动已授权的两端临时预览。真实 SSH 通道和两套隔离测试。权限核对与模型调用使用模拟响应。记录两台设备各自的回执和共同运行日志。",
+    "用三个独立合成节点验证同名路由、方向权限、撤权和降级。实际互测只用双方获准的隔离预览，Mac 指向 Linux 的 cursor-cli，Linux 指向 Mac 的 codex。禁止使用现用配对资料。",
+    "实机项必须核对两端的目标、请求、轮次、交付摘要、执行次数和业务回执。单进程模拟对端或两次互不连通的本地测试只算合成结果。",
+    "长离线使用隔离的合成节点和可控时钟。分页单独启动同一版本的本机测试环境，先创建 52 条消息，再新增 53 条。"
+  ],
+  "selectors": [
+    "[data-view=messages]",
+    "#letter",
+    "#compose",
+    "role=button[name=发送留言]",
+    "role=button[name=提问并请求回复]",
+    "role=button[name=提交新任务]",
+    "role=button[name=查收]",
+    "role=button[name=验收]",
+    "label=验收结论",
+    "role=option[name=验收通过]",
+    "label=验收意见",
+    "role=button[name=核对验收意见]",
+    "api=/api/workbench/targets",
+    "api=/api/workbench/messages",
+    "role=button[name=载入更早的消息]",
+    "[data-mail]",
+    "#refresh",
+    "#state"
+  ],
+  "tests": [
+    {
+      "id": "owner-contract",
+      "mode": "synthetic",
+      "platform": "any",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "-v",
+        "collab.test_owner_service",
+        "collab.test_owner_api"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "两端互发同号留言，先看送达再让一侧指定执行者读取。",
+          "expected": "双向均可送达。只有匹配身份能读取，另一条仍未读。未创建普通工单，执行次数为 0。",
+          "marker": "test_only_symmetric_grant_exact_receiver_and_durable_read"
+        },
+        {
+          "category": "positive",
+          "action": "两个来源用同号分别提问和派任务，发起端查收一单并验收。",
+          "expected": "两个轮次不同，每单启动一次。双方看到同一交付快照，接收端不能代查收，一单通过不影响另一单。",
+          "marker": "test_bidirectional_same_request_id_question_receipt_and_review"
+        },
+        {
+          "category": "race",
+          "action": "让取消先于原请求到达，再投递冲突的运行中回执。",
+          "expected": "原工单不启动，冲突回执不能恢复已取消的任务。",
+          "marker": "test_pre_delivery_cancel_tombstone_and_stale_receipt"
+        },
+        {
+          "category": "race",
+          "action": "分别在投递前和已排入传输队列但尚未收到结果时中止。",
+          "expected": "尚未投递可直接中止。投递结果不确定时保留请求，等执行端确认后再显示已中止。",
+          "marker": "test_unsent_cancel_and_interrupted_transport_submission"
+        },
+        {
+          "category": "permission",
+          "action": "消息到达后、接单前撤回测试授权。",
+          "expected": "接收方不启动，正文不可读取，新请求被拒绝。",
+          "marker": "test_revocation_prevents_claim_content_and_new_actions"
+        },
+        {
+          "category": "negative",
+          "action": "先断开连接，再让对端只接受旧协议。",
+          "expected": "均不启动本机替代任务。旧端标明 1.0 或未协商直发。",
+          "marker": "test_offline_and_legacy_never_fall_back_to_local"
+        }
+      ],
+      "screens": {}
+    },
+    {
+      "id": "direct-wire",
+      "mode": "synthetic",
+      "platform": "any",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "-v",
+        "collab.test_peer_direct.Direct",
+        "collab.test_owner_sequences.OwnerSequences"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "用隔离管道排列四种 1.0 和 2.0 组合，双向传输旧工单。",
+          "expected": "旧端只接收原五字段包。双方都支持 2.0 才交换直发数据，旧工单双向保持可用。",
+          "marker": "test_wire_v1_v2_matrix_no_new_field_visible_to_old_endpoint"
+        },
+        {
+          "category": "permission",
+          "action": "只给传输所需配对，不给项目执行权限。",
+          "expected": "配对不授予直发执行目标。",
+          "marker": "test_transport_only_pair_cannot_inherit_execution_privileges"
+        },
+        {
+          "category": "permission",
+          "action": "第三个节点用相同请求编号读取或确认。",
+          "expected": "不得读走或确认另一设备的消息。",
+          "marker": "test_third_node_cannot_read_or_ack_same_id"
+        },
+        {
+          "category": "race",
+          "action": "业务已处理后丢失确认，重开队列并重投。",
+          "expected": "仅补发确认，不重复交付。",
+          "marker": "test_lost_ack_after_handled_and_reopen_is_not_redelivered"
+        },
+        {
+          "category": "negative",
+          "action": "消息已交付后重用编号替换正文或伪造确认摘要。",
+          "expected": "拒绝冲突内容和无效确认，已处理状态保持。",
+          "marker": "test_same_id_changed_content_or_ack_rejected_after_delivery"
+        },
+        {
+          "category": "race",
+          "action": "分别在回执进入传输队列前、发帧前和网络确认后断开八天，恢复双向通信。",
+          "expected": "已读、交付快照、查收与验收均一致。只执行一次。",
+          "marker": "test_week_offline_reconciles_consumption_result_and_review_without_execution"
+        },
+        {
+          "category": "negative",
+          "action": "第一帧尚未发送时断开，接单时限过后重连。",
+          "expected": "消息和任务均显示已过期，验收未验证，拒绝中止，远端无任务。",
+          "marker": "test_expiry_before_first_frame_is_provable_not_execution_failure"
+        },
+        {
+          "category": "race",
+          "action": "发出第一帧后丢失连接，接单时限过后重连。",
+          "expected": "没有回执则显示待核对。不能断言已中止或重发任务。",
+          "marker": "test_expiry_after_frame_is_unknown_until_real_receipt"
+        },
+        {
+          "category": "race",
+          "action": "中止请求失效后取得执行端的完成回执。",
+          "expected": "先显示待核对，最后显示已回复。只执行一次。",
+          "marker": "test_unanswered_stop_expires_into_unknown_then_resolves"
+        },
+        {
+          "category": "race",
+          "action": "已读回执落库后丢失传输确认，八天后重连。",
+          "expected": "重新封装未获网络确认的回执，现有已读时间和事件数不变。",
+          "marker": "test_only_unacknowledged_dispositions_reissued_after_lost_ack"
+        },
+        {
+          "category": "permission",
+          "action": "回复进入队列后撤权，模拟八天后同步。",
+          "expected": "队列已清理，撤权后不再传递快照或内容。",
+          "marker": "test_week_offline_revoke_drops_pending_dispositions"
+        }
+      ],
+      "screens": {}
+    },
+    {
+      "id": "owner-web",
+      "mode": "browser",
+      "platform": "any",
+      "command": [
+        "node",
+        "tests/workbench/messages.cjs",
+        "qa-messages"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "单机两节点分别向对端 cursor-cli 提问和向 codex 发新任务。回到发起页，刷新收件箱。",
+          "expected": "两次执行的方向、模式和目标均符合选择，双方可见已回复记录，收件箱标明来自验证机。",
+          "marker": "PASS 双向直发"
+        },
+        {
+          "category": "negative",
+          "action": "先选择离线设备，再将配对端切为旧协议并重开编辑器。",
+          "expected": "离线时不可发送。旧协议显示对端为 1.0 并禁止发送，启动计数保持 5。",
+          "marker": "PASS 旧端不支持直发"
+        },
+        {
+          "category": "permission",
+          "action": "恢复协议后撤权并刷新列表。",
+          "expected": "对应记录显示已撤权的消息，不再展示原始标题。",
+          "marker": "PASS 撤权阻断与内容隐藏"
+        },
+        {
+          "category": "race",
+          "action": "载入第二页，旧任务中止、留言已读后刷新，再一次新增 53 条。",
+          "expected": "列表与详情一致，处理中无已中止项。共 105 条，无重复和遗漏，能返回原留言。",
+          "marker": "PASS 旧消息分页与回执更新"
+        }
+      ],
+      "screens": {
+        "routing-260.png": [
+          260,
+          620
+        ],
+        "routing-900.png": [
+          900,
+          720
+        ],
+        "routing-1440.png": [
+          1440,
+          900
+        ],
+        "offline-compose-260.png": [
+          260,
+          620
+        ],
+        "offline-compose-900.png": [
+          900,
+          720
+        ],
+        "offline-compose-1440.png": [
+          1440,
+          900
+        ],
+        "outgoing-260.png": [
+          260,
+          620
+        ],
+        "outgoing-900.png": [
+          900,
+          720
+        ],
+        "outgoing-1440.png": [
+          1440,
+          900
+        ],
+        "inbound-260.png": [
+          260,
+          620
+        ],
+        "inbound-900.png": [
+          900,
+          720
+        ],
+        "inbound-1440.png": [
+          1440,
+          900
+        ],
+        "return-900.png": [
+          900,
+          720
+        ],
+        "revoked-1440.png": [
+          1440,
+          900
+        ],
+        "older-message.png": [
+          1440,
+          900
+        ]
+      }
+    },
+    {
+      "id": "owner-macos",
+      "mode": "device",
+      "platform": "macos",
+      "command": [
+        "python3",
+        "-B",
+        "tests/workbench/route_device.py"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "Mac 向 Linux 的 cursor-cli发送合成留言、任务与提问，查收回复，并在发起端独立复验后验收。",
+          "expected": "两端同请求、同轮次与同快照，两个方向互不覆盖。每端假执行器仅启动一次任务和一次问答，留言不唤醒。",
+          "marker": "PASS macos paired owner dispatch, pickup and independent tests"
+        },
+        {
+          "category": "permission",
+          "action": "分别切换一端或两端到旧版本。",
+          "expected": "1.0 文件工单继续双向查收和验收，旧端不支持直发。",
+          "marker": "PASS v1 on either or both devices, file and review intact, no unsupported dispatch"
+        }
+      ],
+      "screens": {}
+    },
+    {
+      "id": "owner-linux",
+      "mode": "device",
+      "platform": "linux",
+      "command": [
+        "python3",
+        "-B",
+        "tests/workbench/route_device.py"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "Linux 向 Mac 的 codex发送合成留言、任务与提问，查收回复，并在发起端独立复验后验收。",
+          "expected": "两端同请求、同轮次与同快照，两个方向互不覆盖。每端假执行器仅启动一次任务和一次问答，留言不唤醒。",
+          "marker": "PASS linux paired owner dispatch, pickup and independent tests"
+        },
+        {
+          "category": "permission",
+          "action": "分别切换一端或两端到旧版本。",
+          "expected": "1.0 文件工单继续双向查收和验收，旧端不支持直发。",
+          "marker": "PASS v1 on either or both devices, file and review intact, no unsupported dispatch"
+        }
+      ],
+      "screens": {}
+    }
+  ]
+}

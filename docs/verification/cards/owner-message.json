@@ -1,0 +1,186 @@
+{
+  "schema": 1,
+  "card_id": "owner-message",
+  "revision": 3,
+  "series": "2.0",
+  "feature": "定向留言、明确读取与当前轮次的排队追加说明",
+  "component": "owner-mail",
+  "risk": "high",
+  "entry": "工作台 → 消息，或从头像进入给本机 codex 发消息。运行中的任务从详情进入追加说明。",
+  "preconditions": [
+    "只用隔离候选根、临时 HOME、临时消息库、合成账号与假执行器。禁止真实模型、付费 API、生产配对、正式项目和真实用户内容。核验时保留失败与未测项。",
+    "运行 collab.test_owner_service 与 collab.test_owner_api，另按卡运行专项测试。浏览器脚本每次使用全新 qa-messages 目录，按 260 × 620、900 × 720、1440 × 900 拍摄一倍原图。",
+    "浏览器的两个节点均在本机。鉴权、执行器和测试报告使用桩，只有浏览器、服务与临时 Git 操作为实际实现。模拟结果不得登记为实机通过。",
+    "仅在隔离 Mac 上由本人处理同一条临时留言。拒绝后再次核对原目标及正文并验证身份。其他动作使用模拟确认。不得代点、录制凭据、截取鉴权界面或采集会话令牌。",
+    "本人检查用本机 codex、临时库存与空收件箱。首次核对拒绝后验证草稿、零送达与零执行。再次确认后验证投递与明确读取。保留当时的候选源码摘要，后续改动另行列明。",
+    "浏览器使用运行中与已结束的任务、头像入口、editor-call-0011、中英文搜索和只有执行能力的别名。"
+  ],
+  "selectors": [
+    "[data-view=messages]",
+    "#letter",
+    "#compose",
+    "[data-key=\"detail:compose\"]",
+    "role=button[name=给本机 codex 发消息]",
+    "role=button[name=发送留言]",
+    "role=button[name=排队追加说明]",
+    "role=button[name=核对并验证]",
+    "api=collab_owner_read",
+    "#refresh",
+    "role=button[name=发消息]",
+    "label=正文",
+    "role=button[name=追加说明]"
+  ],
+  "tests": [
+    {
+      "id": "owner-contract",
+      "mode": "synthetic",
+      "platform": "any",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "-v",
+        "collab.test_owner_service",
+        "collab.test_owner_api"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "发送给 codex，先读未读索引再由锁定身份显式读取两次。",
+          "expected": "仅目标可读。未读索引没有正文，显式读取时间只记一次。留言不出现在任务投影，执行次数为 0。",
+          "marker": "test_note_no_wakeup_explicit_locked_single_read"
+        },
+        {
+          "category": "negative",
+          "action": "检查六条留言分两页的顺序，再改变临时消息库的权限和格式版本。",
+          "expected": "无重漏，异常权限或未知格式阻止读取。",
+          "marker": "test_path_and_schema_guards_and_pagination"
+        },
+        {
+          "category": "permission",
+          "action": "由普通 Agent 工具自报所有者，另在普通消息正文中嵌入发送请求。",
+          "expected": "所有者收件箱没有新增记录，不启动执行器。",
+          "marker": "test_ordinary_mail_and_agent_tools_cannot_create_owner_records"
+        },
+        {
+          "category": "race",
+          "action": "在假执行器运行中对错误轮次和当前轮次追加说明，中止后再试追加和关联留言。",
+          "expected": "仅精确运行中的轮次可以排队。等待显式读取，原任务总计只启动一次。结束后不能追加，仍可关联留言。",
+          "marker": "test_adding_to_exact_running_task_never_steers_or_restarts"
+        }
+      ],
+      "screens": {}
+    },
+    {
+      "id": "owner-web",
+      "mode": "browser",
+      "platform": "any",
+      "command": [
+        "node",
+        "tests/workbench/messages.cjs",
+        "qa-messages"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "从 editor-call-0011 的详情给本机 codex 写留言。刷新并重开草稿，核对正文与 run_00001101，模拟确认后再由目标读取。",
+          "expected": "项目已锁定，目标和草稿保留。送达后先显示待明确读取，显式读取后才显示已读取，执行计数保持 0。",
+          "marker": "PASS 发送留言"
+        },
+        {
+          "category": "negative",
+          "action": "在 260 宽窗粘贴 3010 字，随后换成短草稿，关闭并重开。",
+          "expected": "原输入不被截断，提示超出 10 字且禁止提交。重开后焦点落在可见的正文框，短草稿保留。",
+          "marker": "PASS 窄屏草稿聚焦可见且超长正文不截断"
+        },
+        {
+          "category": "race",
+          "action": "挂起搜索问答，在执行中从详情发消息，选择追加说明并核对提示。",
+          "expected": "提示本轮不支持实时接收，确认后等待执行者读取。启动计数保持 1，原提问仍能回复。",
+          "marker": "PASS 排队追加说明"
+        },
+        {
+          "category": "permission",
+          "action": "选择没有独立收件箱的模型别名，先在忙碌状态下再恢复空闲。",
+          "expected": "禁用留言和追加，闲置时可主动选择提问和新任务，不自动切换执行。",
+          "marker": "PASS 模型别名无独立收件箱，不自动转为执行"
+        }
+      ],
+      "screens": {
+        "message-260.png": [
+          260,
+          620
+        ],
+        "message-900.png": [
+          900,
+          720
+        ],
+        "message-1440.png": [
+          1440,
+          900
+        ],
+        "note-received-260.png": [
+          260,
+          620
+        ],
+        "note-received-900.png": [
+          900,
+          720
+        ],
+        "note-received-1440.png": [
+          1440,
+          900
+        ],
+        "message-260-guides.png": [
+          260,
+          620
+        ],
+        "message-900-guides.png": [
+          900,
+          720
+        ],
+        "message-1440-guides.png": [
+          1440,
+          900
+        ],
+        "reopened-260.png": [
+          260,
+          620
+        ],
+        "append-1440.png": [
+          1440,
+          900
+        ]
+      }
+    },
+    {
+      "id": "owner-macos",
+      "mode": "device",
+      "platform": "macos",
+      "command": [
+        "node",
+        "tests/workbench/human_note.cjs",
+        "qa-owner"
+      ],
+      "cases": [
+        {
+          "category": "permission",
+          "action": "在临时收件箱中先以另一名成员，再以指定执行者读取同一条留言。",
+          "expected": "其他成员没有读取权限。仅 codex 明确读取后显示已读取，执行器启动次数仍为零。",
+          "marker": "PASS 发送留言"
+        }
+      ],
+      "screens": {
+        "macos-unread-900.png": [
+          900,
+          720
+        ],
+        "macos-message-900.png": [
+          900,
+          720
+        ]
+      }
+    }
+  ]
+}

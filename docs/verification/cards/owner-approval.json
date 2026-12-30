@@ -1,0 +1,195 @@
+{
+  "schema": 1,
+  "card_id": "owner-approval",
+  "revision": 3,
+  "series": "2.0",
+  "feature": "本人核对、一次性系统确认和撤回",
+  "component": "owner-approval",
+  "risk": "high",
+  "entry": "消息 → 选择执行者与动作 → 核对并验证 → 用户在系统窗口核对并决定。可在处理前撤回。",
+  "preconditions": [
+    "只用隔离候选根、临时 HOME、临时消息库、合成账号与假执行器。禁止真实模型、付费 API、生产配对、正式项目和真实用户内容。核验时保留失败与未测项。",
+    "运行 collab.test_owner_service 与 collab.test_owner_api，另按卡运行专项测试。浏览器脚本每次使用全新 qa-messages 目录，按 260 × 620、900 × 720、1440 × 900 拍摄一倍原图。",
+    "浏览器的两个节点均在本机。鉴权、执行器和测试报告使用桩，只有浏览器、服务与临时 Git 操作为实际实现。模拟结果不得登记为实机通过。",
+    "仅在隔离 Mac 上由本人处理同一条临时留言。拒绝后再次核对原目标及正文并验证身份。其他动作使用模拟确认。不得代点、录制凭据、截取鉴权界面或采集会话令牌。",
+    "本人检查用本机 codex、临时库存与空收件箱。首次核对拒绝后验证草稿、零送达与零执行。再次确认后验证投递与明确读取。保留当时的候选源码摘要，后续改动另行列明。",
+    "合成正文以“这是一条临时验收留言”开始，以“无需回复或执行。”结束。模拟确认覆盖撤回、过期、重复、重启、错配。"
+  ],
+  "selectors": [
+    "[data-view=messages]",
+    "#letter",
+    "role=button[name=发送留言]",
+    "role=button[name=核对并验证]",
+    "api=/api/workbench/session",
+    "api=/api/workbench/prepare",
+    "api=/api/workbench/confirm",
+    "api=/api/workbench/progress",
+    "api=/api/workbench/withdraw",
+    "native=验证并允许",
+    "native=稍后",
+    "role=button[name=撤回申请]"
+  ],
+  "tests": [
+    {
+      "id": "owner-contract",
+      "mode": "synthetic",
+      "platform": "any",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "-v",
+        "collab.test_owner_service",
+        "collab.test_owner_api"
+      ],
+      "cases": [
+        {
+          "category": "permission",
+          "action": "构造错误来源、跨站、无会话、自报已批准、摘要篡改和跨会话读取。",
+          "expected": "均被拒绝。在同一会话重复准备同一请求只返回同一预览，不触发鉴权或执行。",
+          "marker": "test_host_origin_session_and_frozen_payload"
+        },
+        {
+          "category": "positive",
+          "action": "在模拟确认前后重复提交同一留言，核对原生模拟器收到的正文与网页预览。",
+          "expected": "模拟确认只发生一次，预览和核对正文一致，留言唯一，执行次数为 0。",
+          "marker": "test_repeat_confirm_only_one_request_and_no_execution_for_note"
+        },
+        {
+          "category": "negative",
+          "action": "让验证进程不可用，再让会话过期。",
+          "expected": "返回不可用或会话过期，内部异常不外泄，未生成消息。",
+          "marker": "test_no_authority_without_verifier_or_new_session"
+        },
+        {
+          "category": "race",
+          "action": "让确认过期，另一次等待期间撤回，再让原模拟验证返回成功。",
+          "expected": "过期和已撤回的请求都不生效。迟到成功不会发送消息。",
+          "marker": "test_expiry_and_late_success_after_withdrawal_do_not_send"
+        },
+        {
+          "category": "permission",
+          "action": "核对后改变内容、模式、项目、成员、设备或策略，或由客户端额外指定命令及身份。",
+          "expected": "原确认立即失效。执行者忙碌时拒绝执行，仍可单独发送留言。",
+          "marker": "test_body_target_order_and_privilege_changes_invalidate_approval"
+        },
+        {
+          "category": "negative",
+          "action": "模拟用户拒绝，再对另一张申请变更目标策略。",
+          "expected": "重复确认不会覆盖拒绝结果，目标条件变更使新申请失效。",
+          "marker": "test_native_denial_and_target_change"
+        },
+        {
+          "category": "positive",
+          "action": "用两个不同编号提问，并尝试混用快照。",
+          "expected": "两次核对编号、任务轮次和交付快照各自独立，错配快照不能取得文件。",
+          "marker": "test_text_request_has_individual_auth_and_fresh_identifiers"
+        },
+        {
+          "category": "permission",
+          "action": "组合未显示、错误编号、异常退出、拒绝与有效确认的模拟管道响应。",
+          "expected": "只有先显示、编号一致、进程成功退出的有效结果才可继续。模拟管道无法证明用户本人操作。",
+          "marker": "test_native_helper_protocol_with_synthetic_pipes"
+        }
+      ],
+      "screens": {}
+    },
+    {
+      "id": "owner-web",
+      "mode": "browser",
+      "platform": "any",
+      "command": [
+        "node",
+        "tests/workbench/messages.cjs",
+        "qa-messages"
+      ],
+      "cases": [
+        {
+          "category": "race",
+          "action": "挂起模拟身份核验，等待期间撤回申请，再放行迟到的答复。",
+          "expected": "挂起和撤回后均没有送达。页面提示已撤回确认请求，完整草稿仍在。",
+          "marker": "PASS 撤回确认"
+        },
+        {
+          "category": "permission",
+          "action": "核对草稿与原轮次。模拟拒绝后查收件箱，再用新申请模拟确认。",
+          "expected": "拒绝时提示草稿保留，没有送达。包括此前的撤回，三次请求最终只产生一条待明确读取的留言，执行次数为 0。",
+          "marker": "PASS 核对并验证"
+        }
+      ],
+      "screens": {
+        "approval-260.png": [
+          260,
+          620
+        ],
+        "approval-900.png": [
+          900,
+          720
+        ],
+        "approval-1440.png": [
+          1440,
+          900
+        ],
+        "waiting-260.png": [
+          260,
+          620
+        ],
+        "waiting-900.png": [
+          900,
+          720
+        ],
+        "waiting-1440.png": [
+          1440,
+          900
+        ],
+        "withdrawn-1440.png": [
+          1440,
+          900
+        ],
+        "denied-1440.png": [
+          1440,
+          900
+        ]
+      }
+    },
+    {
+      "id": "owner-macos",
+      "mode": "device",
+      "platform": "macos",
+      "command": [
+        "node",
+        "tests/workbench/human_note.cjs",
+        "qa-owner"
+      ],
+      "cases": [
+        {
+          "category": "negative",
+          "action": "在系统核对中拒绝临时留言。",
+          "expected": "保留草稿，收件箱仍为空。",
+          "marker": "PASS 拒绝后无投递"
+        },
+        {
+          "category": "permission",
+          "action": "在同一条留言的新申请中亲自核对设备、执行者、项目及完整正文并验证身份。",
+          "expected": "两个申请编号不同。第一张已拒绝，第二张通过系统验证，仅送达一次且未启动模型。",
+          "marker": "PASS 核对并验证"
+        }
+      ],
+      "screens": {
+        "macos-approval-900.png": [
+          900,
+          720
+        ],
+        "macos-denied-900.png": [
+          900,
+          720
+        ],
+        "macos-unread-900.png": [
+          900,
+          720
+        ]
+      }
+    }
+  ]
+}

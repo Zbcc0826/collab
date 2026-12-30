@@ -955,7 +955,10 @@ class QuotaTests(unittest.TestCase):
             "import os, signal, time, tty\n"
             "from pathlib import Path\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            # Force startup past the old 50 ms guess. tty.setraw discards already-queued keys.
+            "time.sleep(0.09)\n"
             "tty.setraw(0)\n"
+            "os.write(1, b'probe-ready\\r\\n')\n"
             "Path('stubborn-pid').write_text(str(os.getpid()), encoding='utf-8')\n"
             "buf = b''\n"
             "while len(buf) < 7:\n"
@@ -973,7 +976,8 @@ class QuotaTests(unittest.TestCase):
                 "argv": [sys.executable, script.name],
                 "command": "/usage",
                 "timeout_sec": 4,
-                "startup_delay_sec": 0.05,
+                "startup_delay_sec": 2,
+                "ready_pattern": "^probe-ready$",
                 "confirm_delay_sec": 0.02,
                 "done_pattern": "^Esc to close$",
                 "settle_sec": 0.02,
@@ -1253,13 +1257,13 @@ class QuotaTests(unittest.TestCase):
         server = mcp_server.CollabMCPServer(self.root)
         response = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         names = [tool["name"] for tool in response["result"]["tools"]]
-        # MCP 工具集扩至 14（含 memory_record / memory_resolve），仍不含 quota
+        # MCP 工具集包含绑定身份的单条留言读取，仍不含 quota 或 owner 发送
         self.assertEqual(len(names), mcp_server.MCP_TOOL_COUNT)
         self.assertEqual(set(names), {
             "collab_guide", "collab_context", "collab_list_messages", "collab_show_message",
             "collab_post_call", "collab_post_review", "collab_post_reply", "collab_run",
             "collab_wait", "collab_pickup", "collab_cancel", "collab_api_chat",
-            "collab_memory_record", "collab_memory_resolve",
+            "collab_memory_record", "collab_memory_resolve", "collab_owner_read",
         })
         self.assertFalse(any("quota" in name for name in names))
 

@@ -16,6 +16,7 @@ import time
 from contextlib import suppress
 from http.client import HTTPConnection, HTTPException
 import socketserver
+import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 from collab import mail, projects, pulse, registry, runners, schema
 from collab.overlay import data as overlay_data
+from collab.overlay import history, peer_api, scene_api
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18790
@@ -175,6 +177,18 @@ def make_handler_class(
     quiet: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
     """构造绑定指定协作工作区的请求处理器。"""
+    approvals = scene_api.Approvals()
+    inbox_index = history.InboxIndex()
+    workbench = None
+    view_lock = threading.Lock()
+
+    def workbench_service():
+        nonlocal workbench
+        from collab.overlay.workbench_api import Workbench
+        with view_lock:
+            if workbench is None:
+                workbench = Workbench(root)
+            return workbench
 
     class OverlayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -205,9 +219,16 @@ def make_handler_class(
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            if self.path.split("?", 1)[0] == "/workbench":
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Content-Security-Policy", "default-src 'self'; base-uri 'none'; "
+                                 "frame-ancestors 'none'; object-src 'none'; form-action 'none'")
             self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
+            # 关闭浮窗或切换页面时，客户端可能已丢弃在途的轮询，不能再发送第二次响应。
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.end_headers()
+                self.wfile.write(body)
 
         def _send_json(self, code: int, obj: dict[str, Any]) -> None:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -234,12 +255,21 @@ def make_handler_class(
                     or not sizes[0].isascii() or not sizes[0].isdigit()):
                 raise ValueError("无效的请求长度")
             size = int(sizes[0])
-            if size > 8192:
+            limit = 4 * ((scene_api.MAX_UPLOAD + 2) // 3) + 8192 if self.path == "/api/scene-call" else 8192
+            if self.path == "/api/peer":
+                limit = 710 * 1024
+            if self.path.startswith("/api/workbench/"):
+                limit = 24 * 1024
+            if size > limit:
                 raise OverflowError("请求过大")
             raw = self.rfile.read(size)
             if len(raw) != size:
                 raise ValueError("请求不完整")
-            body = json.loads(raw.decode("utf-8"))
+            if self.path.startswith("/api/workbench/"):
+                from collab import owner_store
+                body = owner_store.unpack(raw.decode("utf-8"))
+            else:
+                body = json.loads(raw.decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("请求必须是 JSON 对象")
             return body
@@ -267,6 +297,7 @@ def make_handler_class(
                     force=force,
                     expected_run_id=expected_run_id,
                     require_expected_run_id=force,
+                    **({"approve_plan": body["approve_plan"]} if "approve_plan" in body else {}),
                 )
             except runners.RunConflict as exc:
                 self._send_json(409, {"ok": False, "error": str(exc), "error_code": exc.code, "run_id": exc.run_id})
@@ -354,11 +385,33 @@ def make_handler_class(
 
         def do_POST(self) -> None:
             path = urlparse(self.path or "/").path
-            if path not in ("/api/run", "/api/cancel", "/api/followup", "/api/projects", "/api/projects/update"):
+            if path.startswith("/api/workbench/"):
+                from collab.overlay import owner_api
+                owner_api.serve(self)
+                return
+            if path not in ("/api/peer", "/api/run", "/api/cancel", "/api/followup", "/api/projects", "/api/projects/update",
+                            "/api/scene-call", "/api/scene-review", "/api/scene-revise"):
                 self._send_json(404, {"ok": False, "error": "未知路径"})
                 return
             try:
                 body = self._read_json_body()
+                if path == "/api/peer":
+                    self._send_json(200, peer_api.post(root, body))
+                    return
+                if path == "/api/scene-call":
+                    self._send_json(200, scene_api.post(root, body))
+                    return
+                if path == "/api/scene-review":
+                    self._send_json(200, scene_api.review(root, body, approvals))
+                    return
+                if path == "/api/scene-revise":
+                    from collab import plans
+                    if set(body) != {"id", "expected_run_id", "previous_plan", "shot"}:
+                        raise ValueError("请指定上一轮、计划和新镜头")
+                    plan = plans.revise(root, body["id"], body["expected_run_id"], body["previous_plan"],
+                                        {"action": "video.render", "shot": body["shot"]})
+                    self._send_json(200, {"ok": True, "plan": plan})
+                    return
                 if path == "/api/run":
                     self._run_call(body)
                     return
@@ -378,13 +431,16 @@ def make_handler_class(
                         kwargs["cwd"] = body["cwd"]
                     if "archived" in body:
                         kwargs["archived"] = body["archived"]
+                    if "scene" in body:
+                        kwargs["scene"] = body["scene"]
                     project = projects.update_project(root, body.get("id") or "", **kwargs)
                     self._send_json(200, {"ok": True, "project": project})
                     return
                 collaborators = body.get("collaborators")
                 if collaborators is not None and not isinstance(collaborators, list):
                     raise ValueError("协作者必须是数组")
-                project = projects.create_project(root, body.get("name"), collaborators, cwd=body.get("cwd"))
+                options = {"scene": body["scene"]} if "scene" in body else {}
+                project = projects.create_project(root, body.get("name"), collaborators, cwd=body.get("cwd"), **options)
                 self._send_json(200, {"ok": True, "project": project})
             except PermissionError as exc:
                 self._send_json(403, {"ok": False, "error": str(exc)})
@@ -393,14 +449,19 @@ def make_handler_class(
             except OverflowError as exc:
                 self._send_json(413, {"ok": False, "error": str(exc)})
             except (ValueError, RecursionError, json.JSONDecodeError) as exc:
-                if path in ("/api/projects", "/api/projects/update") and isinstance(exc, ValueError):
+                if (path in ("/api/projects", "/api/projects/update", "/api/peer") or path.startswith("/api/scene-")) and isinstance(exc, ValueError):
                     self._send_json(400, {"ok": False, "error": str(exc)})
                 else:
                     self._send_json(400, {"ok": False, "error": "请求处理失败"})
+            except sqlite3.Error:
+                self._send_json(503, {"ok": False, "error": "设备队列不可用，请检查磁盘并重试"})
             except RuntimeError:
                 self._send_json(409, {"ok": False, "error": "请求处理失败"})
-            except OSError:
-                self._send_json(500, {"ok": False, "error": "请求处理失败"})
+            except OSError as exc:
+                if path.startswith("/api/scene-") and isinstance(exc, FileNotFoundError) and exc.filename is None:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                else:
+                    self._send_json(500, {"ok": False, "error": "请求处理失败"})
 
         def do_GET(self) -> None:
             port = self.server.server_address[1]
@@ -424,6 +485,31 @@ def make_handler_class(
                     self._send_bytes(200, "text/html; charset=utf-8", html)
                     return
 
+                if path.startswith(("/workbench", "/api/workbench/")):
+                    from collab.overlay import workbench_api
+                    if path in workbench_api.ASSETS:
+                        asset, mime = workbench_api.ASSETS[path]
+                        self._send_bytes(200, mime + "; charset=utf-8", UI_HTML_PATH.with_name(asset).read_bytes())
+                    elif path.startswith(workbench_api.PREFIX):
+                        workbench_api.serve(self, workbench_service, parsed)
+                    else:
+                        self._send_json(404, {"ok": False, "error": "未知路径"})
+                    return
+
+                if path in ("/peers.js", "/peer_work.js", "/peers.css"):
+                    mime = "text/javascript" if path.endswith(".js") else "text/css"
+                    self._send_bytes(200, mime + "; charset=utf-8", UI_HTML_PATH.with_name(path[1:]).read_bytes())
+                    return
+                if path == "/api/peer":
+                    mode = first("history")
+                    if mode and mode not in ("week", "older"):
+                        raise ValueError("页面无效")
+                    self._send_json(200, peer_api.dashboard(
+                        root, first("project"), first("before"), first("todo") == "1",
+                        grouped=first("grouped") == "1", device=first("device"),
+                        direction=first("direction"), query=first("query"),
+                        window=history.Window(mode, first("cursor")) if mode else None))
+                    return
                 if path.startswith("/assets/"):
                     status_code, content_type, result = _read_safe_asset(
                         path[len("/assets/"):],
@@ -436,6 +522,27 @@ def make_handler_class(
                         self._send_json(status_code, {"ok": False, "error": str(result)})
                     return
 
+                if path in ("/api/scene-detail", "/api/scene-file", "/api/peer-file"):
+                    ref = {k: first(k) for k in ("call_id", "run_id", "delivery_id", "manifest_digest")}
+                    try:
+                        if path == "/api/peer-file":
+                            peer_api.serve_file(self, root, qs)
+                        elif path == "/api/scene-detail":
+                            self._send_json(200, scene_api.detail(root, ref, approvals))
+                        else:
+                            scene_api.serve_file(self, root, ref, first("slot") or "")
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                    except (ValueError, FileNotFoundError) as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    except PermissionError:
+                        self._send_json(403, {"ok": False, "error": "无权查看交付"})
+                    return
+
+                if path == "/api/scenes":
+                    from collab import scenes
+                    self._send_json(200, scenes.catalog())
+                    return
                 if path == "/api/projects":
                     include_archived = (first("include_archived") or "").strip() in ("1", "true", "yes")
                     rows = projects.list_projects(root, include_archived=include_archived)
@@ -448,7 +555,9 @@ def make_handler_class(
                         }
                         for agent, row in schema.registry.read(root).items()
                     ]
-                    self._send_json(200, {"ok": True, "projects": rows, "agents": agent_rows})
+                    payload = {"ok": True, "projects": rows, "agents": agent_rows}
+                    payload.update(peer_api.summary(root))
+                    self._send_json(200, payload)
                     return
 
                 if path == "/api/context":
@@ -471,6 +580,10 @@ def make_handler_class(
                     return
 
                 if path == "/api/messages":
+                    window = None
+                    if first("history"):
+                        window = history.Window(first("history"), first("cursor"), index=inbox_index,
+                                                mixed=first("mixed"), pickup=first("pickup"), item=first("item"))
                     payload = overlay_data.build_messages_payload(
                         root,
                         to=first("to"),
@@ -479,6 +592,7 @@ def make_handler_class(
                         status=first("status"),
                         project=first("project"),
                         viewer=first("viewer"),
+                        window=window,
                     )
                     # Validate the exact response after permissions and filters have been applied.
                     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -541,6 +655,7 @@ def make_handler_class(
                         root,
                         daily_cache_path=daily_cache_path,
                         probe_codex=probe,
+                        inbox_index=inbox_index,
                     )
                     self._send_json(200, payload)
                     return
@@ -556,8 +671,12 @@ def make_handler_class(
                         agent=first("agent"),
                         project=first("project"),
                         commit=False,
+                        cached_header=inbox_index.pulse_header,
                     )
-                    payload = dict(payload, workspace=str(root))
+                    if first("compact") == "1":
+                        payload = {key: payload[key] for key in ("ok", "message", "next_interval_human") if key in payload}
+                    else:
+                        payload = dict(payload, workspace=str(root))
                     self._send_json(200, payload)
                     return
 
@@ -598,7 +717,7 @@ class OverlayServer(ThreadingHTTPServer):
 
 
 def serve_overlay(root: Path, port: int | None = None) -> int:
-    """前台启动只读浮层服务。端口非法或被占用时打印错误并返回非零。"""
+    """前台启动浮层与本机工作台。端口非法或被占用时打印错误并返回非零。"""
     resolved_root = root.resolve()
     resolved_port = resolve_port(port)
     try:
@@ -609,6 +728,7 @@ def serve_overlay(root: Path, port: int | None = None) -> int:
     actual_port = server.server_address[1]
     my_pid = os.getpid()
     previous_sigterm = None
+    peer_runtime = owner = None
 
     def shutdown_on_sigterm(_signum, _frame):
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -618,10 +738,21 @@ def serve_overlay(root: Path, port: int | None = None) -> int:
             previous_sigterm = signal.signal(signal.SIGTERM, shutdown_on_sigterm)
         _write_pid_file(resolved_root, my_pid, actual_port)
         print(f"collab-overlay listening on http://{DEFAULT_HOST}:{actual_port} (workspace={resolved_root})", flush=True)
+        from collab.overlay.owner_api import Owner
+        owner = server.owner = Owner(resolved_root)
+        owner.start()
+        if peer_api.project(resolved_root):
+            from collab.peer_link import Runtime
+            peer_runtime = Runtime(resolved_root)
+            peer_runtime.start(desktop=True)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if owner:
+            owner.close()
+        if peer_runtime:
+            peer_runtime.close()
         if previous_sigterm is not None:
             signal.signal(signal.SIGTERM, previous_sigterm)
         try:
@@ -865,7 +996,7 @@ def start_overlay_daemon(root: Path, port: int | None = None) -> int:
             return 1
         time.sleep(0.05)
     desktop_note = ""
-    if not no_app and app_path.is_dir():
+    if sys.platform == "darwin" and not no_app and app_path.is_dir():
         open_cmd = _build_open_app_cmd(resolved_root, app_path, actual_port)
         try:
             subprocess.Popen(
@@ -878,6 +1009,11 @@ def start_overlay_daemon(root: Path, port: int | None = None) -> int:
             desktop_note = f", desktop_app={app_path}"
         except OSError:
             pass
+    elif sys.platform.startswith("linux") and not no_app:
+        from collab.overlay import linux_desktop
+        launcher = linux_desktop.start(resolved_root, int(actual_port))
+        if launcher:
+            desktop_note = f", desktop_app={launcher}"
     print(f"collab-overlay started (pid={proc.pid}, url=http://{DEFAULT_HOST}:{actual_port}{desktop_note})")
     return 0
 
@@ -902,6 +1038,9 @@ def stop_overlay_daemon(root: Path) -> int:
         return 1
 
     status = _inspect_overlay_pid(pid, resolved_root) if pid > 0 else "dead"
+    if sys.platform.startswith("linux") and status in ("match", "dead"):
+        from collab.overlay import linux_desktop
+        linux_desktop.stop(resolved_root)
     if status == "match":
         try:
             os.kill(pid, signal.SIGTERM)

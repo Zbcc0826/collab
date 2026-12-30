@@ -4,11 +4,14 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Collab is a local, file-backed mailbox that lets different AI coding agents hand work to each other. Codex CLI, Cursor CLI, Antigravity, Claude, or any CLI or HTTP model can post a task to another agent's inbox, run it, read the result, and review it. Everything lives in plain JSON files on your machine.
+Collab is a local, file-backed mailbox that lets different AI coding agents hand work to each other. Codex CLI, Cursor CLI, Antigravity, Claude, or any CLI or HTTP model can post a task to another agent's inbox, run it, read the result, and review it. The local mailbox stores its messages as JSON files.
 
-- **Zero runtime dependencies.** Pure Python standard library, Python 3.9 or later.
-- **Platforms.** macOS and Linux. Windows is not supported yet.
-- **Status.** Early release (0.1.x). Commands and file formats may still change; see the [changelog](CHANGELOG.md).
+> **2.0.0rc1 local candidate**. Use the [workbench](docs/workbench.zh-CN.md) to trace a task to a specific run and worktree, inspect its diff, or contact a chosen executor. Direct sends require a fresh owner check. Existing agent dispatch retains its separate permissions. See the [local preview and recovery guide](docs/release-candidate.zh-CN.md) and [verification cards](docs/verification/index.md). Use the candidate sources and matching desktop shell together. The public default branch may carry an older version.
+
+- **Core mailbox** uses Python 3.9 or later and the standard library on macOS and Linux.
+- **[Local scenes and per-run review (Chinese)](docs/local-scenes.zh-CN.md)** support manual tasks in blank projects and optional CPU video workflows with FFmpeg, ffprobe and process isolation.
+- **[Paired devices (Chinese guide)](docs/peers.zh-CN.md)** let a locked agent choose a device, dispatch work over SSH, verify results and request an export. Only new devices, wider permissions and exports require owner approval on one participating computer.
+- **Releases** are listed in the [changelog](CHANGELOG.md).
 
 <p align="center">
   <img src="docs/assets/collab-comic.png" alt="A one-page comic about agents collaborating through Collab" width="640">
@@ -18,7 +21,7 @@ Collab is a local, file-backed mailbox that lets different AI coding agents hand
 
 - **Mailbox and tickets.** Four message kinds: `call` (a task), `report` (the result), `review` (a verdict), and `reply`.
 - **Safe dispatch.** Runners start processes from an argument list, never through a shell, and reject permission-bypass flags.
-- **MCP server and skill.** `collab mcp` exposes 14 tools over stdio, and `collab setup` installs a skill file so new agent sessions find Collab on their own.
+- **MCP server and skill.** `collab mcp` exposes 15 tools over stdio, and `collab setup` installs a skill file so new agent sessions find Collab on their own.
 - **Projects and context.** Messages are grouped by project, and `collab context` gives each agent a compact timeline.
 - **Local HUD.** A browser overlay on `127.0.0.1` shows tickets, deliveries, and quota. An optional macOS menu-bar shell keeps it floating on top.
 - **Extras.** Git worktree isolation per ticket, an OpenAI-compatible API channel, project memory, and quota tracking.

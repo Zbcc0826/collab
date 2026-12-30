@@ -81,7 +81,7 @@ PICKUP_NOTE = (
     "collab_pickup(id=..., run_id=..., snapshot_id=..., ack=True)，标记该轮「已查收」。"
 )
 # 含 collab_memory_record / collab_memory_resolve 后的固定工具数
-MCP_TOOL_COUNT = 14
+MCP_TOOL_COUNT = 15
 # MCP context 文本通道中项目记忆摘要的字数上限（structuredContent 仍保留完整 query 结果）
 _MEMORY_CONTEXT_TEXT_MAX_CHARS = 4_000
 
@@ -281,8 +281,14 @@ def _validate_tool_args(args: dict[str, Any], input_schema: dict[str, Any]) -> N
         if kind == "integer":
             if type(value) is not int:
                 raise ValueError(f"{key} 必须是整数")
-            if not rule["minimum"] <= value <= rule["maximum"]:
-                raise ValueError(f"{key} 必须在 [{rule['minimum']}, {rule['maximum']}] 范围内")
+            lower, upper = rule.get("minimum"), rule.get("maximum")
+            if lower is not None and upper is not None:
+                if not lower <= value <= upper:
+                    raise ValueError(f"{key} 必须在 [{lower}, {upper}] 范围内")
+            elif lower is not None and value < lower:
+                raise ValueError(f"{key} 不能小于 {lower}")
+            elif upper is not None and value > upper:
+                raise ValueError(f"{key} 不能大于 {upper}")
         elif kind == "number":
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"{key} 必须是数字")
@@ -727,7 +733,7 @@ def collect_delivery_views(
                         msg_id,
                         str(run.get("run_id") or ""),
                     )
-                    if is_latest and state == "awaiting_pickup":
+                    if (is_latest or "plan" in (msg.get("call") or {})) and state == "awaiting_pickup":
                         pending_rows.append((key, brief))
                     recent_rows.append((key, brief))
                 elif is_latest and state == "running_async":
@@ -815,6 +821,8 @@ def _collect_related_feedback(
         blk = rep.get("report") if isinstance(rep.get("report"), dict) else {}
         if blk.get("target_id") != msg_id:
             continue
+        if "plan" in (message.get("call") or {}) and (rep.get("id") != report_id or blk.get("run_id") != run_id):
+            continue
         if run_id is not None and blk.get("run_id") not in (None, run_id) and rep.get("id") != report_id:
             continue
         matched_reports.append(rep)
@@ -833,6 +841,10 @@ def _collect_related_feedback(
     ]
     accepts = schema.initiator_accepts_by_call([message, *reviews_all]).get(msg_id, [])
     reviews_visible = [rev for rev in reviews_all if viewer is None or schema.can_read_message(rev, viewer)]
+    if "plan" in (message.get("call") or {}):
+        from collab import decisions
+        selected = decisions.by_run([message, *reviews_visible]).get((msg_id, run_id))
+        reviews_visible = [selected] if selected else []
     compact_reviews: list[dict[str, Any]] = []
     for rev in reviews_visible[-5:]:
         rblk = rev.get("review") or {}
@@ -863,6 +875,10 @@ def format_pickup_detail_text(detail: dict[str, Any]) -> str:
     ]
     if detail.get("report_summary"):
         lines.append(f"摘要: {detail['report_summary']}")
+    if detail.get("delivery"):
+        d = detail["delivery"]
+        lines.append(f"交付 {d['delivery_id']} · {len(d['files'])} 个文件 · 清单 {d['manifest_digest']}")
+        lines.append("本轮已独立留存。查收只标记已读，正式裁决由发起方在本机确认。")
     preview = detail.get("output_preview")
     if isinstance(preview, dict):
         if preview.get("available"):
@@ -989,6 +1005,8 @@ def build_pickup_detail(
 
     detail: dict[str, Any] = {
         **brief,
+        **({"plan": (target_run or {}).get("plan") or call_block["plan"]} if "plan" in call_block else {}),
+        **({"delivery": target_run["delivery"]} if target_run and target_run.get("delivery") else {}),
         "acked": bool(brief.get("acked_at")) or brief["delivery_state"] == "picked_up",
         "input_excerpt": input_excerpt,
         "report_summary": report_summary,
@@ -1149,10 +1167,13 @@ class CollabMCPServer:
         self.default_wait_sec, self.max_wait_sec = validate_wait_budget(default_wait_sec, max_wait_sec)
         self._tls = threading.local()
         self._tools: list[dict[str, Any]] = self._build_tool_definitions()
+        from collab import peer_agents
+        peer_agents.extend(self._tools)
         self._input_schemas = {tool["name"]: tool["inputSchema"] for tool in self._tools}
         self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "collab_guide": self._tool_guide,
             "collab_context": self._tool_context,
+            "collab_owner_read": self._tool_owner_read,
             "collab_list_messages": self._tool_list_messages,
             "collab_show_message": self._tool_show_message,
             "collab_post_call": self._tool_post_call,
@@ -1194,6 +1215,10 @@ class CollabMCPServer:
             "Specify dispatch_mode='manual' on collab_post_call when human pre-approval is required before execution "
             "(background watch --dispatch skips 'manual' calls). "
             "Omit cli to deliver an inbox-only task for the recipient to handle. "
+            "For authorized devices use collab_guide.remote, then collab_post_call(device, remote, project, to, subject). "
+            "The locked initiator runs, picks up and reviews that exact round. Never confirm a human permission prompt. "
+            "For scene projects use collab_guide(include_scenes=true). A locked agent may propose a scene intent. "
+            "Only a local owner can approve its execution or issue a formal verdict. Pickup is a receipt only. "
             "Project memory: query via collab_context include_memory/memory_search/memory_ref; "
             "locked-only writes via collab_memory_record / collab_memory_resolve; "
             "pass memory_refs on collab_post_call to snapshot decisions into managed input. "
@@ -1217,6 +1242,7 @@ class CollabMCPServer:
                             "description": "Include configured public API helper model aliases (secrets never included).",
                             "default": True,
                         },
+                        "include_scenes": {"type": "boolean", "default": False, "description": "Read local presets, project choices and tool readiness."},
                         "agent": {
                             "type": "string",
                             "description": "Optional caller agent id (must match --agent in locked mode; pass registered id in shared mode to include visible pending_pickups).",
@@ -1225,6 +1251,22 @@ class CollabMCPServer:
                     "additionalProperties": False,
                 },
                 "annotations": _ro_hint(),
+            },
+            {
+                "name": "collab_owner_read",
+                "description": (
+                    "Locked execution identity only. At a safe checkpoint, explicitly read one pending owner note "
+                    "or queued supplement by source + id from collab_context.owner_unread. Marks this one message "
+                    "read. It does not authorize changes, grant access, or inject anything into a running task."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"project": {"type": "string"}, "source": {"type": "string"},
+                                   "id": {"type": "string"}},
+                    "required": ["project", "source", "id"],
+                    "additionalProperties": False,
+                },
+                "annotations": _write_hint(),
             },
             {
                 "name": "collab_context",
@@ -1317,6 +1359,17 @@ class CollabMCPServer:
                     "properties": {
                         "to": {"type": "string"},
                         "cli": {"type": "string", "description": "Runnable channel. Omit cli or pass 'none' for inbox-only delivery."},
+                        "intent": {
+                            "type": "object", "additionalProperties": False, "required": ["action"],
+                            "description": "One local scene action. No paths, shell, model or automatic dispatch. Owner confirms execution on the host.",
+                            "properties": {
+                                "action": {"type": "string", "enum": ["media.probe", "video.render", "video.verify"]},
+                                "shot": {"type": "string", "enum": ["subject", "camera"]},
+                                "source": {"type": "object", "additionalProperties": False,
+                                           "properties": {k: {"type": "string"} for k in ("call_id", "run_id", "delivery_id", "manifest_digest")},
+                                           "required": ["call_id", "run_id", "delivery_id", "manifest_digest"]},
+                            },
+                        },
                         "subject": {"type": "string"},
                         "prompt": {"type": "string", "description": "Primary task instructions written to managed input.md."},
                         "body": {"type": "string", "description": "Optional supplementary notes."},
@@ -1329,6 +1382,7 @@ class CollabMCPServer:
                         "sandbox": {"type": "string", "enum": list(schema.SANDBOXES)},
                         "mode": {"type": "string"},
                         "model": {"type": "string"},
+                        "max_tokens": {"type": "integer", "minimum": 1},
                         "timeout_sec": {"type": "integer", "minimum": schema.TIMEOUT_MIN, "maximum": schema.TIMEOUT_MAX},
                         "dispatch_mode": {
                             "type": "string",
@@ -1358,7 +1412,7 @@ class CollabMCPServer:
             },
             {
                 "name": "collab_post_review",
-                "description": "Post a review verdict (accept, revise, or reject) targeting a completed/existing call ID.",
+                "description": "Post a review verdict on a legacy call. Final scene reviews require explicit local owner confirmation.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1514,6 +1568,7 @@ class CollabMCPServer:
                     "type": "object",
                     "properties": {
                         "model": {"type": "string", "description": "Helper model alias registered in collab api (e.g. from collab_guide)."},
+                        "max_tokens": {"type": "integer", "minimum": 1},
                         "prompt": {"type": "string"},
                         "timeout_sec": {"type": "integer", "minimum": 5, "maximum": MAX_API_TIMEOUT_SEC},
                     },
@@ -1752,6 +1807,14 @@ class CollabMCPServer:
                 "（依赖本机可信协作者；范围限默认项目 default，禁止 force 重跑、collab_cancel 与 pickup ack=true）",
             )
 
+        if _optional_bool(args, "include_scenes", default=False):
+            from collab import scenes
+            guide["scenes"] = scenes.catalog()
+            guide["scene_projects"] = {
+                row["id"]: row["scene"] for row in projects.list_projects(self.root)
+                if "scene" in row and row["id"] in (allowed_projects or set())
+            }
+            lines.append("用 intent 提议一项场景动作。执行和正式裁决均由本机用户核对。")
         if pickup_viewer is not None:
             views = collect_delivery_views(
                 self.root,
@@ -1800,6 +1863,11 @@ class CollabMCPServer:
             lines.append("已配置外部 API 模型别名 (api_models):")
             for row in models_public:
                 lines.append(f"  - {row['alias']} -> {row['model_id']} ({row['base_url']}, key={row['key_ref']})")
+        from collab import peer_agents
+        view = peer_agents.overview(self)
+        if view is not None:
+            guide["remote"] = view
+            lines.extend(["", peer_agents.describe(view)])
         return _tool_ok("\n".join(lines), guide)
 
     def _want_memory_query(self, args: dict[str, Any]) -> bool:
@@ -1811,6 +1879,16 @@ class CollabMCPServer:
         if "include_memory" in args:
             return _optional_bool(args, "include_memory", default=False)
         return False
+
+    def _tool_owner_read(self, args: dict[str, Any]) -> dict[str, Any]:
+        from collab import owner_mail
+        if not self.default_agent or set(args) != {"project", "source", "id"}:
+            raise PermissionError("读取所有者留言需要锁定执行者身份和准确的消息编号。")
+        caller, locked = self._resolve_caller(args, "agent")
+        self._require_project_scope(args["project"], caller, locked)
+        result = owner_mail.read(self.root, args["project"], caller, args["source"], args["id"])
+        return _tool_ok("所有者留言，不包含额外授权。请在对应任务的安全节点核对。\n" +
+                        json.dumps(result, ensure_ascii=False), result)
 
     def _tool_context(self, args: dict[str, Any]) -> dict[str, Any]:
         project = _optional_str(args, "project") or projects.DEFAULT_ID
@@ -1887,6 +1965,24 @@ class CollabMCPServer:
         if memory_text:
             # digest 保持时间线原样；text 通道追加有界记忆，供无 structuredContent 的客户端
             text_out = f"{text_out.rstrip()}\n\n{memory_text}\n"
+        from collab import peer_agents
+        view = peer_agents.overview(self, project)
+        if view is not None:
+            payload["remote"] = view
+            text_out += "\n" + peer_agents.describe(view)
+        if is_locked:
+            from collab import owner_store
+            if owner_store.exists(self.root):
+                from collab import owner_mail, owner_policy
+                try:
+                    notes = owner_mail.list_for(self.root, project, agent)
+                except (PermissionError, *owner_policy.ERRORS):
+                    text_out += "\n所有者收件箱暂不可用。"
+                else:
+                    if notes:
+                        payload["owner_unread"] = notes
+                        text_out += ("\n所有者留言待明确读取。请在对应任务的安全节点逐条使用 collab_owner_read，"
+                                     "不会实时注入，不授予权限。\n" + json.dumps(notes, ensure_ascii=False))
         return _tool_ok(text_out, payload)
 
     def _tool_list_messages(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1940,7 +2036,7 @@ class CollabMCPServer:
         if include_output:
             out_path = None
             if message.get("kind") == "call" and isinstance(message.get("call"), dict):
-                out_path = message["call"].get("output_path")
+                out_path = schema.output_for_run(self.root, message)
             elif message.get("kind") == "report" and isinstance(message.get("report"), dict):
                 out_path = message["report"].get("output_path")
             if out_path is not None:
@@ -2031,12 +2127,20 @@ class CollabMCPServer:
             "timeout_sec": timeout_sec,
             "overwrite": _optional_bool(args, "overwrite", default=False),
         }
+        if "intent" in args:
+            if not is_locked:
+                raise PermissionError("申请场景动作需要锁定身份")
+            if "timeout_sec" not in args:
+                call_block.pop("timeout_sec")
+            call_block["intent"] = args["intent"]
         if _optional_bool(args, "worktree", default=False):
             call_block["worktree"] = True
         if "worktree_base" in args:
             call_block["worktree_base"] = args["worktree_base"]
         if prompt is not None and prompt.strip():
             call_block["prompt"] = prompt
+        if "max_tokens" in args:
+            call_block["max_tokens"] = args["max_tokens"]
         for opt_key in ("cwd", "sandbox", "mode", "model", "dispatch_mode"):
             val = _optional_str(args, opt_key)
             if args.get(opt_key) is not None:
@@ -2061,7 +2165,8 @@ class CollabMCPServer:
         if project is not None:
             raw["project"] = project
 
-        self._ensure_recipient_available(to, force=force)
+        if "scene" not in resolved_project and "intent" not in args:
+            self._ensure_recipient_available(to, force=force)
         message = schema.post_message(self.root, raw)
         msg_path = str(schema.message_path(self.root, message))
         result = {
@@ -2168,7 +2273,8 @@ class CollabMCPServer:
         if message.get("stderr_tail") and detail.get("status") != "done":
             stderr_tail, _ = redact_multiline(str(message["stderr_tail"]), limit=2_000)
 
-        out_path = call_block.get("output_path") or detail.get("artifact_path")
+        out_path = (schema.output_for_run(self.root, message, detail.get("run_id")) if "plan" in call_block
+                    else call_block.get("output_path") or detail.get("artifact_path"))
         preview = detail.get("output_preview")
         next_action = "pickup" if detail.get("delivery_state") == "awaiting_pickup" else "none"
         data = {
@@ -2587,7 +2693,7 @@ class CollabMCPServer:
                 f"collab_api_chat 的 timeout_sec={timeout_sec}s 超过当前 MCP 服务允许上限 max_wait_sec={self.max_wait_sec:g}s；"
                 f"请改用 collab_post_call(cli='api', model={model!r}, ...) + collab_run 在独立后台 Worker 执行并在需要时通过 collab_pickup 取回结果"
             )
-        reply = runners._complete_api(model, prompt, timeout_sec, root=self.root)
+        reply = runners._complete_api(model, prompt, timeout_sec, root=self.root, max_tokens=args.get("max_tokens"))
         redacted, _ = redact_multiline(reply, limit=MAX_OUTPUT_PREVIEW_CHARS)
         return _tool_ok(redacted, {"model": model, "text": redacted})
 
@@ -2630,6 +2736,14 @@ class CollabMCPServer:
             if not isinstance(arguments, dict):
                 raise ValueError("tools/call 的 arguments 必须是 JSON 对象")
             _validate_tool_args(arguments, self._input_schemas[name])
+            from collab import peer_agents
+            if peer_agents.routed(name, arguments):
+                data = peer_agents.execute(self, name, arguments)
+                return _redact_obj(_tool_ok(json.dumps(data, ensure_ascii=False), data))
+            if ({"request_export","revision"} & set(arguments)
+                    or name == "collab_post_review" and {"run_id","snapshot_id"} & set(arguments)
+                    or name == "collab_show_message" and "run_id" in arguments):
+                raise ValueError("跨机字段不能用于本机留言")
             return _redact_obj(handler(arguments))
         except Exception as exc:
             try:

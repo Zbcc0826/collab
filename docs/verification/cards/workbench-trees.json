@@ -1,0 +1,291 @@
+{
+  "schema": 1,
+  "card_id": "workbench-trees",
+  "revision": 2,
+  "series": "2.0",
+  "feature": "工作树表格、关系图、占用预警与本轮差异",
+  "component": "workbench-trees",
+  "risk": "standard",
+  "entry": "浮层 → 工作树 → 表格或关系图 → 指定轮次 → 查看差异。也可从任务详情进入并返回。",
+  "preconditions": [
+    "在独立源码和临时 HOME，用 tests/workbench/fixture.py 生成两个项目、三个设备、17 项任务及 8 个工作树身份。同名执行者必须按设备区分，禁用模型。",
+    "Chromium 与 WebKit 分包核验。固定 FIXTURE_AT、浅色主题、1 倍图和顶部滚动位置。只给 measure.cjs 设置批准的 1.0 基线 BASELINE_SRC，当前候选测试必须移除该变量。",
+    "使用全新的相对输出目录。把每条命令的日志和指定 PNG 原名复制到本轮卡目录。额外保存 hud.json、list.json 和 interaction.json，人工比对数据指纹、间距、可读性和操作路径。",
+    "包含干净、修改中、占用、缺失、外部及长分支名工作树。只扫描已登记的本地仓库。用临时 Git 历史分别建立起始提交和目标分支。"
+  ],
+  "selectors": [
+    "[data-workbench=trees]",
+    "[data-view=trees]",
+    "[data-key=\"mode:list\"]",
+    "[data-key=\"mode:map\"]",
+    "#search",
+    "#project",
+    "[data-tree]",
+    "#inspector",
+    "[data-key=\"detail:diff\"]",
+    "[data-key=\"detail:back\"]",
+    "role=button[name=查看项目任务]"
+  ],
+  "tests": [
+    {
+      "id": "tree-projection",
+      "mode": "synthetic",
+      "platform": "any",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "-v",
+        "collab.test_workbench_trees.WorkbenchTreeTests"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "分别改动本轮、重试轮和目标分支，打开本轮补丁。",
+          "expected": "相对起点和相对目标的提交差分别计算。未跟踪文件只列路径，本轮补丁不混入重试轮。",
+          "marker": "test_run_scoped_diff_grouping_and_distinct_comparisons"
+        },
+        {
+          "category": "positive",
+          "action": "在两个仓库放入同名分支，再模拟同仓库同分支多树占用。",
+          "expected": "不同仓库同名分支不误报。同仓库冲突只标记相关工作树。",
+          "marker": "test_only_same_repository_same_branch_is_a_conflict"
+        },
+        {
+          "category": "permission",
+          "action": "在共享仓库中仅选择一个项目。",
+          "expected": "保留占用提示，不展示另一个项目的工单号。",
+          "marker": "test_single_project_still_warns_about_other_project_on_same_branch"
+        },
+        {
+          "category": "negative",
+          "action": "删除、移动和替换合成目录，改变起始提交。",
+          "expected": "缺失、已移除、阻断和过期状态可区分，不能退回到另一轮差异。",
+          "marker": "test_missing_removed_unavailable_and_spoofed_paths_do_not_fall_back"
+        },
+        {
+          "category": "permission",
+          "action": "登记外部树、切换作用域，再撤销登记。",
+          "expected": "只读取显式登记的仓库。撤销后无法继续预览。",
+          "marker": "test_external_registration_is_opt_in_scoped_and_revocable"
+        },
+        {
+          "category": "permission",
+          "action": "在隔离测试仓库中配置外部命令。",
+          "expected": "读取状态和补丁时不触发钩子、外部差异工具、文本转换或文件监控。",
+          "marker": "test_hooks_diff_textconv_and_fsmonitor_are_inert"
+        },
+        {
+          "category": "race",
+          "action": "阻塞扫描，连续请求快照，释放后再修改文件与刷新。",
+          "expected": "首次请求及时返回扫描中，刷新不启动重复扫描，过期路径失效，刷新后显示修改。",
+          "marker": "test_nonblocking_cache_refresh_isolation_and_expiry"
+        },
+        {
+          "category": "race",
+          "action": "在读取状态之后、生成补丁之前改变仓库配置。",
+          "expected": "旧检查结果立即失效，预览被阻断。",
+          "marker": "test_config_drift_between_status_and_diff_requires_fresh_validation"
+        }
+      ],
+      "screens": {}
+    },
+    {
+      "id": "workbench-web",
+      "mode": "browser",
+      "platform": "any",
+      "command": [
+        "node",
+        "tests/workbench/check.cjs",
+        "qa-check"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "从任务 0011 查看差异并返回。",
+          "expected": "仅显示 collab/call0011-00001101 的补丁，能看到 text.lower()。",
+          "marker": "PASS 本轮输出、证据、工作树、差异与返回均绑定 0011 / 00001101"
+        },
+        {
+          "category": "race",
+          "action": "260 宽冷启动先开任务，再放行工作树扫描。",
+          "expected": "扫描中有提示。完成后无需重开详情，保留已展开的输出和原焦点，查看差异直接定位当前轮。",
+          "marker": "PASS 扫描先于或晚于任务详情返回，都能从原地查看本轮差异，保留焦点和已打开的输出"
+        },
+        {
+          "category": "negative",
+          "action": "表格打开缺失树，切换关系图，点击 00000602 再反查任务，最后搜索 fallback-for。",
+          "expected": "8 个工作树标识一致。缺失树无补丁，关联任务返回对应重试轮，外部树如实显示未关联或外部来源。",
+          "marker": "PASS 8 个工作树身份一致，缺失目录明确阻断，外部树、复跑与反向跳转准确"
+        },
+        {
+          "category": "permission",
+          "action": "完成浏览后注入新单并刷新，检查所有只读请求。",
+          "expected": "没有写入请求，当前阅读锚点及焦点稳定。",
+          "marker": "PASS 真实新单到达时保持阅读位置和原焦点，只读路径无 POST"
+        },
+        {
+          "category": "positive",
+          "action": "核对工作树表格和关系图在窄、中、宽三档的阅读和操作。",
+          "expected": "表头偏差小于 1.1 像素，正文与大字对比分别至少为 4.5 和 3。减少动效有效。",
+          "marker": "PASS 11 个视口、正文对比度、表头列对齐、控件命名与减少动效"
+        },
+        {
+          "category": "positive",
+          "action": "展开并排详情，在 900 宽检查同名设备与五列看板，再到 260 宽检查工作树计数。",
+          "expected": "设备短编号完整。900 宽五个阶段的列头均可见。260 宽文件数与未跟踪数不拆字。",
+          "marker": "PASS 并排详情与中窗可区分同名设备，看板五列可见，窄窗工作树计数不拆字"
+        }
+      ],
+      "screens": {
+        "offline.png": [
+          1440,
+          900
+        ]
+      }
+    },
+    {
+      "id": "hud-baseline",
+      "mode": "browser",
+      "platform": "any",
+      "command": [
+        "node",
+        "tests/workbench/measure.cjs",
+        "qa-baseline"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "用隔离的旧版源码和同一组合成工单，先拍摄 260 × 620 原浮层，再取行距、文本基线及左右边界。",
+          "expected": "保留一倍原图和来自 DOM 实测的标注图，起始滚动位置为 0。",
+          "marker": "260 {"
+        },
+        {
+          "category": "positive",
+          "action": "将旧浮层视口设为 900 × 720，检查首行、标题、执行者与时间。",
+          "expected": "原图与测量图覆盖同一视口。记录字号、行高、列距和对齐位置。",
+          "marker": "900 {"
+        },
+        {
+          "category": "positive",
+          "action": "在 1440 × 900 采集同一列表，核对数据指纹和主题。",
+          "expected": "三档均生成原图与辅助线图。单独保留 hud.json 供前后数据及测量复核。",
+          "marker": "1440 {"
+        }
+      ],
+      "screens": {
+        "hud-260.png": [
+          260,
+          620
+        ],
+        "hud-900.png": [
+          900,
+          720
+        ],
+        "hud-1440.png": [
+          1440,
+          900
+        ],
+        "hud-260-guides.png": [
+          260,
+          620
+        ],
+        "hud-900-guides.png": [
+          900,
+          720
+        ],
+        "hud-1440-guides.png": [
+          1440,
+          900
+        ]
+      }
+    },
+    {
+      "id": "workbench-shots",
+      "mode": "browser",
+      "platform": "any",
+      "command": [
+        "node",
+        "tests/workbench/screens.cjs",
+        "qa-candidate"
+      ],
+      "cases": [
+        {
+          "category": "positive",
+          "action": "使用 260 和 900 宽，从列表进入补丁、工作树表格与关系图，搜索长分支名及不存在的分支。",
+          "expected": "入口列表 900 宽且首行高 64 像素。两档均留存差异、表格、关系图、长名称和无结果截图。",
+          "marker": "900 64 900"
+        },
+        {
+          "category": "positive",
+          "action": "重复宽屏路径，核对旧浮层与新视图的层级、网格、空态和状态文案。",
+          "expected": "入口列表 1440 宽且首行高 64 像素，保留五种目标状态的原图。旧浮层没有工作树图，不作虚构的效率比较。",
+          "marker": "1440 64 1440"
+        }
+      ],
+      "screens": {
+        "trees-260.png": [
+          260,
+          620
+        ],
+        "trees-900.png": [
+          900,
+          720
+        ],
+        "trees-1440.png": [
+          1440,
+          900
+        ],
+        "map-260.png": [
+          260,
+          620
+        ],
+        "map-900.png": [
+          900,
+          720
+        ],
+        "map-1440.png": [
+          1440,
+          900
+        ],
+        "long-260.png": [
+          260,
+          620
+        ],
+        "long-900.png": [
+          900,
+          720
+        ],
+        "long-1440.png": [
+          1440,
+          900
+        ],
+        "empty-260.png": [
+          260,
+          620
+        ],
+        "empty-900.png": [
+          900,
+          720
+        ],
+        "empty-1440.png": [
+          1440,
+          900
+        ],
+        "diff-260.png": [
+          260,
+          620
+        ],
+        "diff-900.png": [
+          900,
+          720
+        ],
+        "diff-1440.png": [
+          1440,
+          900
+        ]
+      }
+    }
+  ]
+}

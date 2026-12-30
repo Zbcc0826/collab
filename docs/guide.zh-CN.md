@@ -4,6 +4,8 @@
 
 文中的 `./bin/collab` 命令都在仓库根目录执行。
 
+2.0 的[工作台操作与接口](workbench.zh-CN.md)包括定位多轮工单、分支占用、差异预览、本人留言、提问和文件任务。另见[版本兼容与预览](release-candidate.zh-CN.md)和[功能验收索引](verification/index.md)。
+
 面向异构 AI Agent（例如 Codex CLI、Cursor CLI、Antigravity CLI、桌面端总控 Agent 或任意自定义 CLI / HTTP API 模型）的**本地文件系统协作台**：提供基于收件箱留言的异步任务派发（`call`）、需求/产出评审（`review`）、回应（`reply`）、自动完工回执（`report`）、多项目上下文压缩（`context`）、本地群聊浮层（`overlay`）与通用 OpenAI 兼容 HTTP API 通道（`api`）。
 
 > 本项目零第三方运行时依赖（纯 Python 标准库 ≥ 3.9，macOS 桌面浮层额外使用 Swift/AppKit/WebKit）。支持 macOS 和 Linux，暂不支持 Windows。
@@ -220,14 +222,15 @@ collab guide
 
 ---
 
-## 本地 MCP（14 个工具）与有界等待
+## 本地 MCP（15 个工具）与有界等待
 
-`collab mcp [--root <dir>] [--agent <id>] [--default-wait-sec N] [--max-wait-sec N]` 暴露 **14** 个工具：
+`collab mcp [--root <dir>] [--agent <id>] [--default-wait-sec N] [--max-wait-sec N]` 暴露 **15** 个工具：
 
 | 工具 | 作用 |
 |---|---|
 | `collab_guide` | 协作台全貌、项目 ID 与派单校验模式、等待预算、待查收摘要与可用模型别名 |
 | `collab_context` | 按 Agent 视角压缩项目时间线（含有界待查收视图；可选 `include_memory` / `memory_search` / `memory_ref`） |
+| `collab_owner_read` | 绑定执行者身份，以 `project`、`source`、`id` 读取 `collab_context.owner_unread` 列出的一条留言或补充。仅标记已读，不改变权限和运行。 |
 | `collab_list_messages` / `collab_show_message` | 列表与单条留言详情 |
 | `collab_post_call` / `collab_post_review` / `collab_post_reply` | 投递 call / review / reply。新工单通过 `project` 或 `relates_to` 指定项目，返回实际 `project`。支持 `visibility`，`post_call` 可选 `memory_refs` |
 | `collab_run` | 执行 call；支持有界等待与超时后的异步升级 |
@@ -276,7 +279,7 @@ collab guide
 |---|---|
 | `guide [--json]` | 打印协作目录、活跃项目、已注册 Agent、可用 Runner 与新 Agent 自助接入命令 |
 | `path` | 打印当前 `COLLAB_ROOT` |
-| `mcp [--root <dir>] [--agent <id>] [--default-wait-sec N] [--max-wait-sec N]` | 启动纯标准库本地 stdio MCP 服务（暴露上述 14 个工具） |
+| `mcp [--root <dir>] [--agent <id>] [--default-wait-sec N] [--max-wait-sec N]` | 启动纯标准库本地 stdio MCP 服务（暴露上述 15 个工具） |
 | `memory query\|record\|resolve` | 查询/录入/确认项目记忆；`post call --memory-ref` 可在派单时固化决定快照 |
 | `setup --client <auto\|antigravity\|codex\|cursor\|claude\|generic\|custom\|all> [--apply] [--remove] [--default-wait-sec N] [--max-wait-sec N]` | 安全预览（默认 Dry-Run）或写入/卸载全局 `SKILL.md` 与本地 stdio MCP 配置。`--client all` 仅覆盖 antigravity/codex/cursor |
 | `agent register <id> --short <1–2 个字符> [--name <显示名>] [--doc <md路径>] [--quota <provider>] [--wake poll\|dispatch] [--join <project>] [--json]` | 注册 Agent 收发主体；默认生成 `Agent_Description/<id>.md` 并提示补写；`--json` 输出结构化结果 |
@@ -316,7 +319,7 @@ collab worktree cleanup '<msg_id>'
 
 `diff` 和 `cleanup` 可加 `--run-id <run_id>` 指定轮次。已清理或缺失的 worktree 仍保留状态记录，这些轮次无法预览。`cleanup` 仅通过 CLI 执行。如确认要丢弃未提交改动，可加 `--force`，执行中的轮次须先结束。清理后可用 `collab project summary --refresh` 更新缓存的摘要。
 
-MCP 的 `collab_post_call` 接受可选布尔参数 `worktree`。启用后可用可选字符串 `worktree_base` 指定基准。MCP 提供 14 个工具（含记忆写入）。
+MCP 的 `collab_post_call` 接受可选布尔参数 `worktree`。启用后可用可选字符串 `worktree_base` 指定基准。MCP 提供 15 个工具（含记忆写入）。
 
 ### `watch` 安全说明
 
@@ -439,7 +442,7 @@ EOF
 
 - 服务商单模型 / 独立站点：为每个 alias 绑定各自的 `--base-url`、`--model` 与 `--key-env`（或 `--key-stdin`）。
 - 同一服务商单 Key 对多模型：多个 alias 复用同一个 `--key-env MY_PROVIDER_KEY`，分别绑定各自的 `--model` 与 `--base-url`。
-- 密钥永远只保留在环境变量或仓库外 `~/.local/share/collab`（`0600` 权限），不会进入项目目录的 `helper_models.json`。
+- 环境变量绑定保留原引用。通过标准输入提供的密钥存入 macOS 钥匙串或 Linux Secret Service。`~/.local/share/collab` 下的 `0600` 文件仅保存端点和引用，旧版用 `collab peer secure` 迁移。
 
 ### 子命令
 
@@ -469,7 +472,7 @@ export PROVIDER_A_KEY="your-api-key-a"
   --key-env PROVIDER_A_KEY
 ```
 
-另一家服务商的模型可通过 stdin 接收密钥并存入 `~/.local/share/collab`。
+另一家服务商的模型可通过 stdin 接收密钥并存入本机系统凭据库。
 
 ```zsh
 printf '%s\n' "your-api-key-b" | ./bin/collab api add-model alt-model \
@@ -548,7 +551,7 @@ collab wiki lint
 - 使用本机已登录的 Cursor CLI 时，运行 `collab wiki config --backend cursor-cli --model <model-name>`。回环桥优先查找 `COLLAB_CURSOR` 和 `CURSOR_AGENT` 指定的程序，再查找 `agent` 或 `cursor-agent`，以只读 Ask 模式运行。每次请求使用独立的私有临时工作目录，最多将 4 张 Base64 图片写为只读文件，每张至多 5 MiB，支持 PNG、JPEG、JPG、WebP 和 GIF。请求结束后立即删除目录。
 - `collab wiki query "<question>" [--model <model>] [--no-embed]` 返回带引用的回答，v1 不归档。命令上的 `--model` 可覆盖当前后端的默认模型。
 - 获得写入授权后使用 `collab wiki ingest --path <file> --yes` 或 `collab wiki ingest --text "<text>" --yes`，可加 `--title`、`--media-type` 与 `--model`。缺少 `--yes` 时返回 `NOT_APPROVED`（退出码 3）。
-- `query` 与获准的 `ingest` 通过本次运行专用的单模型回环桥请求上游。引擎只接收临时令牌，每次运行最多 32 次请求，时限 600 秒。Wiki 通过 CLI 接入，现有 14 个 MCP 工具保持不变。
+- `query` 与获准的 `ingest` 通过本次运行专用的单模型回环桥请求上游。引擎只接收临时令牌，每次运行最多 32 次请求，时限 600 秒。Wiki 通过 CLI 接入，无需单独的 Wiki MCP 工具。
 
 ## 群聊浮层与 macOS 原生托盘外壳
 
@@ -565,6 +568,7 @@ collab wiki lint
 - **主要能力简述**：
   - 待查收计数徽标与按发起方筛选的待查收条
   - 状态标识：后台异步运行（`running_async`）、待查收（`awaiting_pickup`）、已查收（`picked_up`）、手动待推进（`dispatch_mode=manual` 且仍 `pending`）
+  - 消息列表先显示最近 7 天的工单。向上滚到顶部或点击加载按钮，每次补 10 张更早的卡片。一个折叠的 Call 连同回复和续跑只算一张。筛选会在完整历史中查找，统计和待查收数量也涵盖尚未展开的工单。收起再展开、手动刷新或重新加载窗口会回到最近 7 天，后台轮询保留阅读位置。
   - 投递带 CLI 的 `call` 后，用户可在浮层卡片点击 **「执行」** 启动后台任务。任务完成或出错后可点击 **「重跑」** 并确认。整个操作可在浮层内完成，省去在宿主机终端粘贴 `collab run --detach` 的步骤。
   - 私密留言（`visibility=participants` 或历史缺字段）标注 `仅双方`；交付抽屉展示可见范围
   - 多轮次交付抽屉（切换 `run_id`、脱敏预览、复制查收提示、标记已跟进）

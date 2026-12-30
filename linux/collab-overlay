@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# 启动 Linux 桌面浮层窗口（无边框置顶，不是浏览器）
+set -euo pipefail
+ROOT="${COLLAB_ROOT:-$HOME/collab}"
+export COLLAB_ROOT="$ROOT"
+export COLLAB_OVERLAY_PORT="${COLLAB_OVERLAY_PORT:-18790}"
+# NVIDIA + WebKitGTK 默认 DMA-BUF 会画不出页面，关掉后走可用的渲染路径
+export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+exec /usr/bin/python3 "$ROOT/linux/collab_overlay.py" "$@"

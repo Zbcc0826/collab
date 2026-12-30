@@ -23,6 +23,8 @@ from collab.overlay import server as overlay_server
 
 class Stage4Case(unittest.TestCase):
     def setUp(self) -> None:
+        from collab._test_vault import mock_vault
+        mock_vault(self)
         self._repo = Path(__file__).resolve().parents[2]
         self._tmp = tempfile.TemporaryDirectory(dir=self._repo)
         self.root = Path(self._tmp.name)

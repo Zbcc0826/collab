@@ -63,6 +63,26 @@ def normalize_call_state(raw_status: Any) -> str:
     return "unknown"
 
 
+def _call_status(item, verdict):
+    """Use the same completion and timeout labels in full cards and the collapsed HUD."""
+    state = normalize_call_state(item.get("status"))
+    started = _parse_iso_epoch(item.get("started_at"))
+    finished = _parse_iso_epoch(item.get("finished_at"))
+    duration = int(round(finished - started)) if started is not None and finished is not None and finished >= started else None
+    code = item.get("exit_code") if isinstance(item.get("exit_code"), int) else None
+    timeout = schema.is_timeout_error(state, code)
+    completion = schema.project_completion_state(state, verdict)
+    partial = completion == "partial"
+    if partial:
+        label = "部分完成（超时已 accept）" if timeout else "部分完成（已 accept）"
+    elif state == "error":
+        label = _error_state_label(code, duration)
+    else:
+        label = CALL_STATE_LABELS[state]
+    return dict(state=state, state_label=label, duration_sec=duration, exit_code=code,
+                is_timeout=timeout, completion_state=completion, accepted_partial=partial)
+
+
 def _parse_codex_tokens(stderr_tail: Any) -> int | None:
     if not isinstance(stderr_tail, str) or not stderr_tail:
         return None
@@ -75,14 +95,24 @@ def _parse_codex_tokens(stderr_tail: Any) -> int | None:
         return None
 
 
-def _load_all_messages_checked(root: Path) -> list[dict[str, Any]]:
+def _inbox_sources(root, project=None):
+    # Resolve registry and filenames in one consistent scope. Never hold the registry lock
+    # while reading bodies, checking delivery files, or talking to a peer store.
+    with schema.registry.transaction(root) as agents:
+        if project is not None:
+            projects.get_project(root, project)
+        return agents, schema.iter_message_files(root)
+
+
+def _load_all_messages_checked(agents, paths, window=None, *, index=None) -> list[dict[str, Any]]:
     """读取全部 inbox 中满足基本信封字段的有效留言，并按带时区时刻 + 完整 ID 稳定排序。"""
-    agents = schema.registry.read(root)
     rows: list[tuple[int, float, str, dict[str, Any]]] = []
     seen_ids: set[str] = set()
-    for path in schema.iter_message_files(root):
+    index = window.index if window else index
+    entries = index.scan(paths, _parse_codex_tokens) if index else None
+    for path in (entries if index else paths):
         try:
-            item = schema.load_message(path)
+            item = entries[path][1] if index else schema.load_message(path)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             continue
         msg_id = item.get("id")
@@ -100,6 +130,8 @@ def _load_all_messages_checked(root: Path) -> list[dict[str, Any]]:
         if msg_id in seen_ids:
             continue
         seen_ids.add(msg_id)
+        if window:
+            window.files[msg_id] = path, entries[path][0]
         epoch = _parse_iso_epoch(item.get("created_at"))
         # 无效时间戳排到有效时间戳之后，仍按完整 ID 稳定排序
         order_flag = 0 if epoch is not None else 1
@@ -145,12 +177,13 @@ def build_messages_payload(
     status: str | None = None,
     project: str | None = None,
     viewer: str | None = None,
+    window=None,
 ) -> dict[str, Any]:
     """聚合群聊式交互记录。支持按项目、收件人、发件人、kind 和 call 状态筛选。
 
     viewer 是「以谁的收发来整理」：收到、发出排在前面，项目里其他人的往来仍保留。
     """
-    agents = schema.registry.read(root)
+    agents, paths = _inbox_sources(root, project)
     if to is not None and to not in agents:
         raise ValueError(f"to 只能是 {'、'.join(agents)}")
     if sender is not None and sender not in agents:
@@ -161,14 +194,18 @@ def build_messages_payload(
         raise ValueError(f"kind 只能是 {'、'.join(schema.KINDS)}")
     if status is not None and status not in schema.STATUS_FILTERS:
         raise ValueError(f"status 只能是 {'、'.join(schema.STATUS_FILTERS)}")
-    if project is not None:
-        projects.get_project(root, project)
-
-    all_msgs = _load_all_messages_checked(root)
+    if window:
+        if window.pickup and window.pickup not in agents:
+            raise ValueError("查收人无效")
+        if window.mixed and (project or viewer or window.pickup or kind not in (None, "call") or window.item):
+            raise ValueError("当前筛选范围无法混排")
+    all_msgs = _load_all_messages_checked(agents, paths, window)
     if project is not None:
         all_msgs = [item for item in all_msgs if projects.project_of(item) == project]
     by_id = {m["id"]: m for m in all_msgs}
     latest_verdicts = mail._latest_verdicts_by_call(all_msgs)
+    from collab import decisions
+    round_reviews = decisions.by_run(all_msgs)
     accept_reviews = schema.initiator_accepts_by_call(all_msgs)
     matching_ids = {
         item["id"] for item in all_msgs
@@ -202,6 +239,8 @@ def build_messages_payload(
     recent_deliveries_rows: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
 
     def _compact_run(msg: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
+        delivery = run.get("delivery")
+        review = round_reviews.get((msg["id"], run.get("run_id")))
         dstate = schema.project_delivery_state(msg, run, accept_reviews=accept_reviews.get(msg["id"], ()))
         r_started = run.get("started_at") or msg.get("started_at")
         r_finished = run.get("finished_at") or msg.get("finished_at")
@@ -241,6 +280,10 @@ def build_messages_payload(
             "acked_at": acked_at,
             "acked_by": acked_by,
             "worktree": _compact_worktree(run.get("worktree")),
+            **({"delivery_id": delivery["delivery_id"], "manifest_digest": delivery["manifest_digest"],
+                "verdict": review["review"]["verdict"] if review else None} if delivery else {}),
+            **({"revision": run["plan"].get("revision", 1), "shot": run["plan"].get("shot"),
+                "plan_id": run["plan"]["plan_id"]} if run.get("plan") else {}),
         }
 
     for m in all_msgs:
@@ -257,8 +300,16 @@ def build_messages_payload(
         managed_runs = [r for r in runs if r.get("managed")]
         act = followup_activity.get(m["id"], {"reviews": 0, "replies": 0, "latest_verdict": None})
         if managed_runs:
-            for r in managed_runs:
-                cr = _compact_run(m, r)
+            for index, r in enumerate(managed_runs, 1):
+                if window:
+                    review = round_reviews.get((m["id"], r["run_id"]))
+                    cr = dict(run_id=r["run_id"], status=r.get("status") or st,
+                              finished_at=r.get("finished_at") or m.get("finished_at"),
+                              verdict=review["review"]["verdict"] if review else None,
+                              delivery_state=schema.project_delivery_state(
+                                  m, r, accept_reviews=accept_reviews.get(m["id"], ())))
+                else:
+                    cr = _compact_run(m, r)
                 dstate = cr["delivery_state"]
                 is_latest = r is managed_runs[-1]
                 brief = {
@@ -269,13 +320,14 @@ def build_messages_payload(
                     "from": m["from"],
                     "to": m["to"],
                     "cli": cblk.get("cli") or "",
-                    "superseded": not is_latest,
-                    "followup_activity": act,
+                    "superseded": not is_latest and "plan" not in cblk,
+                    **({"round_number": index} if "plan" in cblk else {}),
+                    "followup_activity": dict(act, latest_verdict=cr.get("verdict")) if "plan" in cblk else act,
                     **cr,
                 }
                 fin = str(cr.get("finished_at") or m.get("created_at") or "")
                 key = (fin, m["id"], str(cr.get("run_id") or ""))
-                if is_latest and dstate == "awaiting_pickup" and m["id"] in matching_ids:
+                if (is_latest or "plan" in cblk) and dstate == "awaiting_pickup" and m["id"] in matching_ids:
                     pickup_counts_by_from[m["from"]] = pickup_counts_by_from.get(m["from"], 0) + 1
                     pending_pickups_rows.append((key, brief))
                 elif dstate in ("running_async", "picked_up"):
@@ -322,10 +374,51 @@ def build_messages_payload(
     pending_pickups_rows.sort(key=lambda tup: tup[0], reverse=True)
     recent_deliveries_rows.sort(key=lambda tup: tup[0], reverse=True)
 
+    extra = {}
+    if window:
+        # Count against the entire filtered inbox, but materialize only the visible cards.
+        pending = {m["id"] for _, m in pending_pickups_rows if m["from"] == window.pickup}
+        window.collect(all_msgs, by_id, matching_ids, pending, kind, to, status,
+                       _parse_iso_epoch, normalize_call_state)
+        if window.mixed:
+            from collab.overlay import peer_api
+            dashboard = peer_api.dashboard(root, window.mixed, None, grouped=True, window=window)
+            if window.mode != "compact":
+                # Exclude the heartbeat timestamp so an idle connection does not invalidate the ETag.
+                extra["peer"] = dict(jobs=dashboard["jobs"], peers=[
+                    {k: peer[k] for k in ("id", "label", "enabled", "online")} for peer in dashboard["peers"]])
+        else:
+            window.select()
+        matching_ids = window.visible
+        latest = None
+        if window.latest_id:
+            item = by_id[window.latest_id]
+            info = _call_status(item, latest_verdicts.get(window.latest_id))
+            latest = dict(id=window.latest_id, subject=item.get("subject"),
+                          **{k: info[k] for k in ("state", "state_label", "accepted_partial")})
+        extra.update(history=window.page, filtered_counts=window.counts, latest_call=latest)
+        if window.mode == "week" and project:
+            extra["video_sources"] = [
+                dict(id=m["id"], subject=m.get("subject"), runs=[
+                    dict(run_id=r["run_id"], **{k: r["delivery"][k] for k in ("delivery_id", "manifest_digest")})
+                    if r.get("delivery") else {} for r in schema.get_call_runs(m)])
+                for m in all_msgs if ((m.get("call") or {}).get("plan") or {}).get("action") == "video.render"]
+        pending_pickups_rows = []
+        if window.mode != "week":
+            recent_deliveries_rows = []
+        else:
+            # The recent drawer fetches a full entry by id only on an explicit click.
+            fields = ("id", "short_id", "run_id", "from", "to", "subject", "status", "delivery_state",
+                      "superseded", "round_number", "verdict", "followup_activity")
+            recent_deliveries_rows = [(key, {k: m[k] for k in fields if k in m})
+                                      for key, m in recent_deliveries_rows[:8]]
+
     rendered: list[dict[str, Any]] = []
     for item in all_msgs:
         if item["id"] not in matching_ids:
             continue
+        if window:
+            item = window.read(item)
 
         msg_kind = item["kind"]
         visibility = schema.effective_visibility(item)
@@ -351,27 +444,19 @@ def build_messages_payload(
 
         if msg_kind == "call":
             call_block = item.get("call") if isinstance(item.get("call"), dict) else {}
-            state = normalize_call_state(item.get("status"))
-            started_epoch = _parse_iso_epoch(item.get("started_at"))
-            finished_epoch = _parse_iso_epoch(item.get("finished_at"))
-            duration_sec: int | None = None
-            if started_epoch is not None and finished_epoch is not None and finished_epoch >= started_epoch:
-                duration_sec = int(round(finished_epoch - started_epoch))
-            entry["state"] = state
             entry["raw_status"] = item.get("status")
             entry["cli"] = call_block.get("cli") or ""
+            if "plan" in call_block:
+                entry["plan"] = call_block["plan"]
             entry["model"] = call_block.get("model")
             entry["mode"] = call_block.get("mode")
             entry["sandbox"] = call_block.get("sandbox")
             entry["started_at"] = item.get("started_at") or None
             entry["finished_at"] = item.get("finished_at") or None
-            entry["duration_sec"] = duration_sec
-            entry["exit_code"] = item.get("exit_code") if isinstance(item.get("exit_code"), int) else None
             entry["has_input"] = bool(call_block.get("input_path"))
-            entry["has_output"] = bool(call_block.get("output_path"))
-            entry["output_exists"] = bool(
-                call_block.get("output_path") and Path(str(call_block["output_path"])).is_file()
-            )
+            output_path = schema.output_for_run(root, item)
+            entry["has_output"] = bool(output_path)
+            entry["output_exists"] = bool(output_path and Path(output_path).is_file())
             entry["has_error_tail"] = bool(item.get("stderr_tail"))
             entry["tokens_used"] = _parse_codex_tokens(item.get("stderr_tail"))
             entry["dispatch_mode"] = schema.normalize_dispatch_mode(call_block.get("dispatch_mode"))
@@ -395,6 +480,8 @@ def build_messages_payload(
             entry["run_id"] = latest_run["run_id"] if latest_run else None
             entry["snapshot_id"] = latest_run["snapshot_id"] if latest_run else None
             entry["delivery_state"] = latest_run["delivery_state"] if latest_run else "none"
+            if "plan" in call_block:
+                entry["pending_count"] = sum(r["delivery_state"] == "awaiting_pickup" for r in compact_runs)
             entry["delivery_label"] = latest_run["delivery_label"] if latest_run else ""
             entry["acked_at"] = latest_run["acked_at"] if latest_run else item.get("followup_acked_at")
             entry["acked_by"] = latest_run["acked_by"] if latest_run else item.get("followup_acked_by")
@@ -405,23 +492,14 @@ def build_messages_payload(
                 item["id"], {"reviews": 0, "replies": 0, "latest_verdict": None}
             )
             entry["followup_activity"] = act
-            is_timeout = schema.is_timeout_error(state, entry["exit_code"])
-            comp = schema.project_completion_state(state, act.get("latest_verdict"))
-            accepted_partial = comp == "partial"
-            entry["is_timeout"] = is_timeout
-            entry["completion_state"] = comp
-            entry["accepted_partial"] = accepted_partial
-            if accepted_partial:
-                entry["state_label"] = "部分完成（超时已 accept）" if is_timeout else "部分完成（已 accept）"
-            elif state == "error":
-                entry["state_label"] = _error_state_label(entry["exit_code"], duration_sec)
-            else:
-                entry["state_label"] = CALL_STATE_LABELS[state]
+            entry.update(_call_status(item, act.get("latest_verdict")))
         elif msg_kind == "review":
             rev = item.get("review") if isinstance(item.get("review"), dict) else {}
             tid = rev.get("target_id") or ""
             target = by_id.get(tid)
             entry["verdict"] = rev.get("verdict") or ""
+            if "run_id" in rev:
+                entry["run_id"] = rev["run_id"]
             entry["comment"] = rev.get("comment") or ""
             entry["target_id"] = tid
             entry["target_short_id"] = tid[-8:] if tid else ""
@@ -451,10 +529,11 @@ def build_messages_payload(
             dur_val = rep.get("duration_sec")
             entry["duration_sec"] = dur_val if isinstance(dur_val, int) and not isinstance(dur_val, bool) else None
             act = followup_activity.get(tid, {"reviews": 0, "replies": 0, "latest_verdict": None})
-            comp = schema.project_completion_state(rep_status, act.get("latest_verdict"))
+            verdict = mail._latest_verdict_for(item, latest_verdicts)
+            comp = schema.project_completion_state(rep_status, verdict)
             entry["is_timeout"] = schema.is_timeout_error(rep_status, entry["exit_code"])
             entry["completion_state"] = comp
-            entry["target_latest_verdict"] = act.get("latest_verdict")
+            entry["target_latest_verdict"] = verdict
             entry["target_accepted_partial"] = comp == "partial"
             entry["state_label"] = (
                 _error_state_label(entry["exit_code"], entry["duration_sec"])
@@ -485,6 +564,7 @@ def build_messages_payload(
         "pending_pickups": [item for _, item in pending_pickups_rows[:20]],
         "recent_deliveries": [item for _, item in recent_deliveries_rows[:16]],
         "messages": rendered,
+        **extra,
     }
 
 
@@ -666,7 +746,7 @@ def read_safe_preview(
         # 历史未托管工单无 runs 清单时兼容回退到 output
         slot = "output"
 
-    raw_path = call_block.get("input_path" if slot == "input" else "output_path")
+    raw_path = call_block.get("input_path") if slot == "input" else schema.output_for_run(root, message, run_id)
     if not isinstance(raw_path, str) or not raw_path.strip():
         return {"ok": False, "available": False, "reason": "路径未记录", "text": ""}
     # 只有任务文件放宽到用户主目录；产出仍然只读协作目录内的文件
@@ -781,11 +861,13 @@ def build_quota_payload(
     daily_cache_path: Path | None = None,
     codex_sessions_dir: Path | None = None,
     probe_codex: bool = False,
+    inbox_index=None,
     agy_daemon_dirs: tuple[Path, ...] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """聚合常驻简易额度条与详细用量面板数据（支持 agy 本机 Hub 与 Codex 本地会话实时额度，不泄露任何凭据）。"""
-    all_msgs = _load_all_messages_checked(root)
+    agents, paths = _inbox_sources(root)
+    all_msgs = _load_all_messages_checked(agents, paths, index=inbox_index)
     moment = now.astimezone() if isinstance(now, datetime) else datetime.now().astimezone()
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=datetime.now().astimezone().tzinfo)
@@ -798,7 +880,6 @@ def build_quota_payload(
         "cursor-cli": {"calls_total": 0, "calls_7d": 0, "done_calls": 0, "tokens_known_calls": 0, "known_tokens": 0, "models": {}},
         "api": {"calls_total": 0, "calls_7d": 0, "done_calls": 0, "tokens_known_calls": 0, "known_tokens": 0, "models": {}},
     }
-    agents = schema.registry.read(root)
     by_sender: dict[str, int] = {ag: 0 for ag in agents}
     by_recipient: dict[str, int] = {ag: 0 for ag in agents}
     by_recipient_7d: dict[str, int] = {ag: 0 for ag in agents}
@@ -836,7 +917,7 @@ def build_quota_payload(
         model_key = str(call_block.get("model") or ("codex-local" if cli_name == "codex" else "unknown"))
         st["models"][model_key] = st["models"].get(model_key, 0) + 1
 
-        tok = _parse_codex_tokens(item.get("stderr_tail"))
+        tok = item.get("_tokens") if inbox_index else _parse_codex_tokens(item.get("stderr_tail"))
         if tok is not None:
             st["tokens_known_calls"] += 1
             st["known_tokens"] += tok
